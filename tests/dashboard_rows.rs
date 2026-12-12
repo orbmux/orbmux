@@ -910,7 +910,10 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
             let (lines, selection) = dashboard::panel_rows(
                 scope.threads(&rows).zip(0..),
                 scope,
-                Some((&s.execution_host, &s.thread_id)),
+                dashboard::ThreadFocus {
+                    selected: Some((&s.execution_host, &s.thread_id)),
+                    current: None,
+                },
                 width,
                 0,
                 Theme::default(),

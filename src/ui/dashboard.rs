@@ -23,10 +23,16 @@ impl Panel<'_> {
 }
 
 /// Selection is an execution host and thread ID, independent of row order and display names.
+#[derive(Clone, Copy, Default)]
+pub struct ThreadFocus<'a> {
+    pub selected: Option<(&'a str, &'a str)>,
+    pub current: Option<(&'a str, &'a str)>,
+}
+
 pub fn panel_rows<'a>(
     rows: impl Iterator<Item = (&'a ThreadSummary, usize)>,
     panel: Panel<'_>,
-    selected: Option<(&str, &str)>,
+    focus: ThreadFocus<'_>,
     width: usize,
     now: u64,
     theme: Theme,
@@ -55,7 +61,11 @@ pub fn panel_rows<'a>(
     }
 
     // Use the same tab stops in every panel, even when the names in one are short.
-    let indent = if width >= 40 { 2 } else { 0 };
+    let indent = if width >= 40 || focus.current.is_some() {
+        2.min(width)
+    } else {
+        0
+    };
     let row_width = width - indent;
     let provider_col = if row_width >= 43 {
         (row_width / 8).clamp(5, 10)
@@ -132,10 +142,16 @@ pub fn panel_rows<'a>(
             rows.push(primary);
             rows.extend(details);
         }
-        let selected_row = selected == Some((&s.execution_host, &s.thread_id));
+        let key = Some((s.execution_host.as_str(), s.thread_id.as_str()));
+        let selected_row = focus.selected == key;
         let start = lines.len();
         for (index, row) in rows.into_iter().enumerate() {
-            let line = format!("{}{row}", " ".repeat(indent));
+            let margin = if index == 0 && focus.current == key {
+                "* "
+            } else {
+                "  "
+            };
+            let line = format!("{}{row}", &margin[..indent]);
             lines.push(if selected_row {
                 highlight(&line, width)
             } else if index > 0 {
@@ -167,7 +183,10 @@ pub fn render(
     let (mut lines, _) = panel_rows(
         panel.threads(threads).zip(0..),
         panel,
-        selected,
+        ThreadFocus {
+            selected,
+            current: None,
+        },
         width,
         now,
         theme,

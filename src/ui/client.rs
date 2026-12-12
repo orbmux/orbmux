@@ -662,6 +662,7 @@ struct Dashboard {
     rows: Vec<ThreadSummary>,
     hosts: Vec<HostInfo>,
     selected: String,
+    current_thread: String,
     list_mode: ListMode,
     sessions: Sessions,
     ancestors: Vec<String>,
@@ -872,6 +873,7 @@ impl Dashboard {
         let (data, menu) = Conversation::load(api, &key, true).await?;
         self.remember_reader();
         self.selected.clone_from(&key);
+        self.current_thread.clone_from(&key);
         let (mut view, answer_to) = self.reader_views.remove(&key).unwrap_or_default();
         view.selecting_command = false;
         view.reply_key = Some(self.settings.reply);
@@ -972,7 +974,10 @@ impl Dashboard {
                 None,
             );
         }
-        let selected = self.selected.split_once('/');
+        let focus = dashboard::ThreadFocus {
+            selected: self.selected.split_once('/'),
+            current: self.current_thread.split_once('/'),
+        };
         let mut body = Vec::new();
         let mut highlight = None;
         let mut numbers = self.settings.base_index..;
@@ -981,8 +986,7 @@ impl Dashboard {
                 body.push(String::new());
             }
             let rows = scope.threads(threads).zip(&mut numbers);
-            let (lines, range) =
-                dashboard::panel_rows(rows, scope, selected, w, at, theme, offline);
+            let (lines, range) = dashboard::panel_rows(rows, scope, focus, w, at, theme, offline);
             if let Some(range) = range {
                 highlight = Some(body.len() + range.start..body.len() + range.end);
             }
@@ -2055,6 +2059,7 @@ pub async fn run_view(
         rows: vec![],
         hosts: vec![],
         selected: String::new(),
+        current_thread: String::new(),
         list_mode: ListMode::Active,
         sessions: Sessions::default(),
         ancestors: config

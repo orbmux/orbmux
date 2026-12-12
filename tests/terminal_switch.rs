@@ -42,7 +42,7 @@ fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
         "prefix took {:?} to display the thread list",
         started.elapsed()
     );
-    client.shows("[1] Beta");
+    client.shows("* [1] Beta");
     assert!(
         !rig.terminals
             .run(&["capture-pane", "-p", "-t", &client.pane])
@@ -54,11 +54,12 @@ fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
     client.keys(&["C-b", "Up", "Enter"]);
     client.shows("First task");
     client.keys(&["C-b"]);
-    client.shows("[1] Beta");
+    client.shows("* [0] Alpha");
     client.keys(&["Down", "C-b", ","]);
     client.shows("› Beta");
     client.keys(&["C-u", "Gamma", "Enter"]);
     client.shows("[1] Gamma");
+    client.shows("* [0] Alpha");
     client.keys(&["Enter"]);
     client.shows("[Project]  Gamma*");
     client.shows("Second task");
