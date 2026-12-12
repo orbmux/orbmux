@@ -400,7 +400,10 @@ fn thread_tab_uses_the_chosen_orb_session_across_tmux_renames_and_handoffs() {
     let state = orb.run(&["--thread", &key, "status"]);
     assert_eq!(row["session_id"], session["session_id"]);
     assert_eq!(state["draft"], "a cat checks the callback");
-    assert_eq!(state["context"]["directory"], project.to_str().unwrap());
+    assert_eq!(
+        state["context"]["directory"],
+        orb.dir.join("work").to_str().unwrap()
+    );
     assert_eq!(state["turns"], json!([]));
 
     for recreate in [false, true] {

@@ -34,6 +34,22 @@ fn orb(host: &str, adapter: &str) -> Orb {
     orb
 }
 
+#[test]
+fn new_session_uses_execution_home_when_workspace_is_omitted() {
+    let mut orb = orb("devbox", "command");
+    let mut config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("workspace");
+    fs::write(&orb.config, config.to_string()).unwrap();
+    let home = orb.dir.join("test home");
+    fs::create_dir(&home).unwrap();
+    let mut command = orb.command();
+    command.env("HOME", &home);
+    orb.start_command(command);
+    orb.run(&["create-session", "devbox/new", "New"]);
+    let key = park(&orb, "devbox/new", "first", &[]);
+    assert_eq!(status(&orb, &key)["context"]["directory"], json!(home));
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
