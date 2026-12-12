@@ -192,8 +192,23 @@ impl Threads {
         if let ProviderEvent::PeerMessage { message, .. } = &event {
             crate::a2a::test_requests::check_target(&self.store.data, &request.thread, message)?;
         }
-        self.store
-            .edit_thread(&request.thread, |s| s.apply(&request.turn_id, event))
+        self.store.edit_thread(&request.thread, |s| {
+            // Keep the command in local history. Only the label belongs in
+            // the composer and the activity broadcast to other threads.
+            if request.provider == Provider::Codex
+                && let ProviderEvent::Activity { text } = &event
+                && text.starts_with("Shell command (")
+                && let Some((label, command)) = text.split_once('\n')
+            {
+                let result = s.apply(
+                    &request.turn_id,
+                    ProviderEvent::Activity { text: label.into() },
+                )?;
+                s.event("command_detail", command);
+                return Ok(result);
+            }
+            s.apply(&request.turn_id, event)
+        })
     }
 
     fn finish(&mut self, request: &Request, result: &Result<Option<Report>>) -> Result<()> {

@@ -461,7 +461,8 @@ impl TurnEvents {
     }
 
     fn item(&mut self, item: &Value, completed: bool) -> Result<Option<ProviderEvent>> {
-        let detail = match field(item, "type")? {
+        let kind = field(item, "type")?;
+        let detail = match kind {
             "agentMessage" | "plan" | "exitedReviewMode" if completed => {
                 return Ok(self
                     .completed_text(item)?
@@ -485,6 +486,11 @@ impl TurnEvents {
         } else {
             "started"
         };
+        if kind == "commandExecution" {
+            return Ok(Some(ProviderEvent::Activity {
+                text: format!("Shell command ({status})\n{detail}"),
+            }));
+        }
         Ok(Some(ProviderEvent::Activity {
             text: format!("{detail} ({status})"),
         }))

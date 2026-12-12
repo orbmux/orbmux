@@ -122,6 +122,11 @@ pub fn transcript(state: &State) -> Vec<Entry> {
                     summary: event.text.clone(),
                     output: String::new(),
                 }),
+                "command_detail" => {
+                    if let Some(Entry::Tool { output, .. }) = entries.last_mut() {
+                        output.clone_from(&event.text);
+                    }
+                }
                 "request" => {
                     if let Some(request) = requests.next() {
                         last_request = Some(&request.id);

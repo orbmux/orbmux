@@ -149,7 +149,10 @@ fn streams_while_waiting_and_routes_each_response_to_its_original_request() {
             .position(|e| e["text"].as_str().unwrap().contains(needle))
             .unwrap()
     };
-    assert!(index("First ") < index("pwd") && index("pwd") < index("stream"));
+    let command = index("Shell command (started)");
+    assert!(index("First ") < command && command < index("stream"));
+    assert_eq!(history[command + 1]["kind"], "command_detail");
+    assert_eq!(history[command + 1]["text"], "pwd");
     assert!(
         history
             .iter()
