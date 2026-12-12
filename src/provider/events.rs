@@ -561,9 +561,8 @@ impl TurnEvents {
             "started"
         };
         if kind == "commandExecution" {
-            return Ok(Some(ProviderEvent::CommandActivity {
-                command: detail.into(),
-                status: status.into(),
+            return Ok(Some(ProviderEvent::Activity {
+                text: format!("Shell command ({status})\n{detail}"),
             }));
         }
         Ok(Some(ProviderEvent::Activity {

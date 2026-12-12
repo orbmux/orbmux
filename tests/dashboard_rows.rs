@@ -1,10 +1,4 @@
-// Exercise the same projection as /threads in this binary-only crate.
-#[path = "../src"]
-mod orb {
-    #[allow(dead_code, unused_imports)]
-    pub mod model;
-}
-use orb::model;
+use orbmux_core as model;
 
 #[path = "../src/ui/dashboard.rs"]
 mod dashboard;
@@ -978,7 +972,10 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
             let (lines, selection) = dashboard::panel_rows(
                 scope.threads(&rows).zip(0..),
                 scope,
-                Some((&s.execution_host, &s.thread_id)),
+                dashboard::ThreadFocus {
+                    selected: Some((&s.execution_host, &s.thread_id)),
+                    current: None,
+                },
                 width,
                 0,
                 Theme::default(),

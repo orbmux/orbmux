@@ -1,6 +1,12 @@
-# <img src="assets/logo.svg" alt="" width="32" height="32" align="middle"> Orbmux
+<p align="center">
+  <img src="assets/logo-badge.png" alt="Orbmux Orb cluster logo" width="128" height="128">
+</p>
+
+# Orbmux
 
 Orbmux pairs coding-agent threads on different machines. An **orb** owns a thread and runs its agent in a local workspace. A paired agent can ask a question, receive findings from the other machine, and use them in its next turn. **Autopilot** lets the owning orb start that next turn on a schedule toward a goal you set.
+
+The CLI, daemon, provider adapters, and tmux plugin live here. Thread lifecycle and review state live in [orbmux-core](https://github.com/orbmux/orbmux-core). Cargo fetches the pinned core revision when you build.
 
 ## Attach to Orbmux
 
@@ -18,12 +24,29 @@ In the new thread composer or a parked draft, press **F2** to choose a provider.
 
 The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbmux -c /path/to/orb.json` for another orb, `orbmux start` to start the daemon in the background, or `orbmux serve` to run it in the foreground. Background startup writes to `orb.log` beside the config. [Orb configuration](#run-a-thread-with-codex)
 
+## Split the Orbmux view
+
+Press the prefix (standalone default `Ctrl+b`), release it, then press a key below. From a reader, the new pane opens the current session’s thread list. Choose another thread there or use `prefix c` to compose one. You can split any pane again.
+
+| After the prefix | Action |
+| --- | --- |
+| `%` | Open a pane on the right |
+| `"` | Open a pane below |
+| Arrow key | Focus a neighboring pane |
+| `o` | Cycle through panes |
+| `z` | Zoom the focused pane or restore the layout |
+| `x` then `y` | Close the focused pane and discard its unsent edits |
+
+Each pane keeps its own selection, scroll position and unsent text. Closing a pane leaves its threads running. The last pane stays open. If the terminal shrinks too far, Orbmux shows just the focused pane until the layout fits again.
+
+The layout belongs to this client and survives switching to tmux and back. Dedicated tmux thread tabs use tmux’s own pane commands.
+
 ## Use Orbmux with the tmux Plugin Manager
 
 Add this line above the TPM `run` line in your tmux configuration.
 
 ```tmux
-set -g @plugin 'danilpavlov/orbmux'
+set -g @plugin 'orbmux/orbmux'
 ```
 
 To install from your working tree, link it into TPM’s plugins directory before installing. For example, run this from the checkout if your tmux config is under `~/.config/tmux`.
@@ -44,7 +67,7 @@ Press `F5` to keep a follow-up draft in the current client until you close it. P
 
 When Codex asks a question, the dashboard shows **Waiting for you** and a preview. Open the thread to see the question and its suggested answers. Press `i`, type your answer, then press `Enter`. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
 
-Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. If `$EDITOR` is unset, Orbmux tries `$VISUAL`, then `vi`. Editor commands can include arguments such as `code --wait`.
+Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
 
 Orbmux takes the prefix, new-window shortcut, current-window style and active-pane border style from the tmux session where you switch. Set `@orbmux-key` to remap the switch, `@orbmux-new-window-key` for new threads, `@orbmux-workspace-key` for workspaces, and `@orbmux-reply-key` for replies. Set options before TPM loads. For example, prefix `C-a` and switch key `F2` give you `Ctrl+a F2` in both views. Press `?` in Orbmux for the active keys. Set `@orbmux-view` to `shell` for an Orbmux command shell on the terminal.
 
@@ -75,7 +98,7 @@ Run `cargo test --locked` for the automated checks. Each feature also has a focu
 
 | Feature | Focused test |
 | --- | --- |
-| ORB-01a · Thread lifecycle and submitted versions | `cargo test --locked --bin orbmux lifecycle` |
+| ORB-01a · Thread lifecycle and submitted versions | `cargo test --locked --test thread_lifecycle` |
 | ORB-02a · Codex stdio transport | `cargo test --locked --test codex_protocol` |
 | ORB-04a · Dashboard and thread layouts | `cargo test --locked --test dashboard_rows` |
 | ORB-13a · Worktree creation and revision verification in temporary Git repositories | `cargo test --locked --test git_worktrees` |
@@ -421,7 +444,7 @@ A worker reads one JSON request on stdin and writes one JSON report on stdout. T
 
 The request’s `teammate_status` array contains the latest report from each reporting teammate. To receive changes during the same turn, command workers can read one JSON report per line from the inherited file descriptor named by `ORBMUX_TEAMMATE_STATUS_FD`. Each report carries the sender’s `host/thread` address in `sender`, its stable feature key in `sender_session`, the `task_id`, A2A `state`, `activity`, Unix time in seconds in `reported_at`, `turn_number` and `revision`. Codex receives these reports as untrusted `additionalContext` at turn start and as tool output through `thread/inject_items` during the turn. They stay out of operator messages. Status updates leave the turn allowance and pending operator decisions intact.
 
-Workers can also stream one JSON event per line before their final report, or finish the stream with a `completed`, `failed`, or `interrupted` event. A worker that emits a `started` event with a `provider_thread_id` receives that ID on its next turn. The orb associates stdout with the worker's claimed turn. For example, `{"event":"text_delta","text":"Checking the fixture"}` appends to its reply. A `request` carries its original string or numeric ID until a matching `request_resolved` or terminal event. A `readings` event can report any of `model`, `effort`, `context_used`, `context_limit` and `context_percent`. Omitted fields retain valid readings and an explicit null clears a field. Provider failures retain their structured error and partial reply. [Event types](src/model/lifecycle.rs) · [Streaming worker example](tests/fixtures/lifecycle_worker.py)
+Workers can also stream one JSON event per line before their final report, or finish the stream with a `completed`, `failed`, or `interrupted` event. A worker that emits a `started` event with a `provider_thread_id` receives that ID on its next turn. The orb associates stdout with the worker's claimed turn. For example, `{"event":"text_delta","text":"Checking the fixture"}` appends to its reply. A `request` carries its original string or numeric ID until a matching `request_resolved` or terminal event. A `readings` event can report any of `model`, `effort`, `context_used`, `context_limit` and `context_percent`. Omitted fields retain valid readings and an explicit null clears a field. Provider failures retain their structured error and partial reply. [Event types](https://github.com/orbmux/orbmux-core/blob/main/src/lifecycle.rs) · [Streaming worker example](tests/fixtures/lifecycle_worker.py)
 
 Each orb persists its inbox, outbox, goal and history beside its config. A sender retries undelivered messages. The recipient records the message ID before returning a receipt, so a retry produces one peer turn. If an orb restarts during a worker turn, it marks the interruption for human review before running more work. The `status` command shows these records, the current turn, the next scheduled check and outstanding human stops.
 
@@ -435,3 +458,23 @@ The public agent card at `GET /.well-known/agent-card.json` advertises the A2A 1
 The multi-host dashboard and tmux integration are tracked in the [product design](docs/superpowers/specs/2026-11-27-orbmux-design.md) and [milestone backlog](docs/tasks/first-agent-thread.md).
 
 Open the [session and workspace wireframes](docs/wireframes/sessions-and-workspaces.html) or the [agent conversation wireframes](docs/wireframes/agent-harness.html) in a browser to review the terminal UX offline.
+
+## Troubleshooting
+
+### Ctrl+G opens the wrong editor or cannot find vi
+
+Orbmux launches executables directly, so a Zsh alias like `alias vi=nvim` only works in your shell. If you see `could not open editor vi`, check whether the client or tmux has an explicit editor setting. A tmux server started before you exported `EDITOR` can have a different environment from your shell.
+
+```sh
+printenv EDITOR VISUAL
+tmux show-environment -g EDITOR
+tmux show-environment -g VISUAL
+```
+
+To use Neovim on the running tmux server, run `tmux set-environment -g EDITOR nvim` and press `Ctrl+G` again. To keep the setting across restarts, add this line to your tmux configuration before TPM loads.
+
+```tmux
+set-environment -g EDITOR nvim
+```
+
+If the client already inherited an editor setting, it takes precedence. Set `export EDITOR=nvim` in your shell and relaunch the client from that shell. Replace `nvim` with your preferred executable.

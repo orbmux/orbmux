@@ -210,6 +210,30 @@ impl Origin {
         cmd
     }
 
+    // detach-client -E runs in the attaching client's environment, which
+    // can predate an editor set on the server.
+    pub fn editor(&self) -> Option<String> {
+        let output = self
+            .tmux()
+            .args([
+                "display-message",
+                "-p",
+                "-t",
+                &self.session,
+                "#{EDITOR}\n#{VISUAL}",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout)
+            .ok()?
+            .lines()
+            .find(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    }
+
     fn attach(&self) -> Result<Command> {
         let listing = self
             .tmux()

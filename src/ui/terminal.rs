@@ -146,6 +146,7 @@ fn color(value: &str) -> Option<Color> {
 pub enum Shortcut {
     Prefix,
     Unbound,
+    Pane(KeyCode),
     Toggle,
     NewThread,
     RenameThread,
@@ -169,7 +170,12 @@ pub struct Shortcuts {
 }
 
 impl Shortcuts {
-    pub fn press(&mut self, settings: &Settings, event: KeyEvent) -> Option<Shortcut> {
+    pub fn press(
+        &mut self,
+        settings: &Settings,
+        event: KeyEvent,
+        multiple: bool,
+    ) -> Option<Shortcut> {
         let mut mods = event.modifiers;
         if matches!(event.code, KeyCode::Char(c) if c.is_uppercase()) {
             mods.remove(KeyModifiers::SHIFT);
@@ -187,6 +193,20 @@ impl Shortcuts {
                 Shortcut::Sessions
             } else if matches(",") {
                 Shortcut::RenameThread
+            } else if (matches!(event.code, KeyCode::Char('%' | '"'))
+                && (mods - KeyModifiers::SHIFT).is_empty())
+                || (multiple
+                    && mods.is_empty()
+                    && matches!(
+                        event.code,
+                        KeyCode::Char('o' | 'x' | 'z')
+                            | KeyCode::Left
+                            | KeyCode::Right
+                            | KeyCode::Up
+                            | KeyCode::Down
+                    ))
+            {
+                Shortcut::Pane(event.code)
             } else if let Some(index) = list_index(event, settings.base_index) {
                 Shortcut::SelectIndex(index)
             } else if prefix {

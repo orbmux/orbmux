@@ -6,6 +6,7 @@ rust-version = "1.89"
 publish = false
 
 [dependencies]
+orbmux-core = { git = "https://github.com/orbmux/orbmux-core.git", rev = "1459f5c14b66d5d931256f75d8f2819519453533", features = ["cli"] }
 anyhow = "1"
 base64 = "0.22"
 axum = "0.7"

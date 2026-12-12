@@ -120,8 +120,13 @@ pub fn transcript(state: &State) -> Vec<Entry> {
                 }
                 "activity" => entries.push(Entry::Tool {
                     summary: event.text.clone(),
-                    output: event.command.clone().unwrap_or_default(),
+                    output: String::new(),
                 }),
+                "command_detail" => {
+                    if let Some(Entry::Tool { output, .. }) = entries.last_mut() {
+                        output.clone_from(&event.text);
+                    }
+                }
                 "request" | "async_question" => {
                     if let Some(request) = requests.next() {
                         if event.kind == "async_question" {
