@@ -122,8 +122,23 @@ pub fn transcript(state: &State) -> Vec<Entry> {
                     summary: event.text.clone(),
                     output: event.command.clone().unwrap_or_default(),
                 }),
-                "request" => {
+                "request" | "async_question" => {
                     if let Some(request) = requests.next() {
+                        if event.kind == "async_question" {
+                            // The completed question replaces any prefix already
+                            // displayed as ordinary streaming agent text.
+                            streamed = true;
+                            if let Some(prefix) = request.text.strip_suffix(&event.text)
+                                && !prefix.is_empty()
+                                && let Some(Entry::Agent(text)) = entries.last_mut()
+                                && let Some(before) = text.strip_suffix(prefix)
+                            {
+                                text.truncate(before.trim_end_matches('\n').len());
+                                if text.is_empty() {
+                                    entries.pop();
+                                }
+                            }
+                        }
                         last_request = Some(&request.id);
                         entries.push(Entry::Request(request.clone()));
                     }

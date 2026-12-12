@@ -190,6 +190,8 @@ struct Decision {
     #[serde(flatten)]
     request: PendingRequest,
     state: RequestState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    non_blocking: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -343,17 +345,21 @@ impl TurnRecord {
         self.activity_at = at;
     }
 
-    pub(crate) fn pending(&self) -> Option<&PendingRequest> {
+    fn open_requests(&self) -> impl Iterator<Item = &Decision> {
         self.requests
             .iter()
-            .find(|r| r.state == RequestState::Open)
+            .filter(|r| r.state == RequestState::Open)
+    }
+
+    // Only blocking requests hold up peer work and change the A2A task state.
+    pub(crate) fn pending(&self) -> Option<&PendingRequest> {
+        self.open_requests()
+            .find(|r| !r.non_blocking)
             .map(|r| &r.request)
     }
 
     pub fn has_open_request(&self, id: &RequestId) -> bool {
-        self.requests
-            .iter()
-            .any(|d| d.state == RequestState::Open && d.request.id == *id)
+        self.open_requests().any(|d| d.request.id == *id)
     }
 
     fn open_request(
@@ -362,12 +368,14 @@ impl TurnRecord {
         kind: RequestKind,
         text: &str,
         approval_choices: ApprovalChoices,
+        non_blocking: bool,
     ) -> Result<bool> {
         if let Some(existing) = self.requests.iter().find(|d| d.request.id == id) {
             ensure!(
                 existing.request.kind == kind
                     && existing.request.text == text
-                    && existing.request.approval_choices == approval_choices,
+                    && existing.request.approval_choices == approval_choices
+                    && existing.non_blocking == non_blocking,
                 "conflicting request ID"
             );
             return Ok(false);
@@ -381,6 +389,7 @@ impl TurnRecord {
                 approval_choices,
             },
             state: RequestState::Open,
+            non_blocking,
         });
         Ok(true)
     }
@@ -419,6 +428,13 @@ pub enum ProviderEvent {
         text: String,
         #[serde(default)]
         approval_choices: ApprovalChoices,
+    },
+    #[serde(skip)]
+    AsyncQuestion {
+        id: RequestId,
+        text: String,
+        // The unstreamed portion of the message for the flat turn reply.
+        delta: String,
     },
     RequestResolved {
         id: RequestId,
@@ -504,8 +520,10 @@ impl State {
         let (execution_host, thread_id) =
             self.thread.split_once('/').expect("validated thread key");
         let turn = self.turns.last();
+        // Show optional questions to the operator after any blocking RPC.
         let pending = turn
-            .and_then(|t| t.pending().cloned())
+            .and_then(|t| t.open_requests().min_by_key(|r| r.non_blocking))
+            .map(|r| r.request.clone())
             .or_else(|| self.reported_question());
         let status = if pending.is_some() {
             Status::WaitingForYou
@@ -694,9 +712,22 @@ impl State {
                 text,
                 approval_choices,
             } => {
-                if turn.open_request(id, kind, &text, approval_choices)? {
+                if turn.open_request(id, kind, &text, approval_choices, false)? {
                     turn.transition_activity(&text, at);
                     history = Some(("request", text));
+                }
+            }
+            ProviderEvent::AsyncQuestion { id, text, delta } => {
+                if turn.open_request(
+                    id,
+                    RequestKind::Question,
+                    &text,
+                    ApprovalChoices::default(),
+                    true,
+                )? {
+                    turn.reply.push_str(&delta);
+                    turn.activity("Replying", at);
+                    history = Some(("async_question", delta));
                 }
             }
             ProviderEvent::RequestResolved { id, reply } => {
