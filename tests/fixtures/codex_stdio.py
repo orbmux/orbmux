@@ -150,6 +150,40 @@ def run_turn(request):
         rejected = turn_response(THREAD, turn)
         assert rejected["id"] == "unknown" and rejected["error"]["code"] == -32601
         complete()
+    elif prompt == "Async question":
+        delta("\n" + "\n".join(f"Before question {i:02}" for i in range(60)))
+        wait_step("ask", timeout=30)
+        question = {"type": "agentMessage", "id": "call_suite", "phase": "final_answer",
+                    "delivery": "async", "text": "Which suite?\n- Unit\n- Integration",
+                    "questions": [{"title": "Which suite?", "options": ["Unit", "Integration"]}]}
+        notify("item/completed", **scope, item=question)
+        notify("item/completed", **scope, item=question)
+        notify("item/agentMessage/delta", **scope, itemId="progress",
+               delta="\n".join(f"More work {i:02}" for i in range(60)))
+        steer = turn_response(THREAD, turn)
+        assert steer["method"] == "turn/steer"
+        assert steer["params"]["threadId"] == THREAD and steer["params"]["expectedTurnId"] == turn
+        assert [i["text"] for i in steer["params"]["input"]] == ["Run both"]
+        result(steer, {"turnId": turn})
+        notify("item/completed", **scope, item={"type": "agentMessage", "id": "done",
+               "text": "Both suites passed.", "questions": None})
+        complete(items=[question])
+    elif prompt == "Async and blocking":
+        notify("item/completed", **scope, item={"type": "agentMessage", "id": "notice",
+               "delivery": "async", "text": "Still working.", "questions": None})
+        notify("item/agentMessage/delta", **scope, itemId="call_target", delta="Which branch?")
+        question = {"type": "agentMessage", "id": "call_target", "delivery": "async", "text": "",
+                    "questions": [{"title": "Which branch?", "options": ["main", "release"]},
+                                  {"title": "Which suite?", "options": None}]}
+        notify("item/completed", **scope, item=question)
+        ask("item/commandExecution/requestApproval", 42, command="pwd")
+        assert turn_response(THREAD, turn) == {"id": 42, "result": {"decision": "decline"}}
+        steer = turn_response(THREAD, turn)
+        assert steer["method"] == "turn/steer"
+        send({"id": steer["id"], "error": {"code": -32602, "message": "Turn is ending"}})
+        wait_step("finish")
+        complete(items=[question, {"type": "agentMessage", "id": "last", "delivery": "async",
+                        "text": "Any notes?", "questions": [{"title": "Any notes?"}]}])
     elif prompt == "Report effort":
         delta("Running with " + params["effort"] + " effort")
         complete()

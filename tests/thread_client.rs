@@ -930,6 +930,43 @@ fn scrolling_a_live_stream_and_reopening_at_the_request_result_and_latest_update
 }
 
 #[test]
+fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    let reader = || tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    let pane = reader();
+    orb.run(&["say", "Async question"]);
+    tm.shows(&pane, "Before question 59");
+    tm.keys(&pane, &["PPage"]);
+    tm.shows(&pane, "Before question 20");
+    tm.keys(&pane, &["NPage"]);
+    tm.shows(&pane, "Before question 59");
+    fs::write(orb.dir.join("work/step-ask"), "").unwrap();
+    tm.shows(&pane, "Which suite?");
+    tm.shows(&pane, "- Integration");
+    tm.shows(&pane, "i answer");
+    tm.keys(&pane, &["NPage"; 5]);
+    tm.shows(&pane, "More work 59");
+    tm.close(&pane);
+    let dashboard = tm.dashboard(&orb, &[]);
+    tm.shows(&dashboard, "Question · Which suite?");
+    tm.close(&dashboard);
+    let pane = reader();
+    tm.shows(&pane, "Question on devbox");
+    assert_eq!(tm.capture(&pane).matches("Which suite?").count(), 1);
+    tm.keys(&pane, &["i"]);
+    tm.type_text(&pane, "Run both");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Both suites passed.");
+    tm.shows(&pane, "│ Run both");
+    let done = wait_status(&orb, "devbox/default", "turn_finished");
+    assert_eq!(done["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(done["turns"][0]["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(done["turns"][0]["requests"][0]["state"], "resolved");
+    assert!(done["summary"]["pending_request"].is_null());
+}
+
+#[test]
 fn an_answer_in_progress_stays_visible_and_bound_to_its_request_when_another_reader_answers() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);

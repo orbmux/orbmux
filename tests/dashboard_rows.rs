@@ -431,6 +431,47 @@ fn review_opens_the_current_version_and_an_accepted_or_intermediate_turn_follows
 }
 
 #[test]
+fn a_short_reader_keeps_the_question_and_answer_key_above_other_details() {
+    let mut summary = callback(Status::WaitingForYou);
+    let question = PendingRequest {
+        kind: RequestKind::Question,
+        turn_id: "turn3".into(),
+        id: RequestId::Text("suite".into()),
+        text: "Which suite?\n- Unit\n- Integration".into(),
+        approval_choices: Default::default(),
+    };
+    summary.pending_request = Some(question.clone());
+    let mut entries = vec![Entry::Request(question)];
+    entries.extend(filler(20));
+    let mut view = ThreadView::default();
+    let render = |v: &ThreadView| {
+        v.render(
+            &summary,
+            &entries,
+            36,
+            8,
+            Theme::default(),
+            &["/ commands".into(), "Esc dashboard".into()],
+        )
+    };
+    let first = render(&view);
+    let text = plain(&first.lines.join("\n"));
+    for label in ["Which suite?", "- Unit", "- Integration", "i answer"] {
+        assert!(text.contains(label), "{text}");
+    }
+    view.scroll_by(&first, isize::MAX);
+    let scrolled = render(&view);
+    assert!(matches!(scrolled.anchor, Anchor::Offscreen));
+    let text = plain(&scrolled.lines.join("\n"));
+    assert!(
+        text.contains("Which suite?") && text.contains("Background line 19"),
+        "{text}"
+    );
+    view.request_arrived();
+    assert_eq!(render(&view).lines, first.lines);
+}
+
+#[test]
 fn edits_an_inline_answer_without_losing_the_transcript_or_request_id() {
     let mut summary = callback(Status::WaitingForYou);
     summary.pending_request = Some(PendingRequest {
