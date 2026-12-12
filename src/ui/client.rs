@@ -1,3 +1,4 @@
+mod panes;
 use super::{
     autopilot::{Details as PilotDetails, Panel as PilotPanel},
     commands::{self, Picker as CommandPicker},
@@ -28,6 +29,7 @@ use crossterm::{
     event::{self, Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers},
     terminal::size,
 };
+use panes::{Axis, Panes, Rect};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -680,6 +682,61 @@ struct Dashboard {
 }
 
 impl Dashboard {
+    fn new(
+        config: &Config,
+        settings: Settings,
+        directory: Option<PathBuf>,
+        native_reader: Option<bool>,
+        attached: bool,
+    ) -> Self {
+        Self {
+            has_tmux_target: attached,
+            can_quit: !attached,
+            own_status_line: attached || std::env::var_os("TMUX").is_none(),
+            settings,
+            native_reader,
+            workspace: None,
+            empty_sessions: vec![],
+            help: false,
+            screen: Screen::List,
+            reader_views: HashMap::new(),
+            starting_directory: directory
+                .map(|path| config.workspace.join(path))
+                .unwrap_or_else(|| config.workspace.clone()),
+            rows: vec![],
+            hosts: vec![],
+            selected: String::new(),
+            current_thread: String::new(),
+            list_mode: ListMode::Active,
+            sessions: Sessions::default(),
+            ancestors: config
+                .parent
+                .as_ref()
+                .map(|p| p.path.clone())
+                .unwrap_or_default(),
+            scroll: 0,
+            notice: String::new(),
+            connection_error: String::new(),
+        }
+    }
+
+    fn sibling(&self, config: &Config) -> Self {
+        let mut app = Self::new(config, self.settings.clone(), None, None, !self.can_quit);
+        app.has_tmux_target = self.has_tmux_target;
+        app.starting_directory = self.starting_directory.clone();
+        app.workspace = self.workspace.clone();
+        app.selected = self.selected.clone();
+        if let Screen::Thread(reader) = &self.screen {
+            app.sessions.selected = session_key(&reader.data.summary);
+            app.list_mode = ListMode::Members;
+        } else {
+            app.sessions.selected = self.sessions.selected.clone();
+            app.list_mode = self.list_mode;
+            app.sessions.archived = self.sessions.archived;
+        }
+        app
+    }
+
     fn selected_index(&self) -> Option<usize> {
         self.rows.iter().position(|s| address(s) == self.selected)
     }
@@ -1243,6 +1300,11 @@ impl Dashboard {
             String::new(),
         ];
         if self.native_reader.is_none() {
+            keys.extend([
+                b.sequence(r#"% split right · " split below"#),
+                b.sequence("arrows focus pane · o cycle"),
+                b.sequence("z zoom · x close pane"),
+            ]);
             keys.push(format!(
                 "{} open numbered row or switch threads",
                 b.sequence("digit")
@@ -2042,35 +2104,13 @@ pub async fn run_view(
             .and_then(|pane| Settings::read(&pane).ok())
             .unwrap_or_default(),
     };
-    let mut app = Dashboard {
-        has_tmux_target: handoff.is_some(),
-        can_quit: handoff.is_none(),
-        own_status_line: handoff.is_some() || std::env::var_os("TMUX").is_none(),
+    let mut app = Dashboard::new(
+        config,
         settings,
+        directory,
         native_reader,
-        workspace: None,
-        empty_sessions: vec![],
-        help: false,
-        screen: Screen::List,
-        reader_views: HashMap::new(),
-        starting_directory: directory
-            .map(|path| config.workspace.join(path))
-            .unwrap_or_else(|| config.workspace.clone()),
-        rows: vec![],
-        hosts: vec![],
-        selected: String::new(),
-        current_thread: String::new(),
-        list_mode: ListMode::Active,
-        sessions: Sessions::default(),
-        ancestors: config
-            .parent
-            .as_ref()
-            .map(|p| p.path.clone())
-            .unwrap_or_default(),
-        scroll: 0,
-        notice: String::new(),
-        connection_error: String::new(),
-    };
+        handoff.is_some(),
+    );
     if let Some(key) = thread {
         app.open(api, key).await?;
         // A dedicated local reader gives a new tmux split the thread's saved cwd.
@@ -2086,6 +2126,7 @@ pub async fn run_view(
     }
     let mut theme = terminal::theme(&app.settings);
     let standalone = handoff.is_none() && std::env::var_os("TMUX").is_none();
+    let mut panes = Panes::new(app);
     let mut last_tmux = None;
     let mut shortcuts = Shortcuts::default();
     let mut reader_prefix = ReaderPrefix::Idle;
@@ -2094,22 +2135,29 @@ pub async fn run_view(
     loop {
         // Consume an already queued chord without flashing the list or waiting for more input.
         if matches!(reader_prefix, ReaderPrefix::Pending) && !event::poll(Duration::ZERO)? {
-            reader_prefix.show_list(&mut app, api, config).await;
+            reader_prefix.show_list(panes.active(), api, config).await;
             next = Instant::now() + REFRESH;
         }
         if Instant::now() >= next {
-            app.connection_error = match app.refresh(api, config).await {
-                Ok(()) => String::new(),
-                Err(e) => format!("Disconnected · {e}"),
-            };
+            for pane in &mut panes.items {
+                let app = &mut pane.app;
+                app.connection_error = match app.refresh(api, config).await {
+                    Ok(()) => String::new(),
+                    Err(e) => format!("Disconnected · {e}"),
+                };
+            }
             next = Instant::now() + REFRESH;
         }
-        if let Screen::Thread(reader) = &mut app.screen {
+        if let Screen::Thread(reader) = &mut panes.active().screen {
             reader.sync_commands(api).await;
         }
         let (w, h) = size()?;
         let (w, h) = (w as usize, h as usize);
-        let (lines, cursor) = app.frame(config, w, h, theme);
+        let area = Rect::new(w, h);
+        let ((lines, cursor), h) = panes.frame(config, area, theme);
+        let multiple = panes.items.len() > 1;
+        let closing = panes.closing;
+        let app = panes.active();
         terminal.draw(lines, cursor)?;
         let mut poll_for = next.saturating_duration_since(Instant::now());
         if matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
@@ -2121,22 +2169,35 @@ pub async fn run_view(
         }
         match event::read()? {
             Event::Resize(..) => terminal.resized(),
-            Event::Paste(content) => {
+            Event::Key(key) if closing && key.kind != KeyEventKind::Release => {
+                panes.closing = false;
+                if matches!(key.code, Key::Char('y' | 'Y')) {
+                    panes.close();
+                }
+            }
+            Event::Paste(content) if !closing => {
                 if let Some(text) = app.editor() {
                     text.push_str(&content.replace("\r\n", "\n").replace('\r', "\n"));
                 }
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if app.native_reader.is_none()
-                    && let Some(action) = shortcuts.press(&app.settings, key)
-                    && let Some(action) = reader_prefix.resolve(&mut app, api, config, action).await
+                    && let Some(action) = shortcuts.press(&app.settings, key, multiple)
+                    && let Some(action) = reader_prefix.resolve(app, api, config, action).await
                 {
                     if matches!(app.screen, Screen::RenameThread { .. })
-                        && !matches!(action, Shortcut::Toggle)
+                        && !matches!(action, Shortcut::Toggle | Shortcut::Pane(_))
                     {
                         continue;
                     }
                     match action {
+                        Shortcut::Pane(Key::Char('%')) => {
+                            panes.split(Axis::Columns, area, api, config).await
+                        }
+                        Shortcut::Pane(Key::Char('"')) => {
+                            panes.split(Axis::Rows, area, api, config).await
+                        }
+                        Shortcut::Pane(key) => panes.command(key, area),
                         Shortcut::Toggle => {
                             if standalone && last_tmux.is_none() {
                                 match Origin::current() {
@@ -2150,13 +2211,16 @@ pub async fn run_view(
                                     Ok(None) => return Ok(Exit::Detached),
                                     Ok(Some(next_origin)) => {
                                         *origin = next_origin;
-                                        app.has_tmux_target = true;
-                                        app.starting_directory.clone_from(&origin.directory);
-                                        app.settings = origin.settings.clone();
-                                        if let Screen::Thread(reader) = &mut app.screen {
-                                            reader.view.reply_key = Some(app.settings.reply);
+                                        for pane in &mut panes.items {
+                                            let app = &mut pane.app;
+                                            app.has_tmux_target = true;
+                                            app.starting_directory.clone_from(&origin.directory);
+                                            app.settings = origin.settings.clone();
+                                            if let Screen::Thread(reader) = &mut app.screen {
+                                                reader.view.reply_key = Some(app.settings.reply);
+                                            }
                                         }
-                                        theme = terminal::theme(&app.settings);
+                                        theme = terminal::theme(&origin.settings);
                                     }
                                     Err(e) => app.notice = e.to_string(),
                                 }

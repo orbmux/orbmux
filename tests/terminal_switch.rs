@@ -512,3 +512,63 @@ fn prompt_uses_tmux_editor_when_attaching_client_has_none() {
     client.keys(&["Enter", "i", "C-g"]);
     client.shows("› tmux-edit");
 }
+
+#[test]
+fn nested_splits_route_input_and_keep_drafts_across_zoom_and_handoff() {
+    let mut orb = Orb::new();
+    orb.start();
+    let rig = Rig::start(&orb);
+    rig.install();
+    let client = rig.attach("plain");
+    let capture = || {
+        rig.terminals
+            .run(&["capture-pane", "-p", "-t", &client.pane])
+    };
+    client.keys(&["C-b", "a"]);
+    client.shows("Enter open");
+    client.keys(&["Enter", "i"]);
+    client.text("left");
+    client.shows("› left");
+    client.keys(&["C-b"]);
+    client.shows("[0] default");
+    client.keys(&["%"]);
+    client.shows("▶ Pane 2");
+    assert!(capture().lines().next().unwrap().contains("Pane 1"));
+    client.keys(&["Enter", "i"]);
+    client.text("right");
+    client.shows("› right");
+    let resize = |width| {
+        rig.terminals
+            .run(&["resize-window", "-t", &client.pane, "-x", width]);
+    };
+    resize("42");
+    client.shows("small terminal");
+    assert!(!capture().contains("left"));
+    client.keys(&["C-b", "%"]);
+    client.shows("Pane too small to split");
+    resize("115");
+    client.shows("› left");
+    client.keys(&["C-b", "Left", "!"]);
+    client.shows("› left!");
+    assert!(capture().contains("› right"));
+    client.keys(&["C-b", "Right", "C-b", "\""]);
+    client.shows("▶ Pane 3");
+    assert!(capture().lines().skip(8).any(|l| l.contains("Pane 3")));
+    client.keys(&["C-b", "Up", "C-b", "z"]);
+    client.shows("▶ Pane 2 · zoom");
+    assert!(!capture().contains("left!"));
+    client.keys(&["C-b", "a"]);
+    client.shows("$");
+    client.keys(&["C-b", "a"]);
+    client.shows("▶ Pane 2 · zoom");
+    client.keys(&["C-b", "z", "C-b", "o", "C-b", "x"]);
+    client.shows("Close pane?");
+    client.keys(&["n"]);
+    client.shows("▶ Pane 3");
+    client.keys(&["C-b", "x", "y"]);
+    client.shows("▶ Pane 2");
+    assert!(!capture().contains("Pane 3"));
+    client.keys(&["C-b", "x", "y", "!"]);
+    client.shows("› left!!");
+    assert!(!capture().contains("Pane 1"));
+}

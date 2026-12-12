@@ -24,6 +24,23 @@ In the new thread composer or a parked draft, press **F2** to choose a provider.
 
 The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbmux -c /path/to/orb.json` for another orb, `orbmux start` to start the daemon in the background, or `orbmux serve` to run it in the foreground. Background startup writes to `orb.log` beside the config. [Orb configuration](#run-a-thread-with-codex)
 
+## Split the Orbmux view
+
+Press the prefix (standalone default `Ctrl+b`), release it, then press a key below. From a reader, the new pane opens the current session’s thread list. Choose another thread there or use `prefix c` to compose one. You can split any pane again.
+
+| After the prefix | Action |
+| --- | --- |
+| `%` | Open a pane on the right |
+| `"` | Open a pane below |
+| Arrow key | Focus a neighboring pane |
+| `o` | Cycle through panes |
+| `z` | Zoom the focused pane or restore the layout |
+| `x` then `y` | Close the focused pane and discard its unsent edits |
+
+Each pane keeps its own selection, scroll position and unsent text. Closing a pane leaves its threads running. The last pane stays open. If the terminal shrinks too far, Orbmux shows just the focused pane until the layout fits again.
+
+The layout belongs to this client and survives switching to tmux and back. Dedicated tmux thread tabs use tmux’s own pane commands.
+
 ## Use Orbmux with the tmux Plugin Manager
 
 Add this line above the TPM `run` line in your tmux configuration.
