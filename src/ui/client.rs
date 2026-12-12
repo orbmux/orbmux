@@ -38,8 +38,6 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 const REFRESH: Duration = Duration::from_millis(500);
-// Give a chord time to complete before replacing the reader with the session list.
-const PREFIX_LIST_DELAY: Duration = Duration::from_millis(250);
 pub(super) type Frame = (Vec<String>, Option<(usize, usize)>);
 
 pub(super) fn edit_text(text: &mut String, key: KeyEvent) {
@@ -598,7 +596,7 @@ enum ListMode {
 enum ReaderPrefix {
     #[default]
     Idle,
-    Waiting(Instant),
+    Pending,
     Browsing(Box<Reader>),
 }
 
@@ -629,7 +627,7 @@ impl ReaderPrefix {
         config: &Config,
         action: Shortcut,
     ) -> Option<Shortcut> {
-        if matches!(self, Self::Waiting(_)) && matches!(action, Shortcut::Unbound) {
+        if matches!(self, Self::Pending) && matches!(action, Shortcut::Unbound) {
             self.show_list(app, api, config).await;
         }
         if let Self::Browsing(reader) = std::mem::take(self) {
@@ -651,7 +649,7 @@ impl ReaderPrefix {
             && matches!(app.screen, Screen::Thread(_))
             && app.focused_thread().is_some()
         {
-            *self = Self::Waiting(Instant::now() + PREFIX_LIST_DELAY);
+            *self = Self::Pending;
         }
         Some(action)
     }
@@ -2089,9 +2087,8 @@ pub async fn run_view(
     let mut terminal = Terminal::open()?;
     let mut next = Instant::now() + REFRESH;
     loop {
-        if matches!(reader_prefix, ReaderPrefix::Waiting(at) if Instant::now() >= at)
-            && !event::poll(Duration::ZERO)?
-        {
+        // Consume an already queued chord without flashing the list or waiting for more input.
+        if matches!(reader_prefix, ReaderPrefix::Pending) && !event::poll(Duration::ZERO)? {
             reader_prefix.show_list(&mut app, api, config).await;
             next = Instant::now() + REFRESH;
         }
@@ -2110,9 +2107,6 @@ pub async fn run_view(
         let (lines, cursor) = app.frame(config, w, h, theme);
         terminal.draw(lines, cursor)?;
         let mut poll_for = next.saturating_duration_since(Instant::now());
-        if let ReaderPrefix::Waiting(at) = reader_prefix {
-            poll_for = poll_for.min(at.saturating_duration_since(Instant::now()));
-        }
         if matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
         {
             poll_for = poll_for.min(Duration::from_millis(40));

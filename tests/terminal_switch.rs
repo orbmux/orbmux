@@ -34,8 +34,14 @@ fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
     client.shows("[2] Beta");
     client.keys(&["2"]);
     client.shows("Second task");
+    let started = std::time::Instant::now();
     client.keys(&["C-g"]);
     client.shows("[0] Alpha");
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(200),
+        "prefix took {:?} to display the thread list",
+        started.elapsed()
+    );
     client.shows("[1] Beta");
     assert!(
         !rig.terminals
