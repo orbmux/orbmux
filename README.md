@@ -1,6 +1,12 @@
-# <img src="assets/logo.svg" alt="" width="32" height="32" align="middle"> Orbmux
+<p align="center">
+  <img src="assets/logo-badge.png" alt="Orbmux Orb cluster logo" width="128" height="128">
+</p>
+
+# Orbmux
 
 Orbmux pairs coding-agent threads on different machines. An **orb** owns a thread and runs its agent in a local workspace. A paired agent can ask a question, receive findings from the other machine, and use them in its next turn. **Autopilot** lets the owning orb start that next turn on a schedule toward a goal you set.
+
+The CLI, daemon, provider adapters, and tmux plugin live here. Thread lifecycle and review state live in [orbmux-core](https://github.com/orbmux/orbmux-core). Cargo fetches the pinned core revision when you build.
 
 ## Attach to Orbmux
 
@@ -23,7 +29,7 @@ The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbm
 Add this line above the TPM `run` line in your tmux configuration.
 
 ```tmux
-set -g @plugin 'danilpavlov/orbmux'
+set -g @plugin 'orbmux/orbmux'
 ```
 
 To install from your working tree, link it into TPM’s plugins directory before installing. For example, run this from the checkout if your tmux config is under `~/.config/tmux`.
@@ -71,7 +77,7 @@ Run `cargo test --locked` for the automated checks. Each feature also has a focu
 
 | Feature | Focused test |
 | --- | --- |
-| ORB-01a · Thread lifecycle and submitted versions | `cargo test --locked --bin orbmux lifecycle` |
+| ORB-01a · Thread lifecycle and submitted versions | `cargo test --locked --test thread_lifecycle` |
 | ORB-02a · Codex stdio transport | `cargo test --locked --test codex_protocol` |
 | ORB-04a · Dashboard and thread layouts | `cargo test --locked --test dashboard_rows` |
 | ORB-13a · Worktree creation and revision verification in temporary Git repositories | `cargo test --locked --test git_worktrees` |
@@ -404,7 +410,7 @@ A worker reads one JSON request on stdin and writes one JSON report on stdout. T
 
 The request’s `teammate_status` array contains the latest report from each reporting teammate. To receive changes during the same turn, command workers can read one JSON report per line from the inherited file descriptor named by `ORBMUX_TEAMMATE_STATUS_FD`. Each report carries the sender’s `host/thread` address in `sender`, its stable feature key in `sender_session`, the `task_id`, A2A `state`, `activity`, Unix time in seconds in `reported_at`, `turn_number` and `revision`. Codex receives these reports as additional context at turn start and through `turn/steer` while the turn runs. Status updates leave the turn allowance and pending operator decisions intact.
 
-Workers can also stream one JSON event per line before their final report, or finish the stream with a `completed`, `failed`, or `interrupted` event. A worker that emits a `started` event with a `provider_thread_id` receives that ID on its next turn. The orb associates stdout with the worker's claimed turn. For example, `{"event":"text_delta","text":"Checking the fixture"}` appends to its reply. A `request` carries its original string or numeric ID until a matching `request_resolved` or terminal event. A `readings` event can report any of `model`, `effort`, `context_used`, `context_limit` and `context_percent`. Omitted fields retain valid readings and an explicit null clears a field. Provider failures retain their structured error and partial reply. [Event types](src/model/lifecycle.rs) · [Streaming worker example](tests/fixtures/lifecycle_worker.py)
+Workers can also stream one JSON event per line before their final report, or finish the stream with a `completed`, `failed`, or `interrupted` event. A worker that emits a `started` event with a `provider_thread_id` receives that ID on its next turn. The orb associates stdout with the worker's claimed turn. For example, `{"event":"text_delta","text":"Checking the fixture"}` appends to its reply. A `request` carries its original string or numeric ID until a matching `request_resolved` or terminal event. A `readings` event can report any of `model`, `effort`, `context_used`, `context_limit` and `context_percent`. Omitted fields retain valid readings and an explicit null clears a field. Provider failures retain their structured error and partial reply. [Event types](https://github.com/orbmux/orbmux-core/blob/main/src/lifecycle.rs) · [Streaming worker example](tests/fixtures/lifecycle_worker.py)
 
 Each orb persists its inbox, outbox, goal and history beside its config. A sender retries undelivered messages. The recipient records the message ID before returning a receipt, so a retry produces one peer turn. If an orb restarts during a worker turn, it marks the interruption for human review before running more work. The `status` command shows these records, the current turn, the next scheduled check and outstanding human stops.
 

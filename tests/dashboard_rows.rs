@@ -1,10 +1,4 @@
-// Exercise the same projection as /threads in this binary-only crate.
-#[path = "../src"]
-mod orb {
-    #[allow(dead_code, unused_imports)]
-    pub mod model;
-}
-use orb::model;
+use orbmux_core as model;
 
 #[path = "../src/ui/dashboard.rs"]
 mod dashboard;

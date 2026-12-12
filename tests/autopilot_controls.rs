@@ -1,14 +1,9 @@
 mod common;
 #[path = "common/tmux.rs"]
 mod tmux;
-#[path = "../src"]
-mod orb {
-    #[allow(dead_code, unused_imports)]
-    pub mod model;
-}
 
 use common::Orb;
-use orb::model::{Control, Message, Outcome, ProviderEvent, Report, Source, State, ThreadContext};
+use orbmux_core::{Control, Message, Outcome, ProviderEvent, Report, Source, State, ThreadContext};
 use serde_json::{Value, json};
 use std::{
     fs,

@@ -655,6 +655,7 @@ dependencies = [
  "crossterm",
  "futures-util",
  "libc",
+ "orbmux-core",
  "reqwest",
  "serde",
  "serde_json",
@@ -663,6 +664,18 @@ dependencies = [
  "tokio",
  "unicode-segmentation",
  "unicode-width",
+ "uuid",
+]
+
+[[package]]
+name = "orbmux-core"
+version = "0.1.0"
+source = "git+https://github.com/orbmux/orbmux-core.git?rev=d633e8a0c7e2b686d8db50b028109a0d406246d1#d633e8a0c7e2b686d8db50b028109a0d406246d1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
  "uuid",
 ]
 

@@ -405,12 +405,10 @@ impl Runtime {
             catch_up: Vec::new().into_iter(),
         };
         let command = self.config.worker_for(request.provider)?;
-        request
-            .provider
-            .run(&command, request, replies, status, |event| {
-                self.save_event(request, event)
-            })
-            .await
+        crate::provider::run(&command, request, replies, status, |event| {
+            self.save_event(request, event)
+        })
+        .await
     }
 
     async fn run(self: Arc<Self>, launch: Launch) -> Result<()> {

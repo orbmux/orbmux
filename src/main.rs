@@ -4,7 +4,7 @@ mod catalog;
 mod config;
 mod daemon;
 mod hosts;
-mod model;
+use orbmux_core as model;
 mod plugins {
     pub mod review;
 }

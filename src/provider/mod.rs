@@ -85,62 +85,59 @@ pub struct OperatorReply {
     pub ack: oneshot::Sender<Result<()>>,
 }
 
-impl Provider {
-    pub async fn run<F: Future<Output = Result<Option<Uuid>>>>(
-        self,
-        command: &[String],
-        request: &Request,
-        replies: mpsc::Receiver<OperatorReply>,
-        status: TeammateUpdates<'_>,
-        mut observe: impl FnMut(ProviderEvent) -> F,
-    ) -> Result<Option<Report>> {
-        ensure!(
-            !request.input.pi_command || self == Self::Pi,
-            "this command belongs to Pi"
-        );
-        ensure!(
-            request.input.codex_command.is_none() || self == Self::Codex,
-            "this command belongs to Codex"
-        );
-        if let Some(root) = request.checkout_root.clone() {
-            let directory = request.directory.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::worktrees::feature::saved_checkout(&directory, &root)
-            })
-            .await??;
-        }
-        match self {
-            Self::Command => {
-                return worker::run(command, request, status, |event| {
-                    let saved = observe(event);
-                    async move { saved.await.map(|_| ()) }
-                })
-                .await;
-            }
-            Self::Codex => run_codex(command, request, replies, status, observe).await?,
-            Self::Pi if request.input.pi_command => {
-                pi::rpc::run_command(command, request, replies, observe).await?
-            }
-            Self::Pi => pi::run(command, request, observe).await?,
-            Self::ClaudeCode => {
-                let prompt = prompt_parts(request).join("\n\n");
-                claude::run(command, request, replies, prompt, observe).await?;
-            }
-            Self::ZCode => zcode::run(command, request, replies, status, observe).await?,
-            Self::OpenCode
-            | Self::Grok
-            | Self::Muse
-            | Self::DeepseekHarness
-            | Self::QwenCode
-            | Self::Antigravity
-            | Self::HermesAgent
-            | Self::MimoCode => {
-                let prompt = prompt_parts(request).join("\n\n");
-                acp::run(command, request, replies, prompt, observe).await?;
-            }
-        }
-        Ok(None)
+pub async fn run<F: Future<Output = Result<Option<Uuid>>>>(
+    command: &[String],
+    request: &Request,
+    replies: mpsc::Receiver<OperatorReply>,
+    status: TeammateUpdates<'_>,
+    mut observe: impl FnMut(ProviderEvent) -> F,
+) -> Result<Option<Report>> {
+    ensure!(
+        !request.input.pi_command || request.provider == Provider::Pi,
+        "this command belongs to Pi"
+    );
+    ensure!(
+        request.input.codex_command.is_none() || request.provider == Provider::Codex,
+        "this command belongs to Codex"
+    );
+    if let Some(root) = request.checkout_root.clone() {
+        let directory = request.directory.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::worktrees::feature::saved_checkout(&directory, &root)
+        })
+        .await??;
     }
+    match request.provider {
+        Provider::Command => {
+            return worker::run(command, request, status, |event| {
+                let saved = observe(event);
+                async move { saved.await.map(|_| ()) }
+            })
+            .await;
+        }
+        Provider::Codex => run_codex(command, request, replies, status, observe).await?,
+        Provider::Pi if request.input.pi_command => {
+            pi::rpc::run_command(command, request, replies, observe).await?
+        }
+        Provider::Pi => pi::run(command, request, observe).await?,
+        Provider::ClaudeCode => {
+            let prompt = prompt_parts(request).join("\n\n");
+            claude::run(command, request, replies, prompt, observe).await?;
+        }
+        Provider::ZCode => zcode::run(command, request, replies, status, observe).await?,
+        Provider::OpenCode
+        | Provider::Grok
+        | Provider::Muse
+        | Provider::DeepseekHarness
+        | Provider::QwenCode
+        | Provider::Antigravity
+        | Provider::HermesAgent
+        | Provider::MimoCode => {
+            let prompt = prompt_parts(request).join("\n\n");
+            acp::run(command, request, replies, prompt, observe).await?;
+        }
+    }
+    Ok(None)
 }
 
 async fn open_thread(peer: &mut Connection, request: &Request) -> Result<Value> {
