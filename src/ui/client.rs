@@ -88,6 +88,7 @@ fn session_panel<'a>(row: &'a ThreadSummary, ancestors: &[String]) -> Panel<'a> 
 struct Conversation {
     autopilot: PilotDetails,
     summary: ThreadSummary,
+    active_turn_id: Option<String>,
     entries: Vec<Entry>,
     saved_draft: bool,
     can_configure: bool,
@@ -167,6 +168,7 @@ impl Conversation {
                 summary,
                 entries: live::transcript(&state),
                 can_configure: state.can_configure_provider(),
+                active_turn_id: state.active.map(|turn| turn.id),
                 provider_settings: state.provider_settings,
                 default_provider,
                 saved_draft: state.draft.is_some(),
@@ -339,6 +341,10 @@ impl Reader {
 
     fn navigation(&self, width: usize, switch: Option<&str>) -> Vec<String> {
         let mut hints = Vec::new();
+        let active = self.data.active_turn_id.is_some();
+        if active && (self.view.draft.is_none() || self.view.reply_parked) {
+            hints.push("Esc interrupt".into());
+        }
         if self.supports_commands() && self.answer_to.is_none() && !self.view.selecting_command {
             hints.push("/ commands".into());
         }
@@ -353,6 +359,8 @@ impl Reader {
             hints.push(
                 if self.native {
                     "q close tab"
+                } else if active {
+                    "Backspace dashboard"
                 } else {
                     "Esc dashboard"
                 }
@@ -1362,6 +1370,12 @@ impl Dashboard {
                 }
                 .into(),
             );
+            if r.data.active_turn_id.is_some() {
+                keys.push("Esc interrupt turn".into());
+                if !r.native {
+                    keys.push("Backspace dashboard".into());
+                }
+            }
             if r.supports_commands() {
                 keys.push("/ agent commands".into());
             }
@@ -1997,8 +2011,16 @@ impl Dashboard {
                         }
                         self.refresh(api, config).await?;
                     }
-                    Key::Esc if self.native_reader.is_none() => {
-                        self.screen = Screen::List;
+                    Key::Esc | Key::Backspace => {
+                        if key.code == Key::Esc
+                            && let Some(turn_id) = reader.data.active_turn_id.clone()
+                        {
+                            reader.command(api, Control::Stop { turn_id }).await?;
+                        } else if self.native_reader.is_none() {
+                            self.screen = Screen::List;
+                        } else {
+                            return Ok(false);
+                        }
                         self.refresh(api, config).await?;
                     }
                     Key::Enter | Key::Char('1' | '2')

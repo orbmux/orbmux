@@ -810,6 +810,7 @@ fn park_reopen_approve_and_accept_the_displayed_result_in_a_real_terminal() {
     tm.keys(&pane, &["2"]);
     tm.shows(&pane, "Skipped reading the report.");
     tm.shows(&pane, "You declined this request.");
+    tm.shows(&pane, "Esc dashboard");
     let frame = tm.capture(&pane);
     let (before, _) = frame.split_once("Skipped reading the report.").unwrap();
     assert_eq!(
@@ -927,6 +928,22 @@ fn scrolling_a_live_stream_and_reopening_at_the_request_result_and_latest_update
             .count(),
         1
     );
+}
+
+#[test]
+fn escape_interrupts_the_displayed_turn_and_keeps_partial_output() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    orb.run(&["say", "Async question"]);
+    tm.shows(&pane, "Before question 59");
+    tm.shows(&pane, "Esc interrupt");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "You interrupted this turn.");
+    tm.shows(&pane, "Before question 59");
+    let state = orb.run(&["status"]);
+    assert!(state["active"].is_null());
+    assert_eq!(state["turns"][0]["outcome"]["kind"], "interrupted");
 }
 
 #[test]
@@ -1096,7 +1113,7 @@ fn reopening_the_dashboard_shows_background_states_on_their_session_and_host_row
     }
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "1 Allow once");
-    tm.keys(&pane, &["Escape"]);
+    tm.keys(&pane, &["BSpace"]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["Down", "Enter"]);
     tm.shows(&pane, "Fixture failure");
