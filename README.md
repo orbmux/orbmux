@@ -46,7 +46,7 @@ The plugin builds the client with Cargo. It requires Rust 1.89+ and tmux with `d
 2. In Orbmux, select a thread and press `Enter` to read it. Press `i` to reply, `prefix c` to compose a new thread, `prefix s` to browse sessions, or `prefix w` to choose a workspace.
 3. Use **`prefix a`** to return to the tmux pane you left. Switching back to Orbmux restores that terminal’s reader, scroll position and unsent text. `Esc` backs out one screen and stays in Orbmux when you reach the dashboard.
 
-Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. If `$EDITOR` is unset, Orbmux tries `$VISUAL`, then `vi`. Editor commands can include arguments such as `code --wait`.
+Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
 
 Orbmux takes the prefix, new-window shortcut, current-window style and active-pane border style from the tmux session where you switch. Set `@orbmux-key` to remap the switch, `@orbmux-new-window-key` for new threads, `@orbmux-workspace-key` for workspaces, and `@orbmux-reply-key` for replies. Set options before TPM loads. For example, prefix `C-a` and switch key `F2` give you `Ctrl+a F2` in both views. Press `?` in Orbmux for the active keys. Set `@orbmux-view` to `shell` for an Orbmux command shell on the terminal.
 
@@ -424,3 +424,23 @@ The public agent card at `GET /.well-known/agent-card.json` advertises the A2A 1
 The multi-host dashboard and tmux integration are tracked in the [product design](docs/superpowers/specs/2026-11-27-orbmux-design.md) and [milestone backlog](docs/tasks/first-agent-thread.md).
 
 Open the [session and workspace wireframes](docs/wireframes/sessions-and-workspaces.html) or the [agent conversation wireframes](docs/wireframes/agent-harness.html) in a browser to review the terminal UX offline.
+
+## Troubleshooting
+
+### Ctrl+G opens the wrong editor or cannot find vi
+
+Orbmux launches executables directly, so a Zsh alias like `alias vi=nvim` only works in your shell. If you see `could not open editor vi`, check whether the client or tmux has an explicit editor setting. A tmux server started before you exported `EDITOR` can have a different environment from your shell.
+
+```sh
+printenv EDITOR VISUAL
+tmux show-environment -g EDITOR
+tmux show-environment -g VISUAL
+```
+
+To use Neovim on the running tmux server, run `tmux set-environment -g EDITOR nvim` and press `Ctrl+G` again. To keep the setting across restarts, add this line to your tmux configuration before TPM loads.
+
+```tmux
+set-environment -g EDITOR nvim
+```
+
+If the client already inherited an editor setting, it takes precedence. Set `export EDITOR=nvim` in your shell and relaunch the client from that shell. Replace `nvim` with your preferred executable.

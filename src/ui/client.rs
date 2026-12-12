@@ -2198,7 +2198,7 @@ pub async fn run_view(
                     && let Some(prompt) = app.external_prompt()
                 {
                     drop(terminal);
-                    let result = prompt.edit();
+                    let result = prompt.edit(handoff.as_deref());
                     terminal = Terminal::open()?;
                     app.notice = result.err().map_or_else(String::new, |e| format!("{e:#}"));
                     next = Instant::now();

@@ -489,3 +489,25 @@ fn a_direct_orbmux_client_can_visit_tmux_and_resume_its_reader() {
         |panes| !panes.lines().any(|id| id == p),
     );
 }
+
+#[test]
+fn prompt_uses_tmux_editor_when_attaching_client_has_none() {
+    let mut orb = Orb::new();
+    orb.start();
+    let rig = Rig::start(&orb);
+    for name in ["EDITOR", "VISUAL"] {
+        rig.terminals.run(&["set-environment", "-g", name, ""]);
+    }
+    rig.install();
+    let client = rig.attach("plain");
+    client.keys(&["C-b", "a"]);
+    client.shows("Enter open");
+    rig.server.run(&[
+        "set-environment",
+        "-g",
+        "EDITOR",
+        r#"sh -c 'echo tmux-edit > "$1"' editor"#,
+    ]);
+    client.keys(&["Enter", "i", "C-g"]);
+    client.shows("› tmux-edit");
+}

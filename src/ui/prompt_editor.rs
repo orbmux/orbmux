@@ -1,6 +1,14 @@
+use crate::tmux::handoff::Origin;
 use anyhow::{Context, Result, ensure};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use std::{env, fmt::Write, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::{
+    env,
+    fmt::Write,
+    fs, io,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Command, ExitStatus},
+};
 
 const DIVIDER: &str = "--- Write your prompt below this line ---";
 
@@ -15,7 +23,7 @@ pub(super) struct Prompt<'a> {
 }
 
 impl Prompt<'_> {
-    pub fn edit(self) -> Result<()> {
+    pub fn edit(self, origin: Option<&Origin>) -> Result<()> {
         // Editors can replace the file on save and leave backups alongside it.
         let directory = tempfile::Builder::new()
             .prefix("orbmux-prompt-")
@@ -42,7 +50,7 @@ impl Prompt<'_> {
         let draft_line = document.lines().count() + 1;
         writeln!(document, "{}", self.draft)?;
         fs::write(&path, document).context("writing the prompt file")?;
-        run_editor(&path, draft_line)?;
+        run_editor(&path, draft_line, origin)?;
 
         let saved = fs::read_to_string(path).context("reading the edited prompt")?;
         let mut lines = saved.lines();
@@ -58,14 +66,43 @@ impl Prompt<'_> {
     }
 }
 
-fn run_editor(path: &Path, draft_line: usize) -> Result<()> {
+fn run_editor(path: &Path, draft_line: usize, origin: Option<&Origin>) -> Result<()> {
     let setting = ["EDITOR", "VISUAL"]
         .iter()
         .filter_map(|name| env::var(name).ok())
         .find(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "vi".into());
-    let words = shlex::split(&setting).context("invalid quoting in editor command")?;
-    let (program, args) = words.split_first().context("empty editor command")?;
+        .or_else(|| origin.and_then(Origin::editor));
+    let status = if let Some(setting) = setting {
+        let words = shlex::split(&setting).context("invalid quoting in editor command")?;
+        let (program, args) = words.split_first().context("empty editor command")?;
+        launch(program, args, path, draft_line)
+            .with_context(|| format!("could not open editor {program}"))?
+    } else {
+        default_editor(|program| launch(program, &[], path, draft_line))?
+    };
+    ensure!(
+        status.success(),
+        "Editor exited with {status}. Your original draft was kept."
+    );
+    Ok(())
+}
+
+fn default_editor(mut start: impl FnMut(&str) -> io::Result<ExitStatus>) -> Result<ExitStatus> {
+    for program in ["vi", "vim", "nvim", "nano"] {
+        match start(program) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            result => return result.with_context(|| format!("could not open editor {program}")),
+        }
+    }
+    anyhow::bail!("No editor found. Set EDITOR or VISUAL before starting Orbmux.")
+}
+
+fn launch(
+    program: &str,
+    args: &[String],
+    path: &Path,
+    draft_line: usize,
+) -> io::Result<ExitStatus> {
     let mut command = Command::new(program);
     command.args(args);
     let name = Path::new(program).file_name().and_then(|n| n.to_str());
@@ -77,13 +114,27 @@ fn run_editor(path: &Path, draft_line: usize) -> Result<()> {
     {
         command.arg(format!("+{draft_line}"));
     }
-    let status = command
-        .arg(path)
-        .status()
-        .with_context(|| format!("could not open editor {program}"))?;
-    ensure!(
-        status.success(),
-        "Editor exited with {status}. Your original draft was kept."
-    );
-    Ok(())
+    command.arg(path).status()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn missing_vi_tries_vim_and_stops_even_on_unsuccessful_exit() {
+        let mut attempts = Vec::new();
+        let status = default_editor(|program| {
+            attempts.push(program.to_owned());
+            match program {
+                "vi" => Err(io::ErrorKind::NotFound.into()),
+                "vim" => Ok(ExitStatus::from_raw(1 << 8)),
+                _ => panic!("unexpected editor {program}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, ["vi", "vim"]);
+        assert_eq!(status.code(), Some(1));
+    }
 }
