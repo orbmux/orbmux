@@ -179,6 +179,38 @@ fn streams_while_waiting_and_routes_each_response_to_its_original_request() {
 }
 
 #[test]
+fn async_questions_yield_to_approvals_and_close_with_the_turn() {
+    let orb = scripted_orb();
+    orb.run(&["say", "Async and blocking"]);
+    let waiting = until(&orb, 8, |s| s["summary"]["pending_request"]["id"] == 42);
+    let turn = waiting["active"]["id"].as_str().unwrap();
+    orb.run(&["decline", turn, "42"]);
+    let state = orb.run(&["status"]);
+    let request = &state["summary"]["pending_request"];
+    assert_eq!(request["kind"], "question");
+    assert_eq!(
+        request["text"],
+        "Which branch?\n- main\n- release\nWhich suite?"
+    );
+    let id = request["id"].as_str().unwrap();
+    rejected(&orb, &["approve", turn, id]);
+    rejected(&orb, &["answer", turn, id, "main, unit"]);
+    assert_eq!(orb.run(&["status"])["summary"]["pending_request"], *request);
+    fs::write(orb.dir.join("work/step-finish"), "").unwrap();
+    let done = finished(&orb, 1);
+    assert_eq!(done["summary"]["status"], "turn_finished");
+    assert!(done["summary"]["pending_request"].is_null());
+    assert_eq!(done["turns"][0]["requests"].as_array().unwrap().len(), 3);
+    assert_eq!(done["turns"][0]["requests"][0]["state"], "closed");
+    assert_eq!(done["turns"][0]["requests"][2]["state"], "closed");
+    assert_eq!(
+        done["turns"][0]["reply"],
+        "First \n\nStill working.\n\nWhich branch?\n- main\n- release\nWhich suite?\n\nAny notes?"
+    );
+    rejected(&orb, &["answer", turn, id, "late answer"]);
+}
+
+#[test]
 fn accepts_single_answers_and_applies_or_declines_the_requested_permission_scope() {
     let orb = scripted_orb();
     orb.run(&["say", "Permission scope"]);

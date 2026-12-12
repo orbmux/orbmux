@@ -17,7 +17,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use codex::Connection;
-use events::{Incoming, TurnEvents};
+use events::{Incoming, Outgoing, TurnEvents};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -444,13 +444,20 @@ async fn run_codex<F: Future<Output = Result<Option<Uuid>>>>(
             },
             Some(OperatorReply { reply, ack }) = replies.recv() => {
                 let result = match events.response(&reply.id, &reply.decision) {
-                    Err(error) => {
-                        let _ = ack.send(Err(error));
-                        continue;
+                    Ok(Outgoing::Response(value)) => {
+                        peer.respond(&reply.id, value).await?;
+                        Ok(())
                     }
-                    Ok(value) => value,
+                    Ok(Outgoing::Steer(params)) => peer.call("turn/steer", params).await.and_then(|result| {
+                        ensure!(result["turnId"] == turn, "Codex steered a different turn");
+                        Ok(())
+                    }),
+                    Err(error) => Err(error),
                 };
-                peer.respond(&reply.id, result).await?;
+                if let Err(error) = result {
+                    let _ = ack.send(Err(error));
+                    continue;
+                }
                 let resolved = events.resolve(reply.id, Some(reply.decision)).context("Codex request already resolved")?;
                 observe(resolved).await?;
                 let _ = ack.send(Ok(()));
@@ -488,12 +495,9 @@ async fn run_codex<F: Future<Output = Result<Option<Uuid>>>>(
             Some(Incoming::Event(event)) => {
                 observe(event).await?;
             }
-            Some(Incoming::Finished {
-                remaining_text,
-                outcome,
-            }) => {
-                for text in remaining_text {
-                    observe(ProviderEvent::TextDelta { text }).await?;
+            Some(Incoming::Finished { remaining, outcome }) => {
+                for event in remaining {
+                    observe(event).await?;
                 }
                 if matches!(outcome, ProviderEvent::Completed)
                     && let Some(event) = events.final_peer_message()

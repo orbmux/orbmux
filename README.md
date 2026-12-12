@@ -65,6 +65,8 @@ The plugin builds the client with Cargo. It requires Rust 1.89+ and tmux with `d
 
 Press `F5` to keep a follow-up draft in the current client until you close it. Press `i` to resume editing or `Enter` to send it.
 
+When Codex asks a question, the dashboard shows **Waiting for you** and a preview. Open the thread to see the question and its suggested answers. Press `i`, type your answer, then press `Enter`. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
+
 Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
 
 Orbmux takes the prefix, new-window shortcut, current-window style and active-pane border style from the tmux session where you switch. Set `@orbmux-key` to remap the switch, `@orbmux-new-window-key` for new threads, `@orbmux-workspace-key` for workspaces, and `@orbmux-reply-key` for replies. Set options before TPM loads. For example, prefix `C-a` and switch key `F2` give you `Ctrl+a F2` in both views. Press `?` in Orbmux for the active keys. Set `@orbmux-view` to `shell` for an Orbmux command shell on the terminal.
@@ -354,7 +356,7 @@ orbmux -c orb.json approve TURN_ID REQUEST_ID
 orbmux -c orb.json decline TURN_ID REQUEST_ID
 ```
 
-Pass a numeric request ID as `7` and a string containing that number as `'"7"'`. If a request groups multiple questions, pass a JSON object such as `'{"branch":"main","suite":"unit"}'` as the answer. To repeat the two-turn check with your own Codex account, run `cargo test --locked --test provider_events live_installed_codex -- --ignored --nocapture`.
+Pass a numeric request ID as `7` and a string containing that number as `'"7"'`. If a request groups multiple questions with bracketed IDs, pass a JSON object such as `'{"branch":"main","suite":"unit"}'` as the answer. For asynchronous Codex questions, answer in plain text. To repeat the two-turn check with your own Codex account, run `cargo test --locked --test provider_events live_installed_codex -- --ignored --nocapture`.
 
 ## Detach or stop a turn
 

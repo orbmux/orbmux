@@ -319,6 +319,11 @@ impl Reader {
             self.commands = CommandPicker::new(menu, started);
             self.view.selecting_command = false;
         }
+        if next.summary.pending_request.is_some()
+            && next.summary.pending_request != self.data.summary.pending_request
+        {
+            self.view.request_arrived();
+        }
         self.data = next;
         self.view.first_prompt &= self.data.needs_first_prompt();
         Ok(())
@@ -937,6 +942,9 @@ impl Dashboard {
         self.selected.clone_from(&key);
         self.current_thread.clone_from(&key);
         let (mut view, answer_to) = self.reader_views.remove(&key).unwrap_or_default();
+        if data.summary.pending_request.is_some() {
+            view.request_arrived();
+        }
         view.selecting_command = false;
         view.reply_key = Some(self.settings.reply);
         view.first_prompt = data.needs_first_prompt();

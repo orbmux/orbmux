@@ -670,7 +670,7 @@ dependencies = [
 [[package]]
 name = "orbmux-core"
 version = "0.1.0"
-source = "git+https://github.com/orbmux/orbmux-core.git?rev=d40321d4a68b7d19a1025ec0899977a3e8c404e0#d40321d4a68b7d19a1025ec0899977a3e8c404e0"
+source = "git+https://github.com/orbmux/orbmux-core.git?rev=1459f5c14b66d5d931256f75d8f2819519453533#1459f5c14b66d5d931256f75d8f2819519453533"
 dependencies = [
  "anyhow",
  "clap",

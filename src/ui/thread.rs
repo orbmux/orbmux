@@ -107,6 +107,14 @@ impl ThreadView {
         self.position = Position::Open;
     }
 
+    pub fn request_arrived(&mut self) {
+        // Keep a deliberate scroll into history, but following the tail
+        // should behave like opening the reader at the new request.
+        if matches!(self.position, Position::Bottom) {
+            self.focus_attention();
+        }
+    }
+
     pub fn scroll_by(&mut self, frame: &ThreadFrame, delta: isize) {
         let top = frame.top.saturating_add_signed(delta);
         if top >= frame.max_top {
@@ -218,7 +226,13 @@ impl ThreadView {
             if frame.lines.len() + 1 < footer_row {
                 frame.lines.push(String::new());
             }
-            let status = clip(summary.status.label(), inner);
+            let status = match (&frame.anchor, &summary.pending_request) {
+                (Anchor::Offscreen, Some(request)) if request.kind == RequestKind::Question => {
+                    let title = request.text.lines().next().unwrap_or_default();
+                    clip(&format!("{} · {title}", summary.status.label()), inner)
+                }
+                _ => clip(summary.status.label(), inner),
+            };
             frame.lines.push(paint(&status, theme.prompt));
         }
         frame.lines.resize(footer_row, String::new());
@@ -453,10 +467,21 @@ impl ThreadView {
         } else {
             readings(&s.readings, width, theme)
         };
-        tail.extend(fields(hints, width).iter().map(|line| muted(line)));
+        let mut hints = fields(hints, width);
+        let request = matches!(body.anchor, Anchor::Request(_));
+        // Reserve room for the request heading, question, two choices and status.
+        let reserve = if request { 5 } else { 4 };
+        if request {
+            let key_rows = height.saturating_sub(reserve + 1).max(1);
+            if tail.len() + hints.len() > key_rows {
+                tail.clear();
+            }
+            hints.truncate(key_rows);
+        }
+        tail.extend(hints.iter().map(|line| muted(line)));
         // Give short panes to the exchange first. Long drafts scroll inside
         // their band, leaving space for the last reply and the turn status.
-        let room = height.saturating_sub(tail.len() + 4).max(1);
+        let room = height.saturating_sub(tail.len() + reserve).max(1);
         let (mut footer, cursor) = prompt_band(&prompt, writing, width, room, theme);
         footer.extend(tail);
         footer.truncate(height);

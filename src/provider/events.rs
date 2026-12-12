@@ -1,4 +1,4 @@
-use super::{Decision, codex::Message};
+use super::{Decision, codex::Message, text_input};
 use crate::model::{
     ProviderEvent, check_text,
     lifecycle::{ApprovalChoices, ReadingUpdate, RequestId, RequestKind},
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 pub enum Incoming {
     Event(ProviderEvent),
     Finished {
-        remaining_text: Vec<String>,
+        remaining: Vec<ProviderEvent>,
         outcome: ProviderEvent,
     },
     Tool {
@@ -24,6 +24,11 @@ pub enum Incoming {
         reason: String,
         on_current_turn: bool,
     },
+}
+
+pub enum Outgoing {
+    Response(Value),
+    Steer(Value),
 }
 
 fn reading<T: DeserializeOwned>(source: &Value, key: &str) -> Result<Option<Option<T>>> {
@@ -44,6 +49,7 @@ pub fn settings(source: &Value, effort_key: &str) -> Result<ProviderEvent> {
 
 enum Pending {
     Questions(Vec<String>),
+    AsyncQuestion,
     Approval(ApprovalChoices),
     Permissions(Value),
 }
@@ -123,6 +129,39 @@ fn questions(params: &Value) -> Result<(Pending, String)> {
         }
     }
     Ok((Pending::Questions(ids), lines.join("\n")))
+}
+
+// Codex normally supplies a rendered copy in text. Keep any accompanying
+// context, but also handle snapshots that only supply the structured questions.
+fn async_question(item: &Value) -> Option<String> {
+    let questions = item["questions"].as_array()?;
+    let rendered = item["text"].as_str().unwrap_or_default();
+    let mut lines = Vec::new();
+    if !rendered.trim().is_empty() {
+        lines.push(rendered.to_owned());
+    }
+    let mut found = false;
+    for question in questions {
+        let Some(title) = question["title"].as_str().filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        found = true;
+        if !rendered.contains(title) {
+            lines.push(title.into());
+        }
+        if let Some(options) = question["options"].as_array() {
+            for option in options.iter().filter_map(Value::as_str) {
+                if !option.trim().is_empty()
+                    && !rendered
+                        .lines()
+                        .any(|line| line.trim_start_matches("- ") == option)
+                {
+                    lines.push(format!("- {option}"));
+                }
+            }
+        }
+    }
+    found.then(|| lines.join("\n"))
 }
 
 pub struct TurnEvents {
@@ -263,6 +302,10 @@ impl TurnEvents {
             Pending::Approval(choices) => *choices,
             _ => ApprovalChoices::default(),
         };
+        ensure!(
+            !matches!(self.pending.get(&id), Some(Pending::AsyncQuestion)),
+            "conflicting Codex request ID"
+        );
         self.pending.insert(id.clone(), pending);
         Ok(Incoming::Event(ProviderEvent::Request {
             id,
@@ -272,14 +315,28 @@ impl TurnEvents {
         }))
     }
 
-    pub fn response(&self, id: &RequestId, action: &Decision) -> Result<Value> {
-        self.pending
+    pub fn response(&self, id: &RequestId, action: &Decision) -> Result<Outgoing> {
+        let pending = self
+            .pending
             .get(id)
-            .context("no open Codex request with this ID")?
-            .response(action)
+            .context("no open Codex request with this ID")?;
+        if let (Pending::AsyncQuestion, Decision::Answer { text }) = (pending, action) {
+            check_text(text)?;
+            // An async message has no outstanding server RPC. Steer only the
+            // turn that asked, and keep the question open on rejection.
+            Ok(Outgoing::Steer(json!({
+                "threadId": self.thread, "expectedTurnId": self.turn,
+                "input": [text_input(text.clone())]
+            })))
+        } else {
+            pending.response(action).map(Outgoing::Response)
+        }
     }
 
     pub fn resolve(&mut self, id: RequestId, reply: Option<Decision>) -> Option<ProviderEvent> {
+        if reply.is_none() && matches!(self.pending.get(&id), Some(Pending::AsyncQuestion)) {
+            return None;
+        }
         self.pending.remove(&id)?;
         self.resolved.insert(id.clone());
         Some(ProviderEvent::RequestResolved { id, reply })
@@ -335,18 +392,15 @@ impl TurnEvents {
                     },
                     status => bail!("unexpected completed Codex turn status {status}"),
                 };
-                let mut remaining_text = Vec::new();
+                let mut remaining = Vec::new();
                 if let Some(items) = turn["items"].as_array() {
                     for item in items {
-                        if let Some(text) = self.completed_text(item)? {
-                            remaining_text.push(text);
+                        if let Some(event) = self.completed_message(item)? {
+                            remaining.push(event);
                         }
                     }
                 }
-                return Ok(Some(Incoming::Finished {
-                    remaining_text,
-                    outcome,
-                }));
+                return Ok(Some(Incoming::Finished { remaining, outcome }));
             }
             _ if params["turnId"] != self.turn => None,
             "item/agentMessage/delta" | "item/plan/delta" => self
@@ -422,8 +476,26 @@ impl TurnEvents {
         })
     }
 
-    fn completed_message(&mut self, item: &Value) -> Result<Option<String>> {
+    fn completed_agent_message(&mut self, item: &Value) -> Result<Option<ProviderEvent>> {
         let id = field(item, "id")?;
+        if matches!(self.messages.get(id), Some(None)) {
+            return Ok(None);
+        }
+        if let Some(text) = async_question(item) {
+            let request_id = RequestId::Text(format!("codex-async/{id}"));
+            ensure!(
+                !self.pending.contains_key(&request_id) && !self.resolved.contains(&request_id),
+                "conflicting Codex request ID"
+            );
+            self.pending
+                .insert(request_id.clone(), Pending::AsyncQuestion);
+            let delta = self.message_text(id, &text, true).unwrap_or_default();
+            return Ok(Some(ProviderEvent::AsyncQuestion {
+                id: request_id,
+                text,
+                delta,
+            }));
+        }
         let text = field(item, "text")?;
         if let Some(turn) = &self.legacy_peer_turn {
             #[derive(Deserialize)]
@@ -439,17 +511,21 @@ impl TurnEvents {
                     .map(|e| (id.into(), e.message));
             }
         }
-        Ok(self.message_text(id, text, true))
+        Ok(self
+            .message_text(id, text, true)
+            .map(|text| ProviderEvent::TextDelta { text }))
     }
 
-    fn completed_text(&mut self, item: &Value) -> Result<Option<String>> {
+    fn completed_message(&mut self, item: &Value) -> Result<Option<ProviderEvent>> {
         let text = match item["type"].as_str() {
-            Some("agentMessage") => return self.completed_message(item),
+            Some("agentMessage") => return self.completed_agent_message(item),
             Some("plan") => field(item, "text")?,
             Some("exitedReviewMode") => field(item, "review")?,
             _ => return Ok(None),
         };
-        Ok(self.message_text(field(item, "id")?, text, true))
+        Ok(self
+            .message_text(field(item, "id")?, text, true)
+            .map(|text| ProviderEvent::TextDelta { text }))
     }
 
     pub fn final_peer_message(&mut self) -> Option<ProviderEvent> {
@@ -464,9 +540,7 @@ impl TurnEvents {
         let kind = field(item, "type")?;
         let detail = match kind {
             "agentMessage" | "plan" | "exitedReviewMode" if completed => {
-                return Ok(self
-                    .completed_text(item)?
-                    .map(|text| ProviderEvent::TextDelta { text }));
+                return self.completed_message(item);
             }
             "commandExecution" => field(item, "command")?,
             "fileChange" => "File changes",
