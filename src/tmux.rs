@@ -19,11 +19,7 @@ use crossterm::{
     event::{self, Event, KeyCode, KeyEventKind},
     terminal::size,
 };
-use std::{
-    env,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{env, path::Path, process::Command};
 use uuid::Uuid;
 
 #[derive(Subcommand)]
@@ -291,7 +287,6 @@ async fn picker(api: &Api<'_>, config: &Config, local: &Path, viewer: &Viewer) -
     }
     let session = &sessions[selected];
     let key = session.key();
-    let directory = PathBuf::from(display(&viewer.pane, "#{pane_current_path}")?);
     let id = Uuid::new_v4();
     let mut hosts = vec![me.to_owned()];
     let listed: Result<Vec<HostInfo>> =
@@ -340,7 +335,7 @@ async fn picker(api: &Api<'_>, config: &Config, local: &Path, viewer: &Viewer) -
             text: String::new(),
             provider_settings: Default::default(),
             private_checkout: None,
-            directory: (host == me).then(|| directory.clone()),
+            directory: None,
         };
         let row: Result<ThreadSummary> = api::json(
             api.post("/threads")

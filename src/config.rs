@@ -25,6 +25,7 @@ pub struct Config {
     pub parent: Option<ParentLink>,
     #[serde(default)]
     pub children: Vec<ChildLink>,
+    #[serde(default = "default_workspace")]
     pub workspace: PathBuf,
     #[serde(default)]
     pub provider: Provider,
@@ -48,6 +49,10 @@ pub fn valid_id(part: &str) -> bool {
         && part
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+}
+
+fn default_workspace() -> PathBuf {
+    PathBuf::from("$HOME")
 }
 
 pub fn default_path() -> Result<PathBuf> {
@@ -215,6 +220,12 @@ impl Config {
             config.worker.first().is_some_and(|s| !s.is_empty()),
             "worker must contain an executable"
         );
+        if let Ok(relative) = config.workspace.strip_prefix("$HOME") {
+            let home = std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .context("set HOME or configure workspace in orb.json")?;
+            config.workspace = PathBuf::from(home).join(relative);
+        }
         config.workspace = directory
             .join(&config.workspace)
             .canonicalize()

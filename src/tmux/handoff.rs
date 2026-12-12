@@ -324,15 +324,7 @@ pub async fn enter(api: &Api<'_>, config: &Config, path: &Path, data: &str) -> R
             .context("opening the Orbmux shell")
             .map(|_| client::Exit::Close)
     } else {
-        client::run_view(
-            api,
-            config,
-            None,
-            Some(origin.directory.clone()),
-            None,
-            Some(&mut origin),
-        )
-        .await
+        client::run_view(api, config, None, None, None, Some(&mut origin)).await
     };
     match result {
         Ok(client::Exit::Detached) => return Ok(()),

@@ -2314,7 +2314,6 @@ pub async fn run_view(
                                         for pane in &mut panes.items {
                                             let app = &mut pane.app;
                                             app.has_tmux_target = true;
-                                            app.starting_directory.clone_from(&origin.directory);
                                             app.settings = origin.settings.clone();
                                             if let Screen::Thread(reader) = &mut app.screen {
                                                 reader.view.reply_key = Some(app.settings.reply);
