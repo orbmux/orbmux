@@ -266,7 +266,7 @@ orbmux -c orb.json --thread "$thread" send
 
 ## Share a feature checkout
 
-The first shared Git thread in a session on an execution host saves its worktree root. Later threads there share the same files, including uncommitted edits. The local tmux popup takes its starting directory from the invoking pane. For the CLI, `park --directory PATH` selects a starting directory on the execution host and defaults to its configured workspace. Before a session has a shared checkout, each non-Git thread keeps its own starting directory across restarts. The reader shows the execution host in its header. Press `?` for the current branch and full checkout path. Both are also available in `status`.
+The first shared Git thread in a session on an execution host saves its worktree root. Later threads there share the same files, including uncommitted edits. New sessions and tabs start in the execution host’s `$HOME` by default, including when opened from tmux. To change the default, set `"workspace": "$HOME/projects"` in `orb.json` and restart the orb. Relative paths resolve from the config directory. Use `dashboard --directory PATH` or `park --directory PATH` to override the default. Before a session has a shared checkout, each non-Git thread keeps its own starting directory across restarts. The reader shows the execution host in its header. Press `?` for the current branch and full checkout path. Both are also available in `status`.
 
 To use a separate worktree for one attempt, pass its path to `--private-checkout`. To create that worktree first, select a thread in the source repository and give the new branch a base.
 
