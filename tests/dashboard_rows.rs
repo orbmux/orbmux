@@ -450,7 +450,12 @@ fn a_short_reader_keeps_the_question_and_answer_key_above_other_details() {
     };
     let first = render(&view);
     let text = plain(&first.lines.join("\n"));
-    for label in ["Which suite?", "- Unit", "- Integration", "i answer"] {
+    for label in [
+        "Which suite?",
+        "- Unit",
+        "- Integration",
+        "i or Enter to answer",
+    ] {
         assert!(text.contains(label), "{text}");
     }
     view.scroll_by(&first, isize::MAX);

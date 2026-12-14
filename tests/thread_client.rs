@@ -810,6 +810,7 @@ fn park_reopen_approve_and_accept_the_displayed_result_in_a_real_terminal() {
     tm.keys(&pane, &["2"]);
     tm.shows(&pane, "Skipped reading the report.");
     tm.shows(&pane, "You declined this request.");
+    tm.shows(&pane, "Esc dashboard");
     let frame = tm.capture(&pane);
     let (before, _) = frame.split_once("Skipped reading the report.").unwrap();
     assert_eq!(
@@ -930,6 +931,22 @@ fn scrolling_a_live_stream_and_reopening_at_the_request_result_and_latest_update
 }
 
 #[test]
+fn escape_interrupts_the_displayed_turn_and_keeps_partial_output() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    orb.run(&["say", "Async question"]);
+    tm.shows(&pane, "Before question 59");
+    tm.shows(&pane, "Esc interrupt");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "You interrupted this turn.");
+    tm.shows(&pane, "Before question 59");
+    let state = orb.run(&["status"]);
+    assert!(state["active"].is_null());
+    assert_eq!(state["turns"][0]["outcome"]["kind"], "interrupted");
+}
+
+#[test]
 fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
@@ -944,7 +961,11 @@ fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     fs::write(orb.dir.join("work/step-ask"), "").unwrap();
     tm.shows(&pane, "Which suite?");
     tm.shows(&pane, "- Integration");
-    tm.shows(&pane, "i answer");
+    tm.shows(&pane, "i or Enter to answer");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter send");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "i or Enter to answer");
     tm.keys(&pane, &["NPage"; 5]);
     tm.shows(&pane, "More work 59");
     tm.close(&pane);
@@ -964,6 +985,78 @@ fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     assert_eq!(done["turns"][0]["requests"].as_array().unwrap().len(), 1);
     assert_eq!(done["turns"][0]["requests"][0]["state"], "resolved");
     assert!(done["summary"]["pending_request"].is_null());
+}
+
+#[test]
+fn enter_opens_a_follow_up_after_a_plain_agent_message() {
+    let orb = scripted_orb();
+    orb.run(&["say", "Message snapshots"]);
+    let key = "devbox/default";
+    let before = wait_status(&orb, key, "turn_finished");
+    assert!(before["summary"]["pending_request"].is_null());
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", key]);
+    tm.shows(&pane, "One more.");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter send");
+    tm.type_text(&pane, "Retry and recover");
+    tm.shows(&pane, "› Retry and recover");
+    assert_eq!(orb.run(&["status"])["turns"].as_array().unwrap().len(), 1);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "recovered");
+    tm.shows(&pane, "i or Enter to reply");
+    let after = wait_status(&orb, key, "turn_finished");
+    assert_eq!(after["provider_thread_id"], before["provider_thread_id"]);
+    assert_eq!(after["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(after["turns"][1]["input"]["text"], "Retry and recover");
+    assert_eq!(after["turns"][1]["reply"], "First recovered");
+}
+
+#[test]
+fn overlapping_questions_target_the_selected_prompt_even_when_another_arrives() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    orb.run(&["say", "Overlapping questions"]);
+    tm.shows(&pane, "Which plugin workflow?");
+    tm.shows(&pane, "Question 2/2");
+    tm.shows(&pane, "Tab next question");
+    let rows = orb.run(&["list"]);
+    assert_eq!(rows[0]["pending_request"]["text"], "Which plugin workflow?");
+    let status = orb.run(&["status"]);
+    assert_eq!(
+        rows[0]["pending_request"],
+        status["summary"]["pending_request"]
+    );
+    tm.keys(&pane, &["Enter"]);
+    tm.type_text(&pane, "lazy.nvim");
+    tm.shows(&pane, "› lazy.nvim");
+    fs::write(orb.dir.join("work/step-permissions"), "").unwrap();
+    tm.shows(&pane, "Question 2/3");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Question 2/2");
+    let state = orb.run(&["status"]);
+    let requests = &state["turns"][0]["requests"];
+    assert_eq!(requests[0]["state"], "open");
+    assert_eq!(requests[1]["state"], "resolved");
+    assert_eq!(requests[2]["state"], "open");
+    tm.keys(&pane, &["Tab"]);
+    tm.shows(&pane, "Question 1/2");
+    tm.keys(&pane, &["i"]);
+    tm.type_text(&pane, "No thanks");
+    tm.keys(&pane, &["Enter"]);
+    let done = wait_status(&orb, "devbox/default", "turn_finished");
+    assert_eq!(done["turns"][0]["requests"][0]["state"], "resolved");
+    assert_eq!(done["turns"][0]["requests"][2]["state"], "closed");
+    let calls = fs::read_to_string(orb.dir.join("work/calls")).unwrap();
+    assert!(
+        calls.contains("> Which plugin workflow?\n\nlazy.nvim\n"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("> Open a browser?\n\nNo thanks\n"),
+        "{calls}"
+    );
 }
 
 #[test]
@@ -1096,7 +1189,7 @@ fn reopening_the_dashboard_shows_background_states_on_their_session_and_host_row
     }
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "1 Allow once");
-    tm.keys(&pane, &["Escape"]);
+    tm.keys(&pane, &["BSpace"]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["Down", "Enter"]);
     tm.shows(&pane, "Fixture failure");
@@ -1165,7 +1258,7 @@ async fn two_readers_can_answer_a_command_workers_question_only_once() {
     );
     let tm = Tmux::for_orb(&orb);
     let reader = tm.dashboard(&orb, &["--thread", key]);
-    tm.shows(&reader, "i answer");
+    tm.shows(&reader, "i or Enter to answer");
     tm.keys(&reader, &["i"]);
     tm.type_text(&reader, "stale answer");
     tm.shows(&reader, "› stale answer");
@@ -1180,7 +1273,7 @@ async fn two_readers_can_answer_a_command_workers_question_only_once() {
         .unwrap();
     assert!(!replay.status.success(), "a second answer was accepted");
     tm.keys(&reader, &["Escape"]);
-    tm.shows(&reader, "i answer");
+    tm.shows(&reader, "i or Enter to answer");
     tm.keys(&reader, &["i"]);
     tm.type_text(&reader, "main");
     tm.keys(&reader, &["Enter"]);

@@ -424,7 +424,11 @@ impl Runtime {
         let owner = self.config.host();
         archive::reconcile_members(&mut threads.store, owner, &panels[1..]).map_err(http_error)?;
         let catalog = &threads.store.data;
-        panels[0].threads = catalog.threads.values().map(|t| t.summary()).collect();
+        panels[0].threads = catalog
+            .threads
+            .values()
+            .map(crate::catalog::operator_summary)
+            .collect();
         panels[0].task_refs = catalog
             .threads
             .iter()

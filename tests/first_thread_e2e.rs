@@ -100,14 +100,13 @@ fn messages(tm: &Tmux, client: &Client<'_>) -> Vec<String> {
 
 fn open_from_editor(client: &Client<'_>, build: &Orb, title: &str) {
     client.keys(&["C-b", "a"]);
-    // A toggle resumes the previous Orbmux screen. Escape from a reader
-    // before selecting a different thread on the dashboard.
+    // Backspace leaves a resumed reader without interrupting its turn.
     let frame = client.orbmux_frame();
-    if frame.contains("Esc dashboard") {
-        client.keys(&["Escape"]);
+    if frame.contains("Esc dashboard") || frame.contains("Backspace dashboard") {
+        client.keys(&["BSpace"]);
     }
     client.select_row(build, title);
-    client.shows("Esc dashboard");
+    client.shows(&format!("{title} /"));
 }
 
 fn reply(client: &Client<'_>, prompt: &str) {
@@ -244,7 +243,7 @@ fn buildbox_editor_follows_one_devbox_thread_from_draft_to_acceptance() {
     client.shows("› unsent question");
     client.shows("25% used");
     client.keys(&["Escape"]);
-    client.shows("Esc dashboard");
+    client.shows("Esc interrupt");
     client.keys(&["C-b", "a"]);
     client.at(&editor);
     assert_eq!(rig.windows("plain"), 1);

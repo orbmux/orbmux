@@ -134,7 +134,7 @@ async fn status(
             catalog.checkout_root(key).cloned(),
         )
     };
-    let summary = thread.summary();
+    let summary = crate::catalog::operator_summary(&thread);
     let peers = thread.peers();
     thread.pair_grants.clear(); // Credentials stay in the execution orb's private store.
     thread.clear_replay_journal();

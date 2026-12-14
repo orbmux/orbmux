@@ -91,6 +91,7 @@ pub struct ThreadView {
     pub selecting_command: bool,
     pub first_prompt: bool,
     pub reply_key: Option<char>,
+    pub question_position: Option<(usize, usize)>,
     position: Position,
     expanded: HashSet<usize>,
 }
@@ -332,6 +333,7 @@ impl ThreadView {
                     body.lines.extend(request_lines(
                         current.unwrap_or(request),
                         current.is_some(),
+                        self.question_position,
                         &s.execution_host,
                         width,
                     ));
@@ -388,8 +390,13 @@ impl ThreadView {
         {
             body.begin_entry(entries.len());
             body.focus(Anchor::Request(pending.clone()));
-            body.lines
-                .extend(request_lines(pending, true, &s.execution_host, width));
+            body.lines.extend(request_lines(
+                pending,
+                true,
+                self.question_position,
+                &s.execution_host,
+                width,
+            ));
         } else if ((entries.is_empty() && s.status != Status::Working)
             || (s.status == Status::Failed && !matches!(entries.last(), Some(Entry::Failed(_))))
             || (s.status == Status::Interrupted
@@ -430,7 +437,7 @@ impl ThreadView {
                 };
                 ("Answer the request above".into(), hint)
             }
-            (_, Anchor::Request(_)) => ("Answer the question…".into(), "i answer"),
+            (_, Anchor::Request(_)) => ("Answer the question…".into(), "i or Enter to answer"),
             _ if body.parked_draft => ("Saved draft".into(), "Enter send draft"),
             _ if s.status == Status::Parked => ("Write a prompt…".into(), "i compose"),
             _ => {
@@ -444,7 +451,12 @@ impl ThreadView {
                         inline(s.provider.as_deref().unwrap_or("agent"))
                     )
                 });
-                (prompt, "i reply")
+                let hint = if s.status == Status::TurnFinished {
+                    "i or Enter to reply"
+                } else {
+                    "i reply"
+                };
+                (prompt, hint)
             }
         };
         let hint = match (self.reply_key, hint.strip_prefix("i ")) {
@@ -534,10 +546,18 @@ impl Transcript {
     }
 }
 
-fn request_lines(request: &PendingRequest, current: bool, host: &str, width: usize) -> Vec<String> {
-    let label = match request.kind {
-        RequestKind::Question => "Question",
-        RequestKind::Approval => "Permission requested",
+fn request_lines(
+    request: &PendingRequest,
+    current: bool,
+    position: Option<(usize, usize)>,
+    host: &str,
+    width: usize,
+) -> Vec<String> {
+    let label = match (request.kind, current, position) {
+        (RequestKind::Question, true, Some((i, n))) if n > 1 => format!("→ Question {i}/{n}"),
+        (RequestKind::Question, true, _) => "→ Question".into(),
+        (RequestKind::Question, false, _) => "Question".into(),
+        (RequestKind::Approval, _, _) => "Permission requested".into(),
     };
     let mut lines: Vec<_> = wrap(&format!("{label} on {}", inline(host)), width)
         .iter()

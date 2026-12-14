@@ -49,7 +49,7 @@ pub fn settings(source: &Value, effort_key: &str) -> Result<ProviderEvent> {
 
 enum Pending {
     Questions(Vec<String>),
-    AsyncQuestion,
+    AsyncQuestion { text: String, overlapping: bool },
     Approval(ApprovalChoices),
     Permissions(Value),
 }
@@ -303,7 +303,7 @@ impl TurnEvents {
             _ => ApprovalChoices::default(),
         };
         ensure!(
-            !matches!(self.pending.get(&id), Some(Pending::AsyncQuestion)),
+            !matches!(self.pending.get(&id), Some(Pending::AsyncQuestion { .. })),
             "conflicting Codex request ID"
         );
         self.pending.insert(id.clone(), pending);
@@ -320,13 +320,30 @@ impl TurnEvents {
             .pending
             .get(id)
             .context("no open Codex request with this ID")?;
-        if let (Pending::AsyncQuestion, Decision::Answer { text }) = (pending, action) {
+        if let (
+            Pending::AsyncQuestion {
+                text: question,
+                overlapping,
+            },
+            Decision::Answer { text },
+        ) = (pending, action)
+        {
             check_text(text)?;
+            // turn/steer has no question ID. Quote the selected question when
+            // several were open, including the last one left to answer.
+            let input = if *overlapping {
+                format!(
+                    "In reply to your question\n> {}\n\n{text}",
+                    question.replace('\n', "\n> ")
+                )
+            } else {
+                text.clone()
+            };
             // An async message has no outstanding server RPC. Steer only the
             // turn that asked, and keep the question open on rejection.
             Ok(Outgoing::Steer(json!({
                 "threadId": self.thread, "expectedTurnId": self.turn,
-                "input": [text_input(text.clone())]
+                "input": [text_input(input)]
             })))
         } else {
             pending.response(action).map(Outgoing::Response)
@@ -334,7 +351,7 @@ impl TurnEvents {
     }
 
     pub fn resolve(&mut self, id: RequestId, reply: Option<Decision>) -> Option<ProviderEvent> {
-        if reply.is_none() && matches!(self.pending.get(&id), Some(Pending::AsyncQuestion)) {
+        if reply.is_none() && matches!(self.pending.get(&id), Some(Pending::AsyncQuestion { .. })) {
             return None;
         }
         self.pending.remove(&id)?;
@@ -487,8 +504,23 @@ impl TurnEvents {
                 !self.pending.contains_key(&request_id) && !self.resolved.contains(&request_id),
                 "conflicting Codex request ID"
             );
-            self.pending
-                .insert(request_id.clone(), Pending::AsyncQuestion);
+            let mut overlapping = false;
+            for pending in self.pending.values_mut() {
+                if let Pending::AsyncQuestion {
+                    overlapping: other, ..
+                } = pending
+                {
+                    *other = true;
+                    overlapping = true;
+                }
+            }
+            self.pending.insert(
+                request_id.clone(),
+                Pending::AsyncQuestion {
+                    text: text.clone(),
+                    overlapping,
+                },
+            );
             let delta = self.message_text(id, &text, true).unwrap_or_default();
             return Ok(Some(ProviderEvent::AsyncQuestion {
                 id: request_id,
