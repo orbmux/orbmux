@@ -2178,8 +2178,9 @@ pub async fn run(
     config: &Config,
     thread: Option<String>,
     directory: Option<PathBuf>,
+    clean: bool,
 ) -> Result<()> {
-    run_view(api, config, thread, directory, None, None)
+    run_view(api, config, thread, directory, None, None, clean)
         .await
         .map(|_| ())
 }
@@ -2196,7 +2197,9 @@ pub async fn run_view(
     directory: Option<PathBuf>,
     native_reader: Option<bool>,
     mut handoff: Option<&mut Origin>,
+    clean: bool,
 ) -> Result<Exit> {
+    let _plugin_roots = (!clean).then(crate::plugins::paths::Roots::discover);
     let settings = match &handoff {
         Some(origin) => origin.settings.clone(),
         None => std::env::var("TMUX_PANE")
