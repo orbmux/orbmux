@@ -4,6 +4,7 @@ use super::{
     command_line::{self, Invocation},
     *,
 };
+use crate::model::lifecycle::Status;
 use crate::plugins::{
     events::{self, Tracker},
     graph::Source,
