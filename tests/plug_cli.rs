@@ -42,5 +42,9 @@ fn clean_skips_config() {
     let tm = plug::client(&orb, &orb.dir);
     let pane = tm.dashboard(&orb, &["--clean"]);
     tm.shows(&pane, "[0] default");
+    tm.command(&pane, "Plug health");
+    tm.shows(&pane, "Clean mode");
+    assert!(!tm.capture(&pane).contains("bad config"));
+    tm.keys(&pane, &["q"]);
     tm.keys(&pane, &["q"]);
 }

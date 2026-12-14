@@ -52,3 +52,13 @@ pub fn shell(orb: &Orb) -> Command {
         .env("XDG_STATE_HOME", orb.dir.join("state"));
     cmd
 }
+
+impl Tmux {
+    pub fn capture(&self, pane: &str) -> String {
+        self.run(&["capture-pane", "-p", "-t", pane])
+    }
+    pub fn command(&self, pane: &str, text: &str) {
+        self.run(&["send-keys", "-t", pane, "-l", &format!(":{text}")]);
+        self.keys(pane, &["Enter"]);
+    }
+}
