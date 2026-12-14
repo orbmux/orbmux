@@ -1,34 +1,36 @@
-use super::paths::Roots;
-use anyhow::Result;
+use super::{
+    git,
+    manager::{self, Action},
+    paths::Roots,
+};
+use anyhow::{Result, bail};
 
 #[derive(clap::Args)]
 pub struct PlugArgs {
-    #[command(subcommand)]
+    #[arg(value_enum)]
     action: Action,
-}
-
-#[derive(clap::Subcommand)]
-enum Action {
-    /// Check client paths and local tools.
-    Health,
+    /// Restrict this operation to one plugin and its dependencies.
+    name: Option<String>,
 }
 
 pub fn run(args: PlugArgs, roots: Roots) -> Result<()> {
-    match args.action {
-        Action::Health => {
-            println!(
-                "Config  {}\nData    {}\nState   {}",
-                roots.config.display(),
-                roots.data.display(),
-                roots.state.display()
-            );
-            match std::process::Command::new("git").arg("--version").output() {
-                Ok(out) if out.status.success() => {
-                    print!("{}", String::from_utf8_lossy(&out.stdout))
-                }
-                _ => println!("git unavailable"),
-            }
-            Ok(())
+    execute(args, &roots)
+        .map_err(|error| anyhow::anyhow!("{}", git::plain(&format!("{error:#}"), 2048)))
+}
+
+fn execute(args: PlugArgs, roots: &Roots) -> Result<()> {
+    if args.action == Action::Health {
+        for line in manager::health(roots) {
+            println!("{line}");
         }
+        return Ok(());
     }
+    let plan = manager::preview(roots, args.action, args.name.as_deref())?;
+    for line in &plan.lines {
+        println!("{line}");
+    }
+    if plan.needs_confirmation() {
+        bail!("pending confirmation in an interactive terminal");
+    }
+    Ok(())
 }
