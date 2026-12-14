@@ -961,7 +961,11 @@ fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     fs::write(orb.dir.join("work/step-ask"), "").unwrap();
     tm.shows(&pane, "Which suite?");
     tm.shows(&pane, "- Integration");
-    tm.shows(&pane, "i answer");
+    tm.shows(&pane, "i or Enter to answer");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter send");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "i or Enter to answer");
     tm.keys(&pane, &["NPage"; 5]);
     tm.shows(&pane, "More work 59");
     tm.close(&pane);
@@ -1182,7 +1186,7 @@ async fn two_readers_can_answer_a_command_workers_question_only_once() {
     );
     let tm = Tmux::for_orb(&orb);
     let reader = tm.dashboard(&orb, &["--thread", key]);
-    tm.shows(&reader, "i answer");
+    tm.shows(&reader, "i or Enter to answer");
     tm.keys(&reader, &["i"]);
     tm.type_text(&reader, "stale answer");
     tm.shows(&reader, "› stale answer");
@@ -1197,7 +1201,7 @@ async fn two_readers_can_answer_a_command_workers_question_only_once() {
         .unwrap();
     assert!(!replay.status.success(), "a second answer was accepted");
     tm.keys(&reader, &["Escape"]);
-    tm.shows(&reader, "i answer");
+    tm.shows(&reader, "i or Enter to answer");
     tm.keys(&reader, &["i"]);
     tm.type_text(&reader, "main");
     tm.keys(&reader, &["Enter"]);

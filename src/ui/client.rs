@@ -16,7 +16,7 @@ use crate::{
     hosts::{HostInfo, HostPanel, Placement},
     model::{
         Control, Provider, ProviderSettings, State, ThreadSummary, check_text,
-        lifecycle::{PendingRequest, RequestKind},
+        lifecycle::{PendingRequest, RequestKind, Status},
         now,
     },
     provider::{Decision, RequestReply, commands as agent_commands},
@@ -125,9 +125,7 @@ impl Conversation {
     }
 
     fn needs_first_prompt(&self) -> bool {
-        !self.saved_draft
-            && !self.autopilot.has_goal()
-            && self.summary.status == crate::model::lifecycle::Status::Parked
+        !self.saved_draft && !self.autopilot.has_goal() && self.summary.status == Status::Parked
     }
 
     async fn load(
@@ -2073,9 +2071,18 @@ impl Dashboard {
                     {
                         reader.view.focus_attention();
                     }
+                    Key::Enter if matches!(anchor, Anchor::Request(r) if r.kind == RequestKind::Question) =>
+                    {
+                        reader.begin_reply();
+                    }
                     Key::Enter if reader.data.saved_draft => {
                         reader.command(api, Control::Send).await?;
                         self.refresh(api, config).await?;
+                    }
+                    Key::Enter
+                        if matches!(anchor, Anchor::Latest) && s.status == Status::TurnFinished =>
+                    {
+                        reader.begin_reply();
                     }
                     Key::Enter => {
                         if let Anchor::Review(result_id) = anchor {

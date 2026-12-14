@@ -437,7 +437,7 @@ impl ThreadView {
                 };
                 ("Answer the request above".into(), hint)
             }
-            (_, Anchor::Request(_)) => ("Answer the question…".into(), "i answer"),
+            (_, Anchor::Request(_)) => ("Answer the question…".into(), "i or Enter to answer"),
             _ if body.parked_draft => ("Saved draft".into(), "Enter send draft"),
             _ if s.status == Status::Parked => ("Write a prompt…".into(), "i compose"),
             _ => {
@@ -451,7 +451,12 @@ impl ThreadView {
                         inline(s.provider.as_deref().unwrap_or("agent"))
                     )
                 });
-                (prompt, "i reply")
+                let hint = if s.status == Status::TurnFinished {
+                    "i or Enter to reply"
+                } else {
+                    "i reply"
+                };
+                (prompt, hint)
             }
         };
         let hint = match (self.reply_key, hint.strip_prefix("i ")) {
