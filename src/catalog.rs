@@ -1,6 +1,9 @@
 use crate::{
     config::{Config, address_parts},
-    model::{ProviderSettings, State, ThreadContext, ThreadSummary, check_text},
+    model::{
+        ProviderSettings, State, ThreadContext, ThreadSummary, check_text,
+        lifecycle::{PendingRequest, RequestKind},
+    },
     worktrees::{
         feature::{Binding, ThreadCheckout},
         git,
@@ -17,6 +20,28 @@ use uuid::Uuid;
 
 // Older writers must not discard a draft's provider selection.
 const VERSION: u32 = 9;
+
+/// A blocking request puts the task in INPUT_REQUIRED. Leave that decision
+/// to the core and only offer a choice while the provider can keep working.
+pub(crate) fn optional_questions(thread: &State) -> impl Iterator<Item = &PendingRequest> {
+    thread
+        .turns
+        .last()
+        .into_iter()
+        .filter(|turn| turn.task_state() == "TASK_STATE_WORKING")
+        .flat_map(|turn| {
+            turn.requests()
+                .filter(move |r| r.kind == RequestKind::Question && turn.has_open_request(&r.id))
+        })
+}
+
+pub(crate) fn operator_summary(thread: &State) -> ThreadSummary {
+    let mut summary = thread.summary();
+    if let Some(newest) = optional_questions(thread).last() {
+        summary.pending_request = Some(newest.clone());
+    }
+    summary
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Catalog {

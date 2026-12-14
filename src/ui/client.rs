@@ -90,6 +90,7 @@ struct Conversation {
     summary: ThreadSummary,
     active_turn_id: Option<String>,
     entries: Vec<Entry>,
+    questions: Vec<PendingRequest>,
     saved_draft: bool,
     can_configure: bool,
     provider_settings: ProviderSettings,
@@ -100,6 +101,20 @@ struct Conversation {
 }
 
 impl Conversation {
+    fn focus_question(&mut self, preferred: Option<&PendingRequest>) {
+        if let Some(question) = preferred
+            .filter(|r| self.questions.contains(r))
+            .or_else(|| self.questions.last())
+        {
+            self.summary.pending_request = Some(question.clone());
+        }
+    }
+
+    fn question_index(&self) -> Option<usize> {
+        let current = self.summary.pending_request.as_ref()?;
+        self.questions.iter().position(|q| q == current)
+    }
+
     fn last_agent_message(&self) -> Option<&str> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::Agent(text) | Entry::Result { text, .. } if !text.trim().is_empty() => {
@@ -167,6 +182,9 @@ impl Conversation {
                 autopilot: PilotDetails::from_thread(&state, &summary),
                 summary,
                 entries: live::transcript(&state),
+                questions: crate::catalog::optional_questions(&state)
+                    .cloned()
+                    .collect(),
                 can_configure: state.can_configure_provider(),
                 active_turn_id: state.active.map(|turn| turn.id),
                 provider_settings: state.provider_settings,
@@ -190,6 +208,7 @@ struct Reader {
     shown: Option<ThreadFrame>,
     // Capture the request when composing begins, even if a new snapshot arrives.
     answer_to: Option<PendingRequest>,
+    selected_question: Option<PendingRequest>,
     native: bool,
 }
 
@@ -307,7 +326,8 @@ impl Reader {
 
     async fn refresh(&mut self, api: &Api<'_>, with_menu: bool) -> Result<()> {
         let started = Instant::now();
-        let (next, menu) = Conversation::load(api, &self.key, with_menu).await?;
+        let (mut next, menu) = Conversation::load(api, &self.key, with_menu).await?;
+        next.focus_question(self.answer_to.as_ref().or(self.selected_question.as_ref()));
         if self.data.command_context != next.command_context
             || self.data.working_directory != next.working_directory
         {
@@ -341,6 +361,9 @@ impl Reader {
 
     fn navigation(&self, width: usize, switch: Option<&str>) -> Vec<String> {
         let mut hints = Vec::new();
+        if self.data.questions.len() > 1 && self.view.draft.is_none() {
+            hints.push("Tab next question".into());
+        }
         let active = self.data.active_turn_id.is_some();
         if active && (self.view.draft.is_none() || self.view.reply_parked) {
             hints.push("Esc interrupt".into());
@@ -389,6 +412,10 @@ impl Reader {
 
     fn frame(&mut self, w: usize, h: usize, theme: Theme, switch: Option<&str>) -> Frame {
         let keys = self.navigation(w, switch);
+        self.view.question_position = self
+            .data
+            .question_index()
+            .map(|i| (i + 1, self.data.questions.len()));
         let margin = layout::gutter(w);
         let suggestions = self
             .view
@@ -945,11 +972,12 @@ impl Dashboard {
             return Ok(());
         }
         let started = Instant::now();
-        let (data, menu) = Conversation::load(api, &key, true).await?;
+        let (mut data, menu) = Conversation::load(api, &key, true).await?;
         self.remember_reader();
         self.selected.clone_from(&key);
         self.current_thread.clone_from(&key);
         let (mut view, answer_to) = self.reader_views.remove(&key).unwrap_or_default();
+        data.focus_question(answer_to.as_ref());
         if data.summary.pending_request.is_some() {
             view.request_arrived();
         }
@@ -968,6 +996,7 @@ impl Dashboard {
             commands: CommandPicker::new(menu, started),
             command_output: None,
             answer_to,
+            selected_question: None,
             native: self.native_reader.is_some(),
         }));
         Ok(())
@@ -1375,6 +1404,9 @@ impl Dashboard {
                 if !r.native {
                     keys.push("Backspace dashboard".into());
                 }
+            }
+            if r.data.questions.len() > 1 {
+                keys.push("Tab next question".into());
             }
             if r.supports_commands() {
                 keys.push("/ agent commands".into());
@@ -1995,6 +2027,15 @@ impl Dashboard {
                     .map(|f| &f.anchor)
                     .unwrap_or(&Anchor::Latest);
                 match key.code {
+                    Key::Tab if reader.view.draft.is_none() && reader.data.questions.len() > 1 => {
+                        if let Some(i) = reader.data.question_index() {
+                            let questions = &reader.data.questions;
+                            let next = questions[(i + 1) % questions.len()].clone();
+                            reader.selected_question = Some(next.clone());
+                            reader.data.summary.pending_request = Some(next);
+                            reader.view.focus_attention();
+                        }
+                    }
                     Key::F(6) if reader.view.draft.is_none() => {
                         let archived = !s.archived;
                         reader

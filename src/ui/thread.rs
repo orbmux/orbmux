@@ -91,6 +91,7 @@ pub struct ThreadView {
     pub selecting_command: bool,
     pub first_prompt: bool,
     pub reply_key: Option<char>,
+    pub question_position: Option<(usize, usize)>,
     position: Position,
     expanded: HashSet<usize>,
 }
@@ -332,6 +333,7 @@ impl ThreadView {
                     body.lines.extend(request_lines(
                         current.unwrap_or(request),
                         current.is_some(),
+                        self.question_position,
                         &s.execution_host,
                         width,
                     ));
@@ -388,8 +390,13 @@ impl ThreadView {
         {
             body.begin_entry(entries.len());
             body.focus(Anchor::Request(pending.clone()));
-            body.lines
-                .extend(request_lines(pending, true, &s.execution_host, width));
+            body.lines.extend(request_lines(
+                pending,
+                true,
+                self.question_position,
+                &s.execution_host,
+                width,
+            ));
         } else if ((entries.is_empty() && s.status != Status::Working)
             || (s.status == Status::Failed && !matches!(entries.last(), Some(Entry::Failed(_))))
             || (s.status == Status::Interrupted
@@ -534,10 +541,18 @@ impl Transcript {
     }
 }
 
-fn request_lines(request: &PendingRequest, current: bool, host: &str, width: usize) -> Vec<String> {
-    let label = match request.kind {
-        RequestKind::Question => "Question",
-        RequestKind::Approval => "Permission requested",
+fn request_lines(
+    request: &PendingRequest,
+    current: bool,
+    position: Option<(usize, usize)>,
+    host: &str,
+    width: usize,
+) -> Vec<String> {
+    let label = match (request.kind, current, position) {
+        (RequestKind::Question, true, Some((i, n))) if n > 1 => format!("→ Question {i}/{n}"),
+        (RequestKind::Question, true, _) => "→ Question".into(),
+        (RequestKind::Question, false, _) => "Question".into(),
+        (RequestKind::Approval, _, _) => "Permission requested".into(),
     };
     let mut lines: Vec<_> = wrap(&format!("{label} on {}", inline(host)), width)
         .iter()
