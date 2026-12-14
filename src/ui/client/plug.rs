@@ -311,7 +311,8 @@ pub(super) struct Client {
     tracker: Tracker,
     work: Vec<Work>,
     request: u64,
-    reloading: Option<u64>,
+    reloading: Option<(u64, u64)>,
+    lock_check: Option<mpsc::Receiver<Option<store::Lock>>>,
     next_check: Instant,
     newer: bool,
     pane_count: usize,
@@ -333,6 +334,7 @@ impl Client {
             work: vec![],
             request: 0,
             reloading: None,
+            lock_check: None,
             next_check: Instant::now(),
             newer: false,
             pane_count: 0,
@@ -439,7 +441,7 @@ impl Client {
                             view.report(vec![e.to_string()]);
                         }
                     } else {
-                        self.reloading = Some(work.pane);
+                        self.reloading = Some((work.pane, work.request));
                     }
                 }
                 Ok(Outcome::Review(plan)) => {
@@ -467,6 +469,8 @@ impl Client {
         if reload {
             self.tracker = Tracker::default();
             self.newer = false;
+            self.lock_check = None;
+            self.next_check = Instant::now();
         }
         for pane in &mut panes.items {
             let app = &mut pane.app;
@@ -476,8 +480,14 @@ impl Client {
                 app.plug.last_screen = None;
                 app.plug.changed = true;
                 app.plug.revision += 1;
-                if self.reloading == Some(app.plug.id) {
-                    app.plug.manager = None;
+                if let Some(view) = &mut app.plug.manager
+                    && self.reloading == Some((app.plug.id, view.request))
+                {
+                    if view.stay_open {
+                        view.list();
+                    } else {
+                        app.plug.manager = None;
+                    }
                     app.notice = if let Some(error) = self.registry.diagnostics.first() {
                         format!("Reloaded · {error} · :Plug health")
                     } else {
@@ -532,11 +542,23 @@ impl Client {
         }
         let mut observe = self.pane_count != panes.items.len();
         self.pane_count = panes.items.len();
-        if self.next_check <= Instant::now() {
+        if let Some(rx) = &self.lock_check
+            && let Ok(lock) = rx.try_recv()
+        {
+            self.newer = lock.is_some_and(|lock| lock != self.registry.lock);
+            self.lock_check = None;
+        }
+        if self.lock_check.is_none()
+            && self.next_check <= Instant::now()
+            && let Ok(roots) = &self.roots
+        {
             self.next_check = Instant::now() + Duration::from_secs(2);
-            if let Ok(roots) = &self.roots {
-                self.newer = store::read(roots).is_ok_and(|lock| lock != self.registry.lock);
-            }
+            let roots = roots.clone();
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.lock_check = Some(rx);
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(store::read(&roots).ok());
+            });
         }
         for pane in &mut panes.items {
             let app = &mut pane.app;
@@ -622,6 +644,8 @@ impl Client {
         ));
         if let Invocation::Manage(action, name) = invocation {
             self.manage(app, action, name, None)?;
+        } else if let Some(view) = app.plug.manager.as_mut() {
+            view.stay_open = true;
         }
         Ok(())
     }

@@ -118,6 +118,48 @@ fn stale_pane_reply() {
 }
 
 #[test]
+fn manager_narrow_and_cancel() {
+    let mut orb = Orb::new();
+    orb.start();
+    let config = plug::config(&orb.dir);
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "Plug");
+    tm.shows(&pane, "alice/waiting.orbmux");
+    tm.shows(&pane, "init.lua");
+    tm.keys(&pane, &["q"]);
+    fs::create_dir_all(config.join("draft/plugin")).unwrap();
+    fs::write(config.join("draft/plugin/test.lua"), WAITING).unwrap();
+    fs::write(
+        config.join("init.lua"),
+        r#"require('plug').setup({{dir="draft"}})"#,
+    )
+    .unwrap();
+    tm.command(&pane, "Plug install");
+    tm.shows(&pane, "Confirm");
+    tm.keys(&pane, &["n"]);
+    tm.shows(&pane, "draft");
+    tm.run(&["resize-window", "-t", &pane, "-x", "25", "-y", "15"]);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Source");
+    tm.keys(&pane, &["q"]);
+    tm.shows(&pane, "default");
+    assert!(!orb.dir.join("state/orbmux/plug/approvals.json").exists());
+    personal(
+        &orb,
+        r#"orb.command("Title",function()
+        orb.ui.threads({title="Bad\027[2J title",filter=function()return true end}) end)"#,
+    );
+    fs::write(config.join("init.lua"), "").unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    tm.command(&pane, "Title");
+    tm.shows(&pane, "Bad");
+    tm.shows(&pane, "title");
+}
+
+#[test]
 fn panel_reader_returns_to_invoking_draft() {
     let mut orb = Orb::new();
     orb.start();

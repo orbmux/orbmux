@@ -4,6 +4,8 @@ mod common;
 mod git;
 #[path = "common/plug.rs"]
 mod plug;
+#[path = "common/share.rs"]
+mod share;
 #[allow(dead_code)]
 #[path = "common/tmux.rs"]
 mod tmux;
@@ -289,7 +291,7 @@ fn restore_on_second_machine() {
     let alice = Orb::new();
     setup(&alice, "'alice/waiting.orbmux'");
     remote(&alice, &repo).approve("install");
-    let bob = Orb::new();
+    let mut bob = Orb::new();
     let config = plug::config(&bob.dir);
     for file in ["init.lua", "plug-lock.json"] {
         fs::copy(plug::config(&alice.dir).join(file), config.join(file)).unwrap();
@@ -301,7 +303,19 @@ fn restore_on_second_machine() {
         "{preview}"
     );
     let tm = remote(&bob, &repo);
+    bob.start();
+    let unavailable = tm.dashboard(&bob, &[]);
+    tm.shows(&unavailable, "[0] default");
+    tm.command(&unavailable, "Waiting");
+    tm.shows(&unavailable, "Unknown command :Waiting");
+    tm.keys(&unavailable, &["q"]);
     tm.approve("restore");
+    tm.run(&["set-environment", "-g", "GIT_SSH_COMMAND", "/bin/false"]);
+    let offline = tm.dashboard(&bob, &[]);
+    tm.shows(&offline, "[0] default");
+    tm.command(&offline, "Waiting");
+    tm.shows(&offline, "Waiting for you · 0");
+    tm.keys(&offline, &["q", "q"]);
     assert_eq!(lock(&alice), lock(&bob));
     assert!(run(&bob, &repo, &["restore"], true).contains("Unchanged"));
 
@@ -365,7 +379,7 @@ fn only_tracking_plugins_advance() {
 fn recover_failed_update() {
     let repo = Repo::new();
     let first = repo.commit("plugin/waiting.lua", WAITING);
-    let orb = Orb::new();
+    let mut orb = Orb::new();
     setup(&orb, "{'alice/waiting.orbmux',cmd='Waiting'}");
     let tm = remote(&orb, &repo);
     tm.approve("install");
@@ -373,11 +387,179 @@ fn recover_failed_update() {
     tm.approve("update");
     assert_eq!(lock(&orb)["plugins"]["waiting.orbmux"]["commit"], broken);
     let latest = repo.commit("plugin/waiting.lua", "error('not a rollback')");
+    orb.start();
+    let reader = tm.dashboard(&orb, &[]);
+    tm.shows(&reader, "[0] default");
+    tm.command(&reader, "Waiting");
+    tm.shows(&reader, "failed");
+    tm.command(&reader, "Waiting");
+    tm.shows(&reader, "Unknown command :Waiting");
     let log = run(&orb, &repo, &["log"], true);
-    assert!(log.contains(&broken) && log.contains("rollback"), "{log}");
+    assert!(
+        log.contains(&broken) && log.contains("rollback") && log.contains("activation failed"),
+        "{log}"
+    );
     let pane = tm.review("rollback");
     let text = tm.capture(&pane);
     assert!(text.contains(&first) && !text.contains(&latest), "{text}");
     tm.answer(&pane, "y", true);
     assert_eq!(lock(&orb)["plugins"]["waiting.orbmux"]["commit"], first);
+    tm.command(&reader, "Plug reload");
+    tm.shows(&reader, "Reloaded");
+    tm.command(&reader, "Waiting");
+    tm.shows(&reader, "Waiting for you · 0");
+}
+
+#[test]
+fn two_writers_one_winner() {
+    let repo = Repo::new();
+    let first = repo.commit("plugin/waiting.lua", WAITING);
+    let orb = Orb::new();
+    setup(&orb, "'alice/waiting.orbmux'");
+    let tm = remote(&orb, &repo);
+    let a = tm.review("install");
+    let b = tm.review("install");
+    tm.keys(&a, &["y", "Enter"]);
+    tm.keys(&b, &["y", "Enter"]);
+    tm.shows(&a, "exit=");
+    tm.shows(&b, "exit=");
+    let frames = [tm.capture(&a), tm.capture(&b)];
+    assert_eq!(
+        frames.iter().filter(|s| s.contains("exit=0")).count(),
+        1,
+        "{frames:?}"
+    );
+    assert_eq!(
+        frames.iter().filter(|s| s.contains("stale")).count(),
+        1,
+        "{frames:?}"
+    );
+    assert_eq!(lock(&orb)["plugins"]["waiting.orbmux"]["commit"], first);
+}
+
+#[test]
+fn sync_combines_removals() {
+    let repo = Repo::new();
+    repo.commit("plugin/waiting.lua", WAITING);
+    let orb = Orb::new();
+    setup(&orb, "'alice/retired', 'alice/keep'");
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    let before = fs::read(lockfile(&orb)).unwrap();
+    let latest = repo.commit("plugin/waiting.lua", "-- next");
+    setup(&orb, "'alice/new', 'alice/keep'");
+    let pane = tm.review("sync");
+    let frame = tm.capture(&pane);
+    assert!(
+        frame.contains("Removals")
+            && frame.contains("retired")
+            && frame.contains("new")
+            && frame.contains(&latest),
+        "{frame}"
+    );
+    tm.answer(&pane, "n", false);
+    assert_eq!(fs::read(lockfile(&orb)).unwrap(), before);
+    tm.approve("sync");
+    let entries = &lock(&orb)["plugins"];
+    assert_eq!(entries["new"]["commit"], latest);
+    assert_eq!(entries["keep"]["commit"], latest);
+    assert!(entries.get("retired").is_none());
+}
+
+#[test]
+fn deferred_reader_survives_clean() {
+    let repo = Repo::new();
+    let old = repo.commit("plugin/waiting.lua", WAITING);
+    let mut orb = Orb::new();
+    setup(&orb, "{'alice/waiting.orbmux',cmd='Waiting'}");
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    let root = orb.dir.join("data/orbmux/plug");
+    let source = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    assert!(source.join(&old).is_dir());
+    let escape = source.join("e".repeat(40));
+    std::os::unix::fs::symlink(repo.path(), &escape).unwrap();
+    orb.start();
+    let reader = tm.dashboard(&orb, &[]);
+    tm.shows(&reader, "[0] default");
+
+    let previous = repo.commit("plugin/waiting.lua", "error('second revision')");
+    tm.approve("update");
+    let latest = repo.commit("plugin/waiting.lua", "error('latest revision')");
+    tm.approve("update");
+    tm.approve("clean");
+    assert!(source.join(&old).is_dir());
+    tm.command(&reader, "Waiting");
+    tm.shows(&reader, "Waiting for you · 0");
+    tm.keys(&reader, &["q", "q"]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tm
+        .run(&["list-panes", "-a", "-F", "#{pane_id}"])
+        .lines()
+        .any(|id| id == reader)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reader failed to exit"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    tm.approve("clean");
+    assert!(!source.join(old).exists());
+    assert!(source.join(previous).is_dir() && source.join(latest).is_dir());
+    assert!(escape.is_symlink() && repo.path().join("plugin/waiting.lua").is_file());
+}
+
+#[test]
+fn validate_git_parent_with_approved_local_dependency() {
+    let repo = Repo::new();
+    let script = "assert(require('helper').ok)";
+    let first = repo.commit("plugin/waiting.lua", script);
+    let list = "{'alice/waiting.orbmux', dependencies={{dir='local_helper'}}}";
+    let author = Orb::new();
+    let clone = Orb::new();
+    for orb in [&author, &clone] {
+        let lua = plug::config(&orb.dir).join("local_helper/lua");
+        fs::create_dir_all(&lua).unwrap();
+        fs::write(lua.join("helper.lua"), "return {ok=true}").unwrap();
+        setup(orb, list);
+    }
+    let tm = remote(&author, &repo);
+    tm.approve("install");
+    let next = repo.commit("plugin/waiting.lua", &format!("{script} -- update"));
+    tm.approve("update waiting.orbmux");
+    assert_eq!(lock(&author)["plugins"]["waiting.orbmux"]["commit"], next);
+    tm.approve("rollback");
+    assert_eq!(lock(&author)["plugins"]["waiting.orbmux"]["commit"], first);
+
+    let tm = remote(&clone, &repo);
+    tm.approve("install local_helper");
+    fs::copy(lockfile(&author), lockfile(&clone)).unwrap();
+    tm.approve("restore");
+    assert_eq!(lock(&clone), lock(&author));
+}
+
+#[test]
+fn interruption_before_publication_preserves_startup() {
+    let repo = Repo::new();
+    let first = repo.commit("plugin/waiting.lua", WAITING);
+    let mut orb = Orb::new();
+    setup(&orb, "'alice/waiting.orbmux'");
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    let before = fs::read(lockfile(&orb)).unwrap();
+    repo.commit("plugin/waiting.lua", "-- staged, never published");
+    let pane = tm.review("update");
+    // Make publishing the recovery file fail after the new tree is staged.
+    let backup = orb.dir.join("state/orbmux/plug/previous.json");
+    fs::rename(&backup, backup.with_extension("old")).unwrap();
+    fs::create_dir(&backup).unwrap();
+    tm.answer(&pane, "y", false);
+    assert_eq!(fs::read(lockfile(&orb)).unwrap(), before);
+    assert_eq!(lock(&orb)["plugins"]["waiting.orbmux"]["commit"], first);
+    orb.start();
+    let reader = tm.dashboard(&orb, &[]);
+    tm.shows(&reader, "[0] default");
+    tm.command(&reader, "Waiting");
+    tm.shows(&reader, "Waiting for you · 0");
 }

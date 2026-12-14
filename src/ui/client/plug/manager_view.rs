@@ -1,6 +1,5 @@
 use super::*;
 use crate::plugins::{git::plain, graph::Graph};
-use clap::ValueEnum;
 
 pub(super) enum Choice {
     Stay,
@@ -33,6 +32,8 @@ pub(super) struct ManagerView {
     diagnostics: Vec<String>,
     pub request: u64,
     pub newer: bool,
+    pub stay_open: bool,
+    pub open_diff: bool,
     clean: bool,
 }
 
@@ -56,6 +57,8 @@ impl ManagerView {
             diagnostics: vec![],
             request: 0,
             newer,
+            stay_open: false,
+            open_diff: false,
             clean,
         };
         view.refresh(registry, settings);
@@ -192,15 +195,23 @@ impl ManagerView {
     }
 
     pub fn review(&mut self, plan: Plan) {
-        self.rebuild(&plan.graph);
+        if plan.action != Action::Log {
+            self.rebuild(&plan.graph);
+        }
         self.page(Page::Review(plan));
+        self.diff = std::mem::take(&mut self.open_diff);
+    }
+
+    pub fn list(&mut self) {
+        self.open_diff = false;
+        self.page(Page::List);
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Choice {
         let mut delta = 0;
         match key.code {
             Key::Esc | Key::Char('q') => return Choice::Close,
-            Key::Char('n') | Key::Backspace => self.page(Page::List),
+            Key::Char('n' | 'N') | Key::Backspace => self.list(),
             Key::Char('y' | 'Y') if matches!(&self.page,Page::Review(p) if p.needs_confirmation()) => {
                 if let Page::Review(plan) = std::mem::replace(&mut self.page, Page::List) {
                     return Choice::Confirm(plan);
@@ -212,6 +223,7 @@ impl ManagerView {
             }
             Key::Char('d') if matches!(self.page, Page::List) => {
                 if let Some(row) = self.rows.get(self.selected) {
+                    self.open_diff = true;
                     return Choice::Preview(Action::Check, Some(row.name.clone()));
                 }
             }
@@ -236,15 +248,15 @@ impl ManagerView {
             }
             Key::Char(k) if self.request == 0 => {
                 let action = match k {
-                    'I' | 'i' => "install",
-                    'C' | 'c' => "check",
-                    'U' | 'u' => "update",
-                    'R' | 'r' => "restore",
-                    'X' | 'x' => "clean",
-                    'S' => "sync",
-                    'L' => "log",
-                    'b' => "rollback",
-                    'h' => "health",
+                    'I' | 'i' => Action::Install,
+                    'C' | 'c' => Action::Check,
+                    'U' | 'u' => Action::Update,
+                    'R' | 'r' => Action::Restore,
+                    'X' | 'x' => Action::Clean,
+                    'S' => Action::Sync,
+                    'L' => Action::Log,
+                    'b' => Action::Rollback,
+                    'h' => Action::Health,
                     _ => return Choice::Stay,
                 };
                 let name = if matches!(k, 'i' | 'u' | 'c' | 'r' | 'x') {
@@ -255,9 +267,7 @@ impl ManagerView {
                 } else {
                     None
                 };
-                if let Ok(action) = Action::from_str(action, false) {
-                    return Choice::Preview(action, name);
-                }
+                return Choice::Preview(action, name);
             }
             _ => {}
         }
@@ -366,6 +376,16 @@ impl ManagerView {
                     Page::List => unreachable!(),
                 };
                 let body: Vec<_> = content.iter().flat_map(|s| wrap(s)).collect();
+                if body.is_empty() {
+                    lines.push(
+                        if self.diff {
+                            "No changes to show"
+                        } else {
+                            "No changes"
+                        }
+                        .into(),
+                    );
+                }
                 let offset = self.scroll.min(body.len().saturating_sub(room));
                 lines.extend(body.into_iter().skip(offset).take(room));
                 footer
