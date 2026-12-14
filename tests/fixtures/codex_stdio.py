@@ -168,6 +168,22 @@ def run_turn(request):
         notify("item/completed", **scope, item={"type": "agentMessage", "id": "done",
                "text": "Both suites passed.", "questions": None})
         complete(items=[question])
+    elif prompt == "Overlapping questions":
+        def question(name, title):
+            notify("item/completed", **scope, item={"type": "agentMessage", "id": name,
+                   "delivery": "async", "text": title, "questions": [{"title": title}]})
+
+        question("mockup", "Open a browser?")
+        question("workflow", "Which plugin workflow?")
+        wait_step("permissions", timeout=30)
+        question("permissions", "Which permissions?")
+        for _ in range(2):
+            steer = turn_response(THREAD, turn)
+            assert steer["method"] == "turn/steer"
+            assert steer["params"]["expectedTurnId"] == turn
+            log(steer["params"]["input"][0]["text"])
+            result(steer, {"turnId": turn})
+        complete()
     elif prompt == "Async and blocking":
         notify("item/completed", **scope, item={"type": "agentMessage", "id": "notice",
                "delivery": "async", "text": "Still working.", "questions": None})

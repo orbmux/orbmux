@@ -988,6 +988,78 @@ fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
 }
 
 #[test]
+fn enter_opens_a_follow_up_after_a_plain_agent_message() {
+    let orb = scripted_orb();
+    orb.run(&["say", "Message snapshots"]);
+    let key = "devbox/default";
+    let before = wait_status(&orb, key, "turn_finished");
+    assert!(before["summary"]["pending_request"].is_null());
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", key]);
+    tm.shows(&pane, "One more.");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter send");
+    tm.type_text(&pane, "Retry and recover");
+    tm.shows(&pane, "› Retry and recover");
+    assert_eq!(orb.run(&["status"])["turns"].as_array().unwrap().len(), 1);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "recovered");
+    tm.shows(&pane, "i or Enter to reply");
+    let after = wait_status(&orb, key, "turn_finished");
+    assert_eq!(after["provider_thread_id"], before["provider_thread_id"]);
+    assert_eq!(after["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(after["turns"][1]["input"]["text"], "Retry and recover");
+    assert_eq!(after["turns"][1]["reply"], "First recovered");
+}
+
+#[test]
+fn overlapping_questions_target_the_selected_prompt_even_when_another_arrives() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    orb.run(&["say", "Overlapping questions"]);
+    tm.shows(&pane, "Which plugin workflow?");
+    tm.shows(&pane, "Question 2/2");
+    tm.shows(&pane, "Tab next question");
+    let rows = orb.run(&["list"]);
+    assert_eq!(rows[0]["pending_request"]["text"], "Which plugin workflow?");
+    let status = orb.run(&["status"]);
+    assert_eq!(
+        rows[0]["pending_request"],
+        status["summary"]["pending_request"]
+    );
+    tm.keys(&pane, &["Enter"]);
+    tm.type_text(&pane, "lazy.nvim");
+    tm.shows(&pane, "› lazy.nvim");
+    fs::write(orb.dir.join("work/step-permissions"), "").unwrap();
+    tm.shows(&pane, "Question 2/3");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Question 2/2");
+    let state = orb.run(&["status"]);
+    let requests = &state["turns"][0]["requests"];
+    assert_eq!(requests[0]["state"], "open");
+    assert_eq!(requests[1]["state"], "resolved");
+    assert_eq!(requests[2]["state"], "open");
+    tm.keys(&pane, &["Tab"]);
+    tm.shows(&pane, "Question 1/2");
+    tm.keys(&pane, &["i"]);
+    tm.type_text(&pane, "No thanks");
+    tm.keys(&pane, &["Enter"]);
+    let done = wait_status(&orb, "devbox/default", "turn_finished");
+    assert_eq!(done["turns"][0]["requests"][0]["state"], "resolved");
+    assert_eq!(done["turns"][0]["requests"][2]["state"], "closed");
+    let calls = fs::read_to_string(orb.dir.join("work/calls")).unwrap();
+    assert!(
+        calls.contains("> Which plugin workflow?\n\nlazy.nvim\n"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("> Open a browser?\n\nNo thanks\n"),
+        "{calls}"
+    );
+}
+
+#[test]
 fn an_answer_in_progress_stays_visible_and_bound_to_its_request_when_another_reader_answers() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
