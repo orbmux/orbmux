@@ -1,5 +1,5 @@
 //! All callback handles stay beside their owning VM on the worker.
-use super::{Node, Summary, config, lua, plain, source};
+use super::{Node, StatusRight, Summary, config, lua, plain, source};
 use anyhow::{Context, Result, ensure};
 use mlua::{Function, Lua, LuaSerdeExt, SerializeOptions, Table, Value};
 use std::{
@@ -22,7 +22,8 @@ pub(super) enum Action {
 pub(super) struct Registrations {
     pub commands: BTreeMap<String, (Function, String)>,
     pub keys: BTreeMap<String, (Action, String)>,
-    events: Vec<(String, Function)>,
+    pub events: Vec<(String, Function)>,
+    pub status_right: Option<StatusRight>,
 }
 
 pub(super) struct Plugin {
@@ -37,7 +38,12 @@ fn register(lua: &Lua, add: impl FnOnce(&mut Registrations)) -> mlua::Result<()>
     let mut regs = lua
         .app_data_mut::<Registrations>()
         .ok_or_else(|| mlua::Error::runtime("registrations are closed"))?;
-    if regs.commands.len() + regs.keys.len() + regs.events.len() >= 256 {
+    if regs.commands.len()
+        + regs.keys.len()
+        + regs.events.len()
+        + usize::from(regs.status_right.is_some())
+        >= 256
+    {
         return Err(mlua::Error::runtime("too many plugin registrations"));
     }
     add(&mut regs);
@@ -95,6 +101,35 @@ fn install_api(lua: &Lua) -> Result<()> {
         })?,
     )?;
     let ui = lua.create_table()?;
+    ui.set(
+        "status_right",
+        lua.create_function(|lua, options: Table| {
+            let top = match options.get::<Option<String>>("position")?.as_deref() {
+                Some("top") => true,
+                Some("bottom") | None => false,
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "status position must be top or bottom",
+                    ));
+                }
+            };
+            let status = StatusRight {
+                format: options.get("format")?,
+                top,
+            };
+            // Validate the expansion too. Directives such as %n emit control characters.
+            if status.format.len() > 128
+                || !status.render(chrono::Local::now()).is_ok_and(|text| {
+                    !text.trim().is_empty() && !text.chars().any(char::is_control)
+                })
+            {
+                return Err(mlua::Error::runtime(
+                    "expected a single-line status format of 1–128 bytes",
+                ));
+            }
+            register(lua, |regs| regs.status_right = Some(status))
+        })?,
+    )?;
     ui.set(
         "threads",
         lua.create_function(|lua, options: Table| {

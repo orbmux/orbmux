@@ -10,7 +10,7 @@ use crate::plugins::{
     graph::Source,
     manager::{self, Action, Plan},
     paths::Roots,
-    runtime::{Job, Registry, Reply, Route, Runtime, Summary},
+    runtime::{Job, Registry, Reply, Route, Runtime, StatusRight, Summary},
     store,
 };
 use manager_view::{Choice, ManagerView};
@@ -175,10 +175,16 @@ impl Pane {
     }
 
     pub fn overlay(&self) -> bool {
-        self.manager.is_some() || self.line.is_some() || self.panel().is_some()
+        self.line.is_some() || self.full_screen()
+    }
+    pub fn full_screen(&self) -> bool {
+        self.manager.is_some() || self.panel().is_some()
+    }
+    pub fn status_right(&self) -> Option<&StatusRight> {
+        self.registry.status_right.as_ref()
     }
     pub fn needs_list(&self) -> bool {
-        self.panel.is_some() || !self.registry.graph.nodes.is_empty()
+        self.panel.is_some() || self.registry.needs_threads
     }
     pub fn paste(&mut self, text: &str) {
         if let Some(line) = &mut self.line {
@@ -569,7 +575,7 @@ impl Client {
             if let Some(view) = &mut state.manager {
                 view.newer = self.newer;
             }
-            if self.registry.graph.nodes.is_empty() {
+            if !self.registry.needs_threads {
                 continue;
             }
             let current = match &app.screen {
@@ -610,7 +616,7 @@ impl Client {
                 }
             }
         }
-        if observe {
+        if observe && self.registry.needs_threads {
             let rows = panes
                 .items
                 .iter()
@@ -634,7 +640,7 @@ impl Client {
         if self.registry.generation == 0
             || !self.work.is_empty()
             || self.reloading.is_some()
-            || !self.registry.graph.nodes.is_empty()
+            || self.registry.needs_threads
             || panes.items.iter().any(|p| p.app.plug.overlay())
         {
             Duration::from_millis(32)

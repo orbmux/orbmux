@@ -77,11 +77,27 @@ pub struct Binding {
     pub desc: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct StatusRight {
+    format: String,
+    pub top: bool,
+}
+
+impl StatusRight {
+    pub fn render(&self, time: chrono::DateTime<chrono::Local>) -> Result<String, std::fmt::Error> {
+        let mut text = String::new();
+        time.format(&self.format).write_to(&mut text)?;
+        Ok(text)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Registry {
     pub generation: u64,
     pub commands: BTreeMap<String, Binding>,
     pub keys: BTreeMap<String, Binding>,
+    pub status_right: Option<StatusRight>,
+    pub needs_threads: bool,
     pub diagnostics: Vec<String>,
     pub pending: Vec<PathBuf>,
     pub loaded: BTreeMap<String, Duration>,

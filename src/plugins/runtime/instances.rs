@@ -217,6 +217,8 @@ impl Instances {
         info.deferred.clear();
         info.commands.clear();
         info.keys.clear();
+        info.status_right = None;
+        info.needs_threads = false;
         let mut active = vec![];
         // Reserve declarations before adding callbacks in first-loaded order.
         for n in &info.graph.nodes {
@@ -224,6 +226,7 @@ impl Instances {
                 continue;
             };
             let node = &entry.node;
+            info.needs_threads |= !node.event.is_empty();
             for command in &node.cmd {
                 bind(
                     &mut info.commands,
@@ -251,6 +254,18 @@ impl Instances {
         }
         active.sort_by_key(|(_, p)| p.order);
         for (node, p) in active {
+            info.needs_threads |= !p.registrations.events.is_empty();
+            if let Some(status) = &p.registrations.status_right {
+                if info.status_right.is_none() {
+                    info.status_right = Some(status.clone());
+                } else {
+                    let conflict =
+                        plain(&format!("{}: status_right already registered", node.name));
+                    if !info.diagnostics.contains(&conflict) {
+                        info.diagnostics.push(conflict);
+                    }
+                }
+            }
             for (name, (_, desc)) in &p.registrations.commands {
                 bind(
                     &mut info.commands,
@@ -264,6 +279,8 @@ impl Instances {
                 bind(&mut info.keys, &mut info.diagnostics, key, &node.name, desc);
             }
         }
+        // A declarative status line needs neither thread snapshots nor Lua events.
+        info.needs_threads |= !info.commands.is_empty() || !info.keys.is_empty();
     }
 }
 

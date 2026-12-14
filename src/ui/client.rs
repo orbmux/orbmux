@@ -1257,15 +1257,32 @@ impl Dashboard {
         if w == 0 || h == 0 {
             return (vec![], None);
         }
-        if let Some(mut frame) = self.plug.frame(&self.notice, w, h, theme) {
-            self.plug.command_frame(&mut frame, w);
-            return frame;
+        let show_status = self.own_status_line
+            && h >= 8
+            && (self.plug.status_right().is_some() || !self.plug.full_screen());
+        let h = h - usize::from(show_status);
+        let mut frame = self
+            .plug
+            .frame(&self.notice, w, h, theme)
+            .unwrap_or_else(|| self.content_frame(config, w, h, theme));
+        if show_status {
+            let status = self.status_line(config.host(), w, theme);
+            if self.plug.status_right().is_some_and(|s| s.top) {
+                frame.0.insert(0, status);
+                if let Some((row, _)) = &mut frame.1 {
+                    *row += 1;
+                }
+            } else {
+                frame.0.push(status);
+            }
         }
+        self.plug.command_frame(&mut frame, w);
+        frame
+    }
+
+    fn content_frame(&mut self, config: &Config, w: usize, h: usize, theme: Theme) -> Frame {
         let switch = (self.has_tmux_target || self.native_reader.is_some())
             .then(|| self.settings.sequence(&self.settings.toggle));
-        let status =
-            (self.own_status_line && h >= 8).then(|| self.status_line(config.host(), w, theme));
-        let h = h - usize::from(status.is_some());
         let reader = !self.help
             && matches!(&self.screen, Screen::Thread(r) if r.command_output.is_none() && matches!(r.pilot_panel, PilotPanel::Closed));
         let margin = if reader { 0 } else { layout::gutter(w) };
@@ -1401,10 +1418,7 @@ impl Dashboard {
         if top > 0 {
             lines.insert(0, String::new());
         }
-        lines.extend(status);
-        let mut frame = (lines, cursor.map(|(row, col)| (row + top, col + margin)));
-        self.plug.command_frame(&mut frame, w + 2 * margin);
-        frame
+        (lines, cursor.map(|(row, col)| (row + top, col + margin)))
     }
 
     fn help_lines(&self, w: usize, theme: Theme) -> Vec<String> {
@@ -1514,7 +1528,22 @@ impl Dashboard {
             Screen::Workspaces(_) => (self.workspace.as_deref(), "workspaces"),
             _ => (selected.or(self.workspace.as_deref()), "orbmux"),
         };
-        let right = clip(host, width / 2);
+        let limit = width / 2;
+        let right = match self
+            .plug
+            .status_right()
+            .and_then(|status| status.render(chrono::Local::now()).ok())
+        {
+            Some(text) if text.width() <= limit => {
+                let host = clip(host, limit.saturating_sub(text.width() + 2));
+                if host.is_empty() {
+                    text
+                } else {
+                    format!("{host}  {text}")
+                }
+            }
+            _ => clip(host, limit),
+        };
         let available = width.saturating_sub(right.width() + 1);
         let tab = clip(&format!("{view}*"), available);
         let prefix = scope
