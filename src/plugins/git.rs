@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const MAX_TREE: usize = 16 * 1024 * 1024;
+pub const MAX_TREE: usize = 16 * 1024 * 1024;
 const MAX_LISTING: usize = 512 * 1024;
 const MAX_DIFF: usize = 64 * 1024;
 
@@ -140,7 +140,7 @@ pub fn stage(source: &str, requested: &str, scratch: &Path) -> Result<String> {
     Ok(id.to_owned())
 }
 
-fn export(repo: &Path, id: &str, tree: &Path) -> Result<()> {
+pub fn export(repo: &Path, id: &str, tree: &Path) -> Result<()> {
     let listing = output(
         git(repo).args(["ls-tree", "-r", "-z", id]),
         "ls-tree",
@@ -167,7 +167,8 @@ fn export(repo: &Path, id: &str, tree: &Path) -> Result<()> {
             .filter(|id| commit(id))
             .context("invalid blob")?;
         ensure!(
-            !name.chars().any(char::is_control)
+            name.split('/').count() <= 64
+                && !name.chars().any(char::is_control)
                 && name
                     .split('/')
                     .all(|part| !matches!(part, "" | "." | "..")
@@ -182,7 +183,8 @@ fn export(repo: &Path, id: &str, tree: &Path) -> Result<()> {
         remaining -= bytes.len();
         let file = tree.join(name);
         fs::create_dir_all(file.parent().unwrap())?;
-        fs::write(file, bytes)?;
+        fs::write(&file, bytes)?;
+        fs::File::open(file)?.sync_all()?;
     }
     Ok(())
 }

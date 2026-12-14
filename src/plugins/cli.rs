@@ -3,7 +3,8 @@ use super::{
     manager::{self, Action},
     paths::Roots,
 };
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
+use std::io::{self, IsTerminal, Write};
 
 #[derive(clap::Args)]
 pub struct PlugArgs {
@@ -30,7 +31,26 @@ fn execute(args: PlugArgs, roots: &Roots) -> Result<()> {
         println!("{line}");
     }
     if plan.needs_confirmation() {
-        bail!("pending confirmation in an interactive terminal");
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "pending confirmation in an interactive terminal"
+        );
+        loop {
+            print!("Confirm [y/N/d for diff] ");
+            io::stdout().flush()?;
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer)?;
+            match answer.trim().to_ascii_lowercase().as_str() {
+                "d" => {
+                    for line in &plan.diff {
+                        println!("{line}");
+                    }
+                }
+                "y" | "yes" => break,
+                _ => bail!("cancelled"),
+            }
+        }
+        manager::apply(roots, plan)?;
     }
     Ok(())
 }

@@ -31,6 +31,7 @@ pub enum Action {
 #[derive(Debug)]
 pub struct Plan {
     pub action: Action,
+    pub graph: Graph,
     pub lines: Vec<String>,
     pub diff: Vec<String>,
     input: Declarations,
@@ -193,6 +194,7 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
     let old = store::read(roots)?;
     let mut plan = Plan {
         action,
+        graph: graph.clone(),
         lines: vec![],
         diff: vec![],
         input,
@@ -224,6 +226,13 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         }
         match &node.source {
             Source::Git(source) if action != Action::Reload => plan.git(roots, node, source),
+            Source::Local(path) if action == Action::Reload => {
+                if let Err(error) = plan.local(roots, &node.name, path) {
+                    plan.lines
+                        .push(format!("{} unavailable: {error:#}", node.name));
+                }
+                Ok(())
+            }
             Source::Local(path) => plan.local(roots, &node.name, path),
             _ => continue,
         }
@@ -244,4 +253,46 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         *line = git::plain(line, 2048);
     }
     Ok(plan)
+}
+
+fn recheck(roots: &Roots, plan: &Plan) -> Result<()> {
+    ensure!(store::read(roots)? == plan.old, "stale plan: lock changed");
+    ensure!(
+        config::read(roots).context("stale plan: invalid configuration")? == plan.input,
+        "stale plan: configuration changed"
+    );
+    for (name, path) in &plan.paths {
+        if let Source::Local(spec) = &plan.graph.get(name).unwrap().source {
+            ensure!(
+                trust::local(roots, spec)? == *path,
+                "stale plan: checkout changed"
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn apply(roots: &Roots, mut plan: Plan) -> Result<Lock> {
+    ensure!(plan.needs_confirmation(), "nothing to apply");
+    let _writer = store::writer(roots)?;
+    recheck(roots, &plan)?;
+    // Reload grants local checkouts only. The client handles failed groups
+    // independently and can retain the previous working registrations.
+    if plan.action != Action::Reload {
+        for (name, path) in &mut plan.paths {
+            if let Some(entry) = plan.next.plugins.get(name) {
+                *path = if let Some(scratch) = plan.staged.get(name) {
+                    store::materialize(roots, entry, scratch.path())?
+                } else {
+                    store::snapshot(roots, entry)?
+                };
+            }
+        }
+        super::runtime::validate(&plan.graph, &plan.paths)
+            .context("plugin validation failed (retry a subset by name)")?;
+        recheck(roots, &plan)?;
+    }
+    trust::record(roots, &plan.grants)?;
+    store::publish(roots, &plan.old, &plan.next)?;
+    Ok(plan.next)
 }

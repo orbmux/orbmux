@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::ErrorKind,
+    fs::{self, File},
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
@@ -88,5 +88,124 @@ pub fn snapshot(roots: &Roots, entry: &Entry) -> Result<PathBuf> {
     check_dir(&dir)?;
     let tree = dir.join("tree");
     check_dir(&tree)?;
+    let receipt = dir.join("receipt.json");
+    ensure!(
+        fs::symlink_metadata(&receipt)?.is_file(),
+        "unsafe snapshot receipt"
+    );
+    let recorded: Receipt = serde_json::from_slice(&fs::read(receipt)?)?;
+    ensure!(
+        recorded.source == entry.source
+            && recorded.commit == entry.commit
+            && recorded.hash == tree_hash(&tree)?,
+        "snapshot does not match approved revision"
+    );
     Ok(tree)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    source: String,
+    commit: String,
+    hash: String,
+}
+
+// Include file names and lengths in the digest so moving a module, adding a new
+// entry point or replacing a file with a link invalidates the snapshot.
+fn tree_hash(root: &Path) -> Result<String> {
+    let mut pending = vec![root.to_owned()];
+    let mut hash = Sha256::new();
+    let mut remaining = git::MAX_TREE;
+    while let Some(dir) = pending.pop() {
+        let mut files = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        files.sort_by_key(|file| file.file_name());
+        for file in files {
+            let path = file.path();
+            let kind = file.file_type()?;
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            ensure!(kind.is_file(), "unsafe file in snapshot");
+            let name = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
+            ensure!(
+                file.metadata()?.len() <= remaining as u64,
+                "snapshot too large"
+            );
+            let bytes = fs::read(&path)?;
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .context("snapshot too large")?;
+            hash.update(name);
+            hash.update([0]);
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+// Serialize both the config's transaction and changes to a shared snapshot store.
+pub fn writer(roots: &Roots) -> Result<(File, File)> {
+    fs::create_dir_all(&roots.config)?;
+    fs::create_dir_all(&roots.data)?;
+    check_dir(&roots.data)?;
+    let config = File::open(&roots.config)?;
+    let data = File::open(&roots.data)?;
+    config.lock()?;
+    data.lock()?;
+    Ok((config, data))
+}
+
+pub fn materialize(roots: &Roots, entry: &Entry, scratch: &Path) -> Result<PathBuf> {
+    let dir = directory(roots, entry);
+    let source = dir.parent().unwrap();
+    fs::create_dir_all(source)?;
+    check_dir(source)?;
+    if dir.try_exists()? {
+        return snapshot(roots, entry);
+    }
+    let staging = tempfile::tempdir_in(source)?;
+    let tree = staging.path().join("tree");
+    // Re-export the reviewed object without re-resolving a moving ref.
+    git::export(scratch, &entry.commit, &tree)?;
+    let receipt = Receipt {
+        source: entry.source.clone(),
+        commit: entry.commit.clone(),
+        hash: tree_hash(&tree)?,
+    };
+    ensure!(
+        receipt.hash == tree_hash(&scratch.join("tree"))?,
+        "staged plugin changed"
+    );
+    let file = File::create(staging.path().join("receipt.json"))?;
+    serde_json::to_writer(&file, &receipt)?;
+    file.sync_all()?;
+    File::open(staging.path())?.sync_all()?;
+    fs::rename(staging.path(), &dir)?;
+    File::open(source)?.sync_all()?;
+    File::open(&roots.data)?.sync_all()?;
+    Ok(dir.join("tree"))
+}
+
+fn save(path: &Path, value: &Lock) -> Result<()> {
+    let parent = path.parent().unwrap();
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut temp, value)?;
+    temp.write_all(b"\n")?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+// The caller holds writer from revalidation through this publication.
+pub fn publish(roots: &Roots, previous: &Lock, next: &Lock) -> Result<()> {
+    ensure!(read(roots)? == *previous, "stale plan: lock changed");
+    if previous != next {
+        fs::create_dir_all(&roots.state)?;
+        save(&roots.state.join("previous.json"), previous)?;
+        save(&roots.config.join("plug-lock.json"), next)?;
+    }
+    Ok(())
 }

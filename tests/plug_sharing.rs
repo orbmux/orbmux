@@ -155,3 +155,129 @@ fn remote(orb: &Orb, repo: &Repo) -> tmux::Tmux {
     }
     tm
 }
+
+impl tmux::Tmux {
+    fn review(&self, args: &str) -> String {
+        let bin = env!("CARGO_BIN_EXE_orbmux");
+        let pane = self.run(&[
+            "new-window",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            &format!("'{bin}' plug {args}; echo exit=$?; exec cat"),
+        ]);
+        self.shows(&pane, "Confirm");
+        pane
+    }
+
+    fn answer(&self, pane: &str, answer: &str, success: bool) -> String {
+        self.keys(pane, &[answer, "Enter"]);
+        self.shows(pane, if success { "exit=0" } else { "exit=1" });
+        self.capture(pane)
+    }
+
+    fn approve(&self, args: &str) {
+        self.answer(&self.review(args), "y", true);
+    }
+}
+
+fn lockfile(orb: &Orb) -> std::path::PathBuf {
+    plug::config(&orb.dir).join("plug-lock.json")
+}
+
+fn lock(orb: &Orb) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(lockfile(orb)).unwrap()).unwrap()
+}
+
+#[test]
+fn reviewed_commit_wins() {
+    let repo = Repo::new();
+    let first = repo.commit("plugin/waiting.lua", WAITING);
+    let orb = Orb::new();
+    setup(&orb, "'alice/waiting.orbmux'");
+    let tm = remote(&orb, &repo);
+    let pane = tm.review("install");
+    tm.shows(&pane, &first);
+    repo.commit("plugin/waiting.lua", "error('moved branch executed')");
+    tm.answer(&pane, "y", true);
+    let entry = &lock(&orb)["plugins"]["waiting.orbmux"];
+    assert_eq!(
+        entry,
+        &json!({"source":"https://github.com/alice/waiting.orbmux.git","requested":"HEAD","commit":first})
+    );
+    assert!(run(&orb, &repo, &["install"], true).contains("Unchanged"));
+    assert!(
+        !fs::read_to_string(lockfile(&orb))
+            .unwrap()
+            .contains("/tmp/")
+    );
+
+    setup(
+        &orb,
+        &format!("{{dir='{}',name='waiting.orbmux'}}", repo.path().display()),
+    );
+    let pane = tm.review("install");
+    tm.answer(&pane, "n", false);
+    assert_eq!(lock(&orb)["plugins"]["waiting.orbmux"], *entry);
+    fs::write(repo.path().join("plugin/waiting.lua"), WAITING).unwrap();
+    tm.approve("install");
+    assert_eq!(lock(&orb)["plugins"], json!({}));
+}
+
+#[test]
+fn edited_import_aborts() {
+    let repo = Repo::new();
+    repo.commit("plugin/waiting.lua", WAITING);
+    let orb = Orb::new();
+    let config = plug::config(&orb.dir);
+    let dir = config.join("lua/plugins");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(config.join("init.lua"), "require('plug').setup('plugins')").unwrap();
+    fs::write(dir.join("init.lua"), "return {'alice/waiting.orbmux'}").unwrap();
+    let tm = remote(&orb, &repo);
+    for file in ["init.lua", "extra.lua"] {
+        let pane = tm.review("install");
+        fs::write(
+            dir.join(file),
+            if file == "init.lua" {
+                "return {'alice/waiting.orbmux'} -- edit"
+            } else {
+                "return {}"
+            },
+        )
+        .unwrap();
+        let error = tm.answer(&pane, "y", false);
+        assert!(error.contains("stale"), "{error}");
+        assert!(!lockfile(&orb).exists());
+        assert!(!orb.dir.join("state/orbmux/plug/approvals.json").exists());
+    }
+}
+
+#[test]
+fn bad_dependency_preserves_lock() {
+    let repo = Repo::new();
+    let good = repo.commit("plugin/waiting.lua", WAITING);
+    let orb = Orb::new();
+    setup(&orb, "'alice/waiting.orbmux'");
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    let before = fs::read(lockfile(&orb)).unwrap();
+    repo.commit("plugin/waiting.lua", "error('bad dependency')");
+    setup(
+        &orb,
+        &format!(
+            "'alice/waiting.orbmux', {{'alice/other',commit='{good}'}}, {{'alice/parent',dependencies={{'alice/library'}}}}"
+        ),
+    );
+    let error = tm.answer(&tm.review("install"), "y", false);
+    assert!(error.contains("bad dependency"), "{error}");
+    assert_eq!(fs::read(lockfile(&orb)).unwrap(), before);
+    tm.approve("install other");
+    assert_eq!(lock(&orb)["plugins"]["other"]["commit"], good);
+    assert!(lock(&orb)["plugins"].get("library").is_none());
+
+    repo.commit("lua/optional.lua", "this is invalid Lua");
+    setup(&orb, "{'alice/optional', cmd='Optional'}");
+    let error = tm.answer(&tm.review("install"), "y", false);
+    assert!(error.contains("optional.lua"), "{error}");
+}
