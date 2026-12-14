@@ -1,0 +1,186 @@
+//! All callback handles stay beside their owning VM on the worker.
+use super::{Node, Summary, config, lua, plain, source};
+use anyhow::{Context, Result, ensure};
+use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+pub(super) struct View {
+    pub title: String,
+    pub filter: Function,
+}
+
+#[derive(Clone)]
+pub(super) enum Action {
+    Call(Function),
+    Command(String),
+}
+
+#[derive(Default)]
+pub(super) struct Registrations {
+    pub commands: BTreeMap<String, (Function, String)>,
+    pub keys: BTreeMap<String, (Action, String)>,
+    events: Vec<(String, Function)>,
+}
+
+pub(super) struct Plugin {
+    lua: Lua,
+    pub registrations: Registrations,
+    pub elapsed: Duration,
+    pub order: usize,
+}
+
+// Limit Rust allocations held on behalf of a script, outside Lua's allocator.
+fn register(lua: &Lua, add: impl FnOnce(&mut Registrations)) -> mlua::Result<()> {
+    let mut regs = lua
+        .app_data_mut::<Registrations>()
+        .ok_or_else(|| mlua::Error::runtime("registrations are closed"))?;
+    if regs.commands.len() + regs.keys.len() + regs.events.len() >= 256 {
+        return Err(mlua::Error::runtime("too many plugin registrations"));
+    }
+    add(&mut regs);
+    Ok(())
+}
+
+fn description(options: Option<Table>) -> mlua::Result<String> {
+    let desc = options
+        .map(|opts| opts.get::<Option<String>>("desc"))
+        .transpose()?
+        .flatten();
+    Ok(plain(&desc.unwrap_or_default()))
+}
+
+fn install_api(lua: &Lua) -> Result<()> {
+    let orb = lua.create_table()?;
+    orb.set("api_version", 1)?;
+    lua.set_app_data(Registrations::default());
+    let command = lua.create_function(
+        |lua, (name, callback, options): (String, Function, Option<Table>)| {
+            config::command(&name).map_err(mlua::Error::external)?;
+            let desc = description(options)?;
+            register(lua, |regs| {
+                regs.commands.entry(name).or_insert((callback, desc));
+            })
+        },
+    )?;
+    orb.set("command", command)?;
+    let keymap = lua.create_table()?;
+    keymap.set(
+        "set",
+        lua.create_function(|lua, (lhs, rhs, options): (String, Value, Option<Table>)| {
+            config::key(&lhs).map_err(mlua::Error::external)?;
+            let action = match rhs {
+                Value::String(s) => Action::Command(
+                    config::rhs(&s.to_str()?)
+                        .map_err(mlua::Error::external)?
+                        .to_owned(),
+                ),
+                Value::Function(f) => Action::Call(f),
+                _ => return Err(mlua::Error::runtime("expected a command or callback")),
+            };
+            let desc = description(options)?;
+            register(lua, |regs| {
+                regs.keys.entry(lhs).or_insert((action, desc));
+            })
+        })?,
+    )?;
+    orb.set("keymap", keymap)?;
+    orb.set(
+        "on",
+        lua.create_function(|lua, (event, f): (String, Function)| {
+            config::event(&event).map_err(mlua::Error::external)?;
+            register(lua, |regs| regs.events.push((event, f)))
+        })?,
+    )?;
+    let ui = lua.create_table()?;
+    ui.set(
+        "threads",
+        lua.create_function(|lua, options: Table| {
+            let title = plain(&options.get::<String>("title")?);
+            let filter = options.get::<Function>("filter")?;
+            let mut view = lua.app_data_mut::<Option<View>>().ok_or_else(|| {
+                mlua::Error::runtime("only commands and keys can open thread panels")
+            })?;
+            *view = Some(View { title, filter });
+            Ok(())
+        })?,
+    )?;
+    orb.set("ui", ui)?;
+    lua.globals().set("orb", orb)?;
+    Ok(())
+}
+
+impl Plugin {
+    pub fn load(node: &Node, roots: Vec<PathBuf>, order: usize) -> Result<Self> {
+        let started = Instant::now();
+        let lua = lua::restricted()?;
+        install_api(&lua)?;
+        let root = roots[0].clone();
+        let require = source::require(&lua, roots)?;
+        lua.globals().set("require", require.clone())?;
+        source::scripts(&lua, node, &root, false)?;
+        if let Some(opts) = &node.opts {
+            let module = require.call::<Table>(node.main.as_str())?;
+            module
+                .get::<Function>("setup")?
+                .call::<()>(lua.to_value(opts)?)?;
+        }
+        lua::check_budget(&lua)?;
+        let registrations = lua
+            .remove_app_data::<Registrations>()
+            .context("missing registrations")?;
+        for name in &node.cmd {
+            ensure!(
+                registrations.commands.contains_key(name),
+                "missing promised command :{name}"
+            );
+        }
+        Ok(Self {
+            lua,
+            registrations,
+            elapsed: started.elapsed(),
+            order,
+        })
+    }
+
+    pub fn invoke(&self, callback: &Function) -> Result<Option<View>> {
+        lua::reset_budget(&self.lua)?;
+        self.lua.set_app_data(None::<View>);
+        let result = callback.call::<()>(());
+        let view = self.lua.remove_app_data::<Option<View>>().flatten();
+        result?;
+        lua::check_budget(&self.lua)?;
+        Ok(view)
+    }
+
+    pub fn event(&self, event: &str, row: Option<&Summary>) -> Result<()> {
+        for (name, callback) in &self.registrations.events {
+            if name == event {
+                lua::reset_budget(&self.lua)?;
+                callback.call::<()>(self.lua.to_value(&row)?)?;
+                lua::check_budget(&self.lua)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn filter(&self, filter: &Function, rows: &[Summary]) -> Result<Vec<String>> {
+        lua::reset_budget(&self.lua)?;
+        let mut seen = HashSet::new();
+        let mut matched = Vec::new();
+        for row in rows {
+            if seen.insert((&row.execution_host, &row.thread_id))
+                && filter.call::<bool>(self.lua.to_value(row)?)?
+            {
+                matched.push(row.address());
+            }
+            // All rows share a single deadline, including short callbacks that
+            // never trip the Lua instruction hook.
+            lua::check_budget(&self.lua)?;
+        }
+        Ok(matched)
+    }
+}

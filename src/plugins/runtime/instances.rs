@@ -1,0 +1,288 @@
+//! Build complete replacement groups before dropping their old callbacks.
+use super::{
+    Binding, Graph, Identity, Node, Registry, Roots, Source, api::Plugin, lua, plain, source,
+    store, trust,
+};
+use anyhow::{Context, Result, ensure};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+pub(super) struct Instance {
+    pub node: Node,
+    path: PathBuf,
+    pub plugin: Option<Plugin>,
+}
+
+impl Instance {
+    fn new(node: &Node, path: PathBuf) -> Self {
+        Self {
+            node: node.clone(),
+            path,
+            plugin: None,
+        }
+    }
+
+    fn eager(&self) -> bool {
+        let n = &self.node;
+        n.top_level && n.cmd.is_empty() && n.keys.is_empty() && n.event.is_empty()
+    }
+
+    fn check_path(&self) -> Result<()> {
+        if let Source::Local(path) = &self.node.source {
+            ensure!(
+                path.canonicalize()? == self.path,
+                "checkout changed since approval"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn approved_path(roots: &Roots, node: &Node, info: &mut Registry) -> Result<PathBuf> {
+    let entry = info.lock.plugins.get(&node.name);
+    match &node.source {
+        Source::Personal(_) => Ok(roots.config.canonicalize()?),
+        Source::Local(path) => {
+            ensure!(entry.is_none(), "Replacement pending");
+            let path = trust::local(roots, path)?;
+            if !trust::approved(roots, &Identity::Local(path.clone()))? {
+                if !info.pending.contains(&path) {
+                    info.pending.push(path);
+                }
+                anyhow::bail!("local approval required");
+            }
+            Ok(path)
+        }
+        Source::Git(source) => {
+            let entry = entry.context("missing, use :Plug install")?;
+            ensure!(
+                entry.source == *source && entry.requested == node.requested,
+                "Replacement pending"
+            );
+            let id = Identity::Git {
+                source: source.clone(),
+                commit: entry.commit.clone(),
+            };
+            ensure!(
+                trust::approved(roots, &id)?,
+                "approval required for {}",
+                entry.commit
+            );
+            Ok(store::snapshot(roots, entry)?.canonicalize()?)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Instances {
+    pub entries: BTreeMap<String, Instance>,
+    order: usize,
+}
+
+impl Instances {
+    pub fn activate(&mut self, name: &str) -> Result<()> {
+        let entry = self
+            .entries
+            .get(name)
+            .with_context(|| format!("unavailable dependency {name}"))?;
+        if entry.plugin.is_some() {
+            return Ok(());
+        }
+        let mut roots = vec![entry.path.clone()];
+        entry.check_path()?;
+        for dep in entry.node.dependencies.clone() {
+            self.activate(&dep)?;
+            let library = &self.entries[&dep];
+            library.check_path()?;
+            if !roots.contains(&library.path) {
+                roots.push(library.path.clone());
+            }
+        }
+        let entry = self.entries.get_mut(name).unwrap();
+        self.order += 1;
+        entry.plugin = Some(
+            Plugin::load(&entry.node, roots, self.order)
+                .with_context(|| format!("loading {name} ({})", entry.node.origin.display()))?,
+        );
+        Ok(())
+    }
+
+    pub fn replace(&mut self, roots: &Roots, info: &mut Registry) {
+        let mut next = Self {
+            order: self.order,
+            ..Self::default()
+        };
+        let mut failed = BTreeSet::new();
+        let mut selected = BTreeSet::new();
+        for n in info.graph.nodes.iter().rev() {
+            if n.enabled && n.error.is_none() && (n.top_level || selected.contains(&n.name)) {
+                selected.insert(n.name.clone());
+                selected.extend(n.dependencies.clone());
+            }
+        }
+        for node in info.graph.nodes.clone() {
+            let name = &node.name;
+            if !selected.contains(name) || !node.enabled || node.error.is_some() {
+                continue;
+            }
+            let path = match approved_path(roots, &node, info) {
+                Ok(path) => path,
+                Err(err) => {
+                    info.diagnostics.push(plain(&format!("{name}: {err:#}")));
+                    continue;
+                }
+            };
+            if let Some(dep) = node
+                .dependencies
+                .iter()
+                .find(|dep| !next.entries.contains_key(*dep))
+            {
+                info.diagnostics
+                    .push(plain(&format!("{name} blocked by {dep}")));
+                continue;
+            }
+            let entry = Instance::new(&node, path);
+            let activate = entry.eager()
+                || self.entries.get(name).is_some_and(|old| {
+                    old.node == node && old.path == entry.path && old.plugin.is_some()
+                });
+            next.entries.insert(name.clone(), entry);
+            if activate && let Err(err) = next.activate(name) {
+                failed.insert(name.clone());
+                info.diagnostics.push(plain(&format!("{name}: {err:#}")));
+            }
+        }
+        for group in &info.graph.groups {
+            if !group.iter().any(|name| failed.contains(name)) {
+                continue;
+            }
+            for name in group {
+                // Disabled, removed, blocked and changed sources can never be
+                // resurrected by a sibling failing to reload.
+                if let Some(fresh) = next.entries.remove(name)
+                    && let Some(old) = self.entries.remove(name)
+                    && fresh.path == old.path
+                    && fresh.node.source == old.node.source
+                    && fresh.node.dependencies == old.node.dependencies
+                    && old
+                        .node
+                        .dependencies
+                        .iter()
+                        .all(|dep| next.entries.contains_key(dep))
+                {
+                    next.entries.insert(name.clone(), old);
+                }
+            }
+        }
+        *self = next;
+    }
+
+    pub fn disable(&mut self, owner: &str, graph: &Graph) {
+        self.entries.remove(owner);
+        for n in &graph.nodes {
+            if n.dependencies
+                .iter()
+                .any(|dep| !self.entries.contains_key(dep))
+            {
+                self.entries.remove(&n.name);
+            }
+        }
+    }
+
+    pub fn bindings(&self, info: &mut Registry) {
+        info.loaded.clear();
+        info.deferred.clear();
+        info.commands.clear();
+        info.keys.clear();
+        let mut active = vec![];
+        // Reserve declarations before adding callbacks in first-loaded order.
+        for n in &info.graph.nodes {
+            let Some(entry) = self.entries.get(&n.name) else {
+                continue;
+            };
+            let node = &entry.node;
+            for command in &node.cmd {
+                bind(
+                    &mut info.commands,
+                    &mut info.diagnostics,
+                    command,
+                    &node.name,
+                    "",
+                );
+            }
+            for key in &node.keys {
+                bind(
+                    &mut info.keys,
+                    &mut info.diagnostics,
+                    &key.lhs,
+                    &node.name,
+                    key.desc.as_deref().unwrap_or(&key.rhs),
+                );
+            }
+            if let Some(plugin) = &entry.plugin {
+                info.loaded.insert(node.name.clone(), plugin.elapsed);
+                active.push((node, plugin));
+            } else {
+                info.deferred.push(node.name.clone());
+            }
+        }
+        active.sort_by_key(|(_, p)| p.order);
+        for (node, p) in active {
+            for (name, (_, desc)) in &p.registrations.commands {
+                bind(
+                    &mut info.commands,
+                    &mut info.diagnostics,
+                    name,
+                    &node.name,
+                    desc,
+                );
+            }
+            for (key, (_, desc)) in &p.registrations.keys {
+                bind(&mut info.keys, &mut info.diagnostics, key, &node.name, desc);
+            }
+        }
+    }
+}
+
+fn bind(
+    bindings: &mut BTreeMap<String, Binding>,
+    diagnostics: &mut Vec<String>,
+    name: &str,
+    owner: &str,
+    desc: &str,
+) {
+    let binding = bindings.entry(name.to_owned()).or_insert_with(|| Binding {
+        owner: owner.to_owned(),
+        desc: plain(desc),
+    });
+    if binding.owner != owner {
+        let conflict = plain(&format!(
+            "{name}: {} takes priority over {owner}",
+            binding.owner
+        ));
+        if !diagnostics.contains(&conflict) {
+            diagnostics.push(conflict);
+        }
+    } else if binding.desc.is_empty() {
+        binding.desc = plain(desc);
+    }
+}
+
+/// Check the reviewed paths only. Lazy entries are compiled but not executed.
+pub fn validate(graph: &Graph, paths: &BTreeMap<String, PathBuf>) -> Result<()> {
+    let mut candidates = Instances::default();
+    for node in &graph.nodes {
+        if let Some(path) = paths.get(&node.name) {
+            let entry = Instance::new(node, path.canonicalize()?);
+            entry.check_path()?;
+            source::scripts(&lua::restricted()?, node, &entry.path, true)
+                .with_context(|| format!("invalid source in {}", node.name))?;
+            let eager = entry.eager();
+            candidates.entries.insert(node.name.clone(), entry);
+            if eager {
+                candidates.activate(&node.name)?;
+            }
+        }
+    }
+    Ok(())
+}

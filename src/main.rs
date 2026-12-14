@@ -8,12 +8,14 @@ use orbmux_core as model;
 mod plugins {
     pub mod cli;
     pub mod config;
+    pub mod events;
     pub mod git;
     pub mod graph;
     pub mod lua;
     pub mod manager;
     pub mod paths;
     pub mod review;
+    pub mod runtime;
     pub mod store;
     pub mod trust;
 }

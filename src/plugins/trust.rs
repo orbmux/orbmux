@@ -17,7 +17,9 @@ pub enum Identity {
 }
 
 pub fn local(roots: &Roots, path: &Path) -> Result<PathBuf> {
-    let path = path.canonicalize().with_context(|| format!("checkout {}", path.display()))?;
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("checkout {}", path.display()))?;
     ensure!(path.is_dir(), "{} is not a directory", path.display());
     if roots.data.try_exists()? {
         ensure!(
@@ -50,7 +52,10 @@ pub fn record(roots: &Roots, identities: &[Identity]) -> Result<()> {
     let mut grants = read(roots)?;
     for identity in identities {
         if let Identity::Local(path) = identity {
-            ensure!(local(roots, path)? == *path, "checkout changed since review");
+            ensure!(
+                local(roots, path)? == *path,
+                "checkout changed since review"
+            );
         }
         grants.insert(identity.clone());
     }
