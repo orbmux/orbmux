@@ -1,7 +1,7 @@
 //! All callback handles stay beside their owning VM on the worker.
 use super::{Node, Summary, config, lua, plain, source};
 use anyhow::{Context, Result, ensure};
-use mlua::{Function, Lua, LuaSerdeExt, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, SerializeOptions, Table, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
@@ -114,6 +114,11 @@ fn install_api(lua: &Lua) -> Result<()> {
 }
 
 impl Plugin {
+    fn summary(&self, row: Option<&Summary>) -> mlua::Result<Value> {
+        self.lua
+            .to_value_with(&row, SerializeOptions::new().serialize_none_to_null(false))
+    }
+
     pub fn load(node: &Node, roots: Vec<PathBuf>, order: usize) -> Result<Self> {
         let started = Instant::now();
         let lua = lua::restricted()?;
@@ -160,7 +165,7 @@ impl Plugin {
         for (name, callback) in &self.registrations.events {
             if name == event {
                 lua::reset_budget(&self.lua)?;
-                callback.call::<()>(self.lua.to_value(&row)?)?;
+                callback.call::<()>(self.summary(row)?)?;
                 lua::check_budget(&self.lua)?;
             }
         }
@@ -173,7 +178,7 @@ impl Plugin {
         let mut matched = Vec::new();
         for row in rows {
             if seen.insert((&row.execution_host, &row.thread_id))
-                && filter.call::<bool>(self.lua.to_value(row)?)?
+                && filter.call::<bool>(self.summary(Some(row))?)?
             {
                 matched.push(row.address());
             }

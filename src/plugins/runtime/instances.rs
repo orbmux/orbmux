@@ -1,7 +1,7 @@
 //! Build complete replacement groups before dropping their old callbacks.
 use super::{
-    Binding, Graph, Identity, Node, Registry, Roots, Source, api::Plugin, lua, plain, source,
-    store, trust,
+    Binding, Graph, Identity, Leases, Node, Registry, Roots, Source, api::Plugin, lua, plain,
+    source, store, trust,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,16 +38,22 @@ impl Instance {
     }
 }
 
-fn approved_path(roots: &Roots, node: &Node, info: &mut Registry) -> Result<PathBuf> {
-    let entry = info.lock.plugins.get(&node.name);
+fn approved_path(
+    roots: &Roots,
+    node: &Node,
+    lock: &store::Lock,
+    leases: &Leases,
+    pending: &mut Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let entry = lock.plugins.get(&node.name);
     match &node.source {
         Source::Personal(_) => Ok(roots.config.canonicalize()?),
         Source::Local(path) => {
             ensure!(entry.is_none(), "Replacement pending");
             let path = trust::local(roots, path)?;
             if !trust::approved(roots, &Identity::Local(path.clone()))? {
-                if !info.pending.contains(&path) {
-                    info.pending.push(path);
+                if !pending.contains(&path) {
+                    pending.push(path);
                 }
                 anyhow::bail!("local approval required");
             }
@@ -68,6 +74,10 @@ fn approved_path(roots: &Roots, node: &Node, info: &mut Registry) -> Result<Path
                 "approval required for {}",
                 entry.commit
             );
+            ensure!(
+                leases.contains(roots, entry),
+                "missing snapshot, use :Plug install"
+            );
             Ok(store::snapshot(roots, entry)?.canonicalize()?)
         }
     }
@@ -81,10 +91,23 @@ pub(super) struct Instances {
 
 impl Instances {
     pub fn activate(&mut self, name: &str) -> Result<()> {
+        let result = self.load(name);
+        if let Err(error) = &result
+            && let Some(entry) = self.entries.get_mut(name)
+        {
+            entry.node.error = Some(plain(&format!("{error:#}")));
+        }
+        result
+    }
+
+    fn load(&mut self, name: &str) -> Result<()> {
         let entry = self
             .entries
             .get(name)
             .with_context(|| format!("unavailable dependency {name}"))?;
+        if let Some(message) = &entry.node.error {
+            anyhow::bail!("{message}");
+        }
         if entry.plugin.is_some() {
             return Ok(());
         }
@@ -107,7 +130,7 @@ impl Instances {
         Ok(())
     }
 
-    pub fn replace(&mut self, roots: &Roots, info: &mut Registry) {
+    pub fn replace(&mut self, roots: &Roots, info: &mut Registry, leases: &Leases) {
         let mut next = Self {
             order: self.order,
             ..Self::default()
@@ -120,12 +143,12 @@ impl Instances {
                 selected.extend(n.dependencies.clone());
             }
         }
-        for node in info.graph.nodes.clone() {
+        for node in &info.graph.nodes {
             let name = &node.name;
             if !selected.contains(name) || !node.enabled || node.error.is_some() {
                 continue;
             }
-            let path = match approved_path(roots, &node, info) {
+            let path = match approved_path(roots, node, &info.lock, leases, &mut info.pending) {
                 Ok(path) => path,
                 Err(err) => {
                     info.diagnostics.push(plain(&format!("{name}: {err:#}")));
@@ -141,10 +164,10 @@ impl Instances {
                     .push(plain(&format!("{name} blocked by {dep}")));
                 continue;
             }
-            let entry = Instance::new(&node, path);
+            let entry = Instance::new(node, path);
             let activate = entry.eager()
                 || self.entries.get(name).is_some_and(|old| {
-                    old.node == node && old.path == entry.path && old.plugin.is_some()
+                    old.node == *node && old.path == entry.path && old.plugin.is_some()
                 });
             next.entries.insert(name.clone(), entry);
             if activate && let Err(err) = next.activate(name) {
@@ -177,8 +200,8 @@ impl Instances {
         *self = next;
     }
 
-    pub fn disable(&mut self, owner: &str, graph: &Graph) {
-        self.entries.remove(owner);
+    pub fn disable_failed(&mut self, graph: &Graph) {
+        self.entries.retain(|_, entry| entry.node.error.is_none());
         for n in &graph.nodes {
             if n.dependencies
                 .iter()
@@ -273,7 +296,13 @@ pub fn validate(graph: &Graph, paths: &BTreeMap<String, PathBuf>) -> Result<()> 
     let mut candidates = Instances::default();
     for node in &graph.nodes {
         if let Some(path) = paths.get(&node.name) {
-            let entry = Instance::new(node, path.canonicalize()?);
+            // A reviewed local path is already canonical. Resolving it again
+            // would silently accept a symlink substituted since the preview.
+            let root = match node.source {
+                Source::Local(_) => path.clone(),
+                _ => path.canonicalize()?,
+            };
+            let entry = Instance::new(node, root);
             entry.check_path()?;
             source::scripts(&lua::restricted()?, node, &entry.path, true)
                 .with_context(|| format!("invalid source in {}", node.name))?;

@@ -11,6 +11,7 @@ mod plugins {
     pub mod events;
     pub mod git;
     pub mod graph;
+    pub mod leases;
     pub mod lua;
     pub mod manager;
     pub mod paths;

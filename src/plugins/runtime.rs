@@ -9,6 +9,7 @@ use super::{
     config,
     events::Event,
     graph::{self, Graph, Node, Source},
+    leases::Leases,
     lua,
     paths::Roots,
     store,
@@ -104,6 +105,7 @@ impl Runtime {
                 tx,
                 info: Registry::default(),
                 instances: Instances::default(),
+                leases: Leases::default(),
                 filters: BTreeMap::new(),
                 next_id: 0,
             };
@@ -142,6 +144,7 @@ struct Worker {
     tx: SyncSender<Reply>,
     info: Registry,
     instances: Instances,
+    leases: Leases,
     filters: BTreeMap<u64, Filter>,
     next_id: u64,
 }
@@ -185,9 +188,9 @@ impl Worker {
         if !self.clean {
             let declarations = config::read(&self.roots);
             match declarations
-                .and_then(|input| Ok((graph::resolve(&input), store::read(&self.roots)?)))
+                .and_then(|input| Ok((graph::resolve(&input), store::acquire(&self.roots)?)))
             {
-                Ok((graph, lock)) => {
+                Ok((graph, (lock, leases))) => {
                     self.info = Registry {
                         generation: self.info.generation,
                         diagnostics: graph.diagnostics.iter().map(|d| plain(d)).collect(),
@@ -195,7 +198,10 @@ impl Worker {
                         lock,
                         ..Registry::default()
                     };
-                    self.instances.replace(&self.roots, &mut self.info);
+                    self.instances.replace(&self.roots, &mut self.info, &leases);
+                    // Dropping the previous leases here is safe because a retained
+                    // group must refer to the same approved snapshot paths.
+                    self.leases = leases;
                 }
                 Err(error) => {
                     let diagnostic = plain(&format!("Reload failed: {error:#}"));
@@ -212,10 +218,19 @@ impl Worker {
         if self.info.loaded.contains_key(owner) {
             return Ok(());
         }
-        let result = self.instances.activate(owner);
+        let mut result = self.instances.activate(owner);
+        if let Some(entry) = self.info.lock.plugins.get(owner) {
+            result = result.with_context(|| {
+                format!(
+                    "{owner} {} failed, use :Plug log for rollback",
+                    entry.commit
+                )
+            });
+        }
         if let Err(err) = &result {
-            self.instances.disable(owner, &self.info.graph);
+            self.instances.disable_failed(&self.info.graph);
             let error = plain(&format!("{owner}: {err:#}"));
+            store::log(&self.roots, &error);
             self.info.diagnostics.push(error);
         }
         self.announce();
@@ -238,7 +253,8 @@ impl Worker {
             .with_context(|| format!("Unknown command :{name}"))?
             .owner
             .clone();
-        self.activate(&owner)?;
+        self.activate(&owner)
+            .with_context(|| format!(":{name} ({owner})"))?;
         let p = self.plugin(&owner)?;
         let (callback, _) = p
             .registrations
@@ -260,7 +276,8 @@ impl Worker {
             .with_context(|| format!("Unknown key {lhs}"))?
             .owner
             .clone();
-        self.activate(&owner)?;
+        self.activate(&owner)
+            .with_context(|| format!("{lhs} ({owner})"))?;
         let instance = &self.instances.entries[&owner];
         if let Some(key) = instance.node.keys.iter().find(|k| k.lhs == lhs) {
             let command = config::rhs(&key.rhs)?.to_owned();
@@ -314,15 +331,23 @@ impl Worker {
     fn event(&mut self, event: Event) -> Result<()> {
         let (name, row) = event.parts();
         let owners: Vec<_> = self
-            .instances
-            .entries
+            .info
+            .deferred
             .iter()
-            .filter(|(_, instance)| instance.node.event.iter().any(|e| e == name))
-            .map(|(owner, _)| owner.clone())
+            .filter(|owner| {
+                self.instances.entries[*owner]
+                    .node
+                    .event
+                    .iter()
+                    .any(|e| e == name)
+            })
+            .cloned()
             .collect();
         let mut errors = vec![];
         for owner in owners {
-            if let Err(e) = self.activate(&owner) {
+            if self.instances.entries.contains_key(&owner)
+                && let Err(e) = self.activate(&owner)
+            {
                 errors.push(format!("{owner}: {e:#}"));
             }
         }

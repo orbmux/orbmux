@@ -4,8 +4,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
-    io::ErrorKind,
+    fs::{self, File, OpenOptions},
+    io::{BufReader, ErrorKind},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -31,8 +32,15 @@ pub fn local(roots: &Roots, path: &Path) -> Result<PathBuf> {
 }
 
 fn read(roots: &Roots) -> Result<BTreeSet<Identity>> {
-    match fs::read(roots.state.join("approvals.json")) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("invalid plugin approvals"),
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(roots.state.join("approvals.json"))
+    {
+        Ok(file) => {
+            ensure!(file.metadata()?.is_file(), "invalid plugin approvals file");
+            serde_json::from_reader(BufReader::new(file)).context("invalid plugin approvals")
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
         Err(e) => Err(e.into()),
     }
@@ -47,7 +55,13 @@ pub fn record(roots: &Roots, identities: &[Identity]) -> Result<()> {
         return Ok(());
     }
     fs::create_dir_all(&roots.state)?;
-    let writer = File::create(roots.state.join("approvals.lock"))?;
+    let writer = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(roots.state.join("approvals.lock"))?;
     writer.lock()?;
     let mut grants = read(roots)?;
     for identity in identities {
@@ -71,6 +85,29 @@ pub fn record(roots: &Roots, identities: &[Identity]) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn consent_files_must_not_follow_links() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().join("config"),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        fs::create_dir_all(&roots.state)?;
+        fs::create_dir_all(&roots.config)?;
+        let id = Identity::Local(roots.config.canonicalize()?);
+        let outside = roots.config.join("shared.json");
+        let supplied = serde_json::to_vec(std::slice::from_ref(&id))?;
+        fs::write(&outside, &supplied)?;
+        symlink(&outside, roots.state.join("approvals.json"))?;
+        assert!(approved(&roots, &id).is_err());
+        fs::remove_file(roots.state.join("approvals.json"))?;
+        symlink(&outside, roots.state.join("approvals.lock"))?;
+        assert!(record(&roots, &[id]).is_err());
+        assert_eq!(fs::read(outside)?, supplied);
+        Ok(())
+    }
 
     #[test]
     fn retargeted_dir() -> Result<()> {

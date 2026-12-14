@@ -31,6 +31,10 @@ pub enum Action {
     Rollback,
     /// Show recent revisions and failures.
     Log,
+    /// Remove obsolete lock entries and unused managed snapshots.
+    Clean,
+    /// Review one install, update and clean transaction.
+    Sync,
     /// Review local directories for the running client.
     #[value(skip)]
     Reload,
@@ -49,12 +53,17 @@ pub struct Plan {
     staged: BTreeMap<String, TempDir>,
     paths: BTreeMap<String, PathBuf>,
     grants: Vec<Identity>,
+    removals: Vec<Entry>,
+    _leases: super::leases::Leases,
 }
 
 impl Plan {
     pub fn needs_confirmation(&self) -> bool {
         self.action != Action::Check
-            && (self.old != self.next || !self.grants.is_empty() || !self.staged.is_empty())
+            && (self.old != self.next
+                || !self.grants.is_empty()
+                || !self.staged.is_empty()
+                || !self.removals.is_empty())
     }
 
     fn git(&mut self, roots: &Roots, node: &Node, source: &str) -> Result<()> {
@@ -67,7 +76,8 @@ impl Plan {
             !node.pin && (node.requested == "HEAD" || node.requested.starts_with("branch:"));
         let target = match self.action {
             Action::Check => None,
-            Action::Install => matching,
+            Action::Sync if tracking && installed.is_some() => None,
+            Action::Install | Action::Sync => matching,
             Action::Update if installed.is_none() => {
                 let reason = if old.is_some() && matching.is_none() {
                     "Replacement pending"
@@ -247,7 +257,7 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         config::read(roots)?
     };
     let graph = graph::resolve(&input);
-    let old = store::read(roots)?;
+    let (old, leases) = store::acquire(roots)?;
     let mut plan = Plan {
         action,
         graph: graph.clone(),
@@ -264,6 +274,8 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         staged: BTreeMap::new(),
         paths: BTreeMap::new(),
         grants: vec![],
+        removals: vec![],
+        _leases: leases,
     };
     if action == Action::Log {
         if store::previous(roots)?.is_some() {
@@ -282,7 +294,14 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         plan.lines = health(roots);
         return Ok(plan);
     }
-    let names = selected(&graph, name)?;
+    let names = if action == Action::Clean {
+        if let Some(name) = name {
+            ensure!(plan.old.plugins.contains_key(name), "unknown plugin {name}");
+        }
+        BTreeSet::new()
+    } else {
+        selected(&graph, name)?
+    };
     if name.is_none() && action != Action::Reload {
         ensure!(
             graph.diagnostics.is_empty(),
@@ -325,10 +344,70 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
                 .push(format!("  Dependencies: {}", node.dependencies.join(", ")));
         }
     }
+    if matches!(action, Action::Clean | Action::Sync) {
+        let mut lines = vec![];
+        for (plugin, entry) in &plan.old.plugins {
+            if graph.get(plugin).is_none() && name.is_none_or(|name| name == plugin) {
+                lines.push(format!("  {plugin}  {} {}", entry.source, entry.commit));
+                plan.next.plugins.remove(plugin);
+            }
+        }
+        let previous = if plan.old != plan.next {
+            plan.old.clone()
+        } else {
+            store::previous(roots)?.unwrap_or_default()
+        };
+        if name.is_none() {
+            plan.removals = store::unused(roots, &[plan.next.clone(), previous])?;
+            for entry in &plan.removals {
+                lines.push(format!(
+                    "  Snapshot {} {} (if unused)",
+                    entry.source, entry.commit
+                ));
+            }
+        }
+        if !lines.is_empty() {
+            plan.lines.push("Removals".into());
+            plan.lines.extend(lines);
+        }
+    }
+    if plan.needs_confirmation()
+        && matches!(action, Action::Update | Action::Restore | Action::Rollback)
+    {
+        // Git-only operations still validate with the owner's local libraries.
+        // Walk dependencies from the candidates so unrelated working copies are untouched.
+        let mut required: BTreeSet<_> = plan.paths.keys().cloned().collect();
+        for node in graph.nodes.iter().rev() {
+            if !required.contains(&node.name) {
+                continue;
+            }
+            required.extend(node.dependencies.clone());
+            if let Source::Local(spec) = &node.source {
+                let path = trust::local(roots, spec)?;
+                ensure!(
+                    !plan.old.plugins.contains_key(&node.name)
+                        && trust::approved(roots, &Identity::Local(path.clone()))?,
+                    "{} requires local approval, use install",
+                    node.name
+                );
+                plan.lines.push(format!(
+                    "{}  Local dependency {}",
+                    node.name,
+                    path.display()
+                ));
+                plan.paths.insert(node.name.clone(), path);
+            }
+            ensure!(
+                plan.paths.contains_key(&node.name),
+                "missing dependency {}, use install",
+                node.name
+            );
+        }
+    }
     if plan.needs_confirmation() {
         plan.lines.insert(
             0,
-            "Access: visible panes and thread summaries, commands, prefix keys, events and panels"
+            "Access to thread summaries, commands, prefix keys and panels. Events span visible panes."
                 .into(),
         );
     }
@@ -340,6 +419,12 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
 
 fn recheck(roots: &Roots, plan: &Plan) -> Result<()> {
     ensure!(store::read(roots)? == plan.old, "stale plan: lock changed");
+    if plan.rollback.is_some() {
+        ensure!(
+            store::previous(roots)? == plan.rollback,
+            "stale plan: previous lock changed"
+        );
+    }
     ensure!(
         config::read(roots).context("stale plan: invalid configuration")? == plan.input,
         "stale plan: configuration changed"
@@ -395,6 +480,23 @@ fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
                 &format!("{:?} {name} {from} -> {}", plan.action, entry.commit),
             );
         }
+    }
+    for (name, entry) in &plan.old.plugins {
+        if !plan.next.plugins.contains_key(name) {
+            store::log(
+                roots,
+                &format!("{:?} {name} removed {}", plan.action, entry.commit),
+            );
+        }
+    }
+    if !plan.removals.is_empty() {
+        let previous = store::previous(roots)?.unwrap_or_default();
+        let removed = store::collect(roots, &[plan.next.clone(), previous], &plan.removals)
+            .context("lock published, snapshot cleanup failed")?;
+        store::log(
+            roots,
+            &format!("Clean removed {} unused snapshots", removed.len()),
+        );
     }
     Ok(plan.next)
 }

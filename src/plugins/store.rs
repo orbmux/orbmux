@@ -1,5 +1,5 @@
 //! Portable lockfiles name exact Git objects. Paths and trust remain machine-local.
-use super::{config, git, paths::Roots};
+use super::{config, git, leases, paths::Roots};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -67,7 +67,7 @@ pub fn read(roots: &Roots) -> Result<Lock> {
     Ok(read_file(&roots.config.join("plug-lock.json"))?.unwrap_or_default())
 }
 
-fn directory(roots: &Roots, entry: &Entry) -> PathBuf {
+pub(super) fn directory(roots: &Roots, entry: &Entry) -> PathBuf {
     let source = format!("{:x}", Sha256::digest(entry.source.as_bytes()));
     roots.data.join(source).join(&entry.commit)
 }
@@ -261,4 +261,101 @@ pub fn recent(roots: &Roots) -> Result<Vec<String>> {
         .take(200)
         .map(|s| git::plain(s, 2048))
         .collect())
+}
+
+pub fn acquire(roots: &Roots) -> Result<(Lock, leases::Leases)> {
+    if !roots.config.join("plug-lock.json").try_exists()? || !roots.data.try_exists()? {
+        return Ok((read(roots)?, leases::Leases::default()));
+    }
+    check_dir(&roots.data)?;
+    let guard = File::open(&roots.data)?;
+    guard.lock_shared()?;
+    let lock = read(roots)?;
+    let leases = leases::hold(roots, &lock)?;
+    Ok((lock, leases))
+}
+
+fn retained(roots: &Roots, keep: &[Lock], dir: &Path) -> bool {
+    keep.iter()
+        .flat_map(|lock| lock.plugins.values())
+        .any(|entry| directory(roots, entry) == dir)
+}
+
+// A hexadecimal name alone does not establish ownership. Accept only the
+// expected directory layout, intact receipt and exact source/commit path.
+fn managed(roots: &Roots, dir: &Path) -> Result<Entry> {
+    check_dir(dir.parent().unwrap())?;
+    check_dir(dir)?;
+    ensure!(
+        fs::read_dir(dir)?.count() == 2,
+        "unexpected files beside snapshot"
+    );
+    let path = dir.join("receipt.json");
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        "unsafe snapshot receipt"
+    );
+    let receipt: Receipt = serde_json::from_slice(&fs::read(path)?)?;
+    ensure!(
+        git::commit(&receipt.commit) && config::git_source(&receipt.source)? == receipt.source,
+        "unsafe snapshot identity"
+    );
+    let entry = Entry {
+        source: receipt.source,
+        commit: receipt.commit,
+        requested: "HEAD".into(),
+    };
+    ensure!(
+        directory(roots, &entry) == dir,
+        "snapshot identity mismatch"
+    );
+    snapshot(roots, &entry)?;
+    Ok(entry)
+}
+
+pub fn unused(roots: &Roots, keep: &[Lock]) -> Result<Vec<Entry>> {
+    let mut list = vec![];
+    if !roots.data.try_exists()? {
+        return Ok(list);
+    }
+    check_dir(&roots.data)?;
+    for source in fs::read_dir(&roots.data)? {
+        let source = source?;
+        let name = source.file_name();
+        if !source.file_type()?.is_dir()
+            || name.len() != 64
+            || !name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+        {
+            continue;
+        }
+        for dir in fs::read_dir(source.path())? {
+            let path = dir?.path();
+            if !retained(roots, keep, &path)
+                && let Ok(entry) = managed(roots, &path)
+            {
+                list.push(entry);
+            }
+        }
+    }
+    list.sort_by(|a, b| (&a.source, &a.commit).cmp(&(&b.source, &b.commit)));
+    Ok(list)
+}
+
+/// Require both the writer lock and a successful, non-blocking exclusive lease.
+/// Restrict deletion to the exact set shown before confirmation.
+pub fn collect(roots: &Roots, keep: &[Lock], reviewed: &[Entry]) -> Result<Vec<PathBuf>> {
+    let mut removed = vec![];
+    for entry in reviewed {
+        let dir = directory(roots, entry);
+        if retained(roots, keep, &dir) || managed(roots, &dir).as_ref().ok() != Some(entry) {
+            continue;
+        }
+        let lease = File::open(&dir)?;
+        if lease.try_lock().is_err() {
+            continue;
+        }
+        fs::remove_dir_all(&dir)?;
+        removed.push(dir);
+    }
+    Ok(removed)
 }

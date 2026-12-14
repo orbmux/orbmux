@@ -104,7 +104,10 @@ fn restricted_and_bounded() -> Result<()> {
         ("paths", "require('../outside')"),
         ("symlink", "require('escape')"),
         ("loop", "while true do end"),
-        ("large", "local huge = string.rep('x', 32 * 1024 * 1024)"),
+        (
+            "large",
+            "local huge = string.rep('xxxxxxxxxxxxxxxxxxxx', 1000000)",
+        ),
         ("waiting", WAITING),
     ] {
         fs::write(roots.config.join(format!("plugin/{name}.lua")), body)?;
@@ -214,12 +217,17 @@ fn delayed_activation_failure_does_not_disable_another_plugin() -> Result<()> {
     )?;
     fs::write(roots.config.join("plugin/waiting.lua"), WAITING)?;
     trust::record(&roots, &[Identity::Local(dir)])?;
-    let rt = Runtime::start(roots, false);
+    let rt = Runtime::start(roots.clone(), false);
     assert!(registry(&rt).commands.contains_key("Promised"));
     rt.submit(Job::Invoke(ROUTE, "Promised".into()))?;
     let after = registry(&rt);
     assert!(!after.commands.contains_key("Promised"));
     assert!(after.commands.contains_key("Waiting"));
+    assert!(
+        store::recent(&roots)?
+            .iter()
+            .any(|entry| entry.contains("broken") && entry.contains("Promised"))
+    );
     assert!(
         matches!(receive(&rt), Reply::Error(Some(_), message) if message.contains("broken") && message.contains("Promised"))
     );
@@ -251,9 +259,67 @@ fn validate_deferred_syntax_and_eager_registration() -> Result<()> {
 }
 
 #[test]
+fn validation_and_lazy_load_recheck_the_approved_directory() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let dir = roots.config.join("local");
+    fs::create_dir_all(dir.join("plugin"))?;
+    fs::write(dir.join("plugin/waiting.lua"), WAITING)?;
+    fs::write(
+        roots.config.join("init.lua"),
+        r#"require("plug").setup({{dir="local",cmd="Waiting"}})"#,
+    )?;
+    let graph = graph::resolve(&config::read(&roots)?);
+    let paths = BTreeMap::from([("local".into(), dir.canonicalize()?)]);
+    trust::record(&roots, &[Identity::Local(dir.canonicalize()?)])?;
+    let rt = Runtime::start(roots.clone(), false);
+    assert_eq!(registry(&rt).deferred, ["local"]);
+    let moved = roots.config.join("moved");
+    fs::rename(&dir, &moved)?;
+    std::os::unix::fs::symlink(moved, dir)?;
+    assert!(validate(&graph, &paths).is_err());
+    rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
+    assert!(registry(&rt).commands.is_empty());
+    assert!(matches!(receive(&rt), Reply::Error(Some(_), _)));
+    Ok(())
+}
+
+#[test]
+fn callback_timeout_leaves_the_worker_usable() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/loop.lua"),
+        r#"
+        orb.command("Stall", function()
+            orb.ui.threads({title="Discard",filter=function()return true end})
+            while true do end
+        end)
+        orb.command("SlowFilter", function()
+            orb.ui.threads({title="Slow",filter=function() while true do end end})
+        end)
+    "#,
+    )?;
+    fs::write(roots.config.join("plugin/waiting.lua"), WAITING)?;
+    let rt = Runtime::start(roots, false);
+    assert_eq!(registry(&rt).commands.len(), 3);
+    rt.submit(Job::Invoke(ROUTE, "Stall".into()))?;
+    assert!(matches!(receive(&rt), Reply::Error(Some(_), _)));
+    rt.submit(Job::Invoke(ROUTE, "SlowFilter".into()))?;
+    let Reply::Open(_, id, _) = receive(&rt) else {
+        panic!("expected slow panel")
+    };
+    rt.submit(Job::Filter(ROUTE, id, vec![Summary::default()]))?;
+    assert!(matches!(receive(&rt), Reply::Error(Some(_), _)));
+    rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
+    assert!(matches!(receive(&rt), Reply::Open(_,_,title) if title=="Waiting for you"));
+    Ok(())
+}
+
+#[test]
 fn optional_fields_are_nil_and_events_cannot_open_panels() -> Result<()> {
     let (_home, roots) = fixture()?;
-    fs::write(roots.config.join("plugin/check.lua"), r#"
+    fs::write(
+        roots.config.join("plugin/check.lua"),
+        r#"
         local dashboard, thread
         orb.on("DashboardEnter", function(row) dashboard = row == nil end)
         orb.on("ThreadEnter", function(row)
@@ -266,14 +332,17 @@ fn optional_fields_are_nil_and_events_cannot_open_panels() -> Result<()> {
                 return row.provider == nil and row.pending_request == nil
             end})
         end)
-    "#)?;
+    "#,
+    )?;
     let rt = Runtime::start(roots, false);
     assert!(registry(&rt).keys.contains_key("<prefix>T"));
     rt.submit(Job::Event(Event::DashboardEnter))?;
     rt.submit(Job::Event(Event::ThreadEnter(Summary::default())))?;
     assert!(matches!(receive(&rt), Reply::Error(None, _)));
     rt.submit(Job::Key(ROUTE, "<prefix>T".into()))?;
-    let Reply::Open(_, id, title) = receive(&rt) else { panic!("optional fields should be nil") };
+    let Reply::Open(_, id, title) = receive(&rt) else {
+        panic!("optional fields should be nil")
+    };
     assert_eq!(title, "Okay");
     rt.submit(Job::Filter(ROUTE, id, vec![Summary::default()]))?;
     assert!(matches!(receive(&rt), Reply::Filtered(_,_,rows) if rows.len()==1));
@@ -283,16 +352,22 @@ fn optional_fields_are_nil_and_events_cannot_open_panels() -> Result<()> {
 #[test]
 fn simultaneous_event_activations_respect_spec_order() -> Result<()> {
     let (_home, roots) = fixture()?;
-    fs::write(roots.config.join("init.lua"), r#"
+    fs::write(
+        roots.config.join("init.lua"),
+        r#"
         require("plug").setup({
             {dir="z", event="DashboardEnter"},
             {dir="a", event="DashboardEnter"}
         })
-    "#)?;
-    for name in ["z","a"] {
-        let path=roots.config.join(name);
+    "#,
+    )?;
+    for name in ["z", "a"] {
+        let path = roots.config.join(name);
         fs::create_dir_all(path.join("plugin"))?;
-        fs::write(path.join("plugin/init.lua"), r#"orb.keymap.set("<prefix>T", function() end)"#)?;
+        fs::write(
+            path.join("plugin/init.lua"),
+            r#"orb.keymap.set("<prefix>T", function() end)"#,
+        )?;
         trust::record(&roots, &[Identity::Local(path)])?;
     }
     let rt = Runtime::start(roots, false);
@@ -303,30 +378,44 @@ fn simultaneous_event_activations_respect_spec_order() -> Result<()> {
         activated = registry(&rt);
     }
     assert_eq!(activated.keys["<prefix>T"].owner, "z");
-    assert!(activated.diagnostics.iter().any(|d| d.contains("z") && d.contains("a")));
+    assert!(
+        activated
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("z") && d.contains("a"))
+    );
     Ok(())
 }
 
 #[test]
 fn a_failed_lazy_library_blocks_its_dependents() -> Result<()> {
     let (_home, roots) = fixture()?;
-    fs::write(roots.config.join("init.lua"), r#"
+    fs::write(
+        roots.config.join("init.lua"),
+        r#"
         require("plug").setup({
             {dir="a",cmd="Alpha", dependencies={{dir="common"}}},
             {dir="b",cmd="Beta", dependencies={{dir="common"}}}
         })
-    "#)?;
-    for name in ["a","b","common"] {
-        let path=roots.config.join(name);
+    "#,
+    )?;
+    for name in ["a", "b", "common"] {
+        let path = roots.config.join(name);
         fs::create_dir_all(path.join("plugin"))?;
         trust::record(&roots, &[Identity::Local(path)])?;
     }
-    fs::write(roots.config.join("common/plugin/main.lua"), "error('library failed')")?;
-    let rt=Runtime::start(roots,false);
+    fs::write(
+        roots.config.join("common/plugin/main.lua"),
+        "error('library failed')",
+    )?;
+    let rt = Runtime::start(roots, false);
     assert_eq!(registry(&rt).commands.len(), 2);
-    rt.submit(Job::Invoke(ROUTE,"Alpha".into()))?;
+    rt.submit(Job::Invoke(ROUTE, "Alpha".into()))?;
     let failed = registry(&rt);
-    assert!(failed.commands.is_empty() && failed.deferred.is_empty(), "{failed:?}");
+    assert!(
+        failed.commands.is_empty() && failed.deferred.is_empty(),
+        "{failed:?}"
+    );
     assert!(matches!(receive(&rt), Reply::Error(_,message) if message.contains("common")));
     Ok(())
 }
