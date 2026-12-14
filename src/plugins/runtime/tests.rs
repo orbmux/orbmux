@@ -35,6 +35,57 @@ fn registry(runtime: &Runtime) -> Registry {
 }
 
 #[test]
+fn clock_is_declarative_and_tracks_the_local_minute() -> Result<()> {
+    use chrono::{Local, TimeZone};
+    let (_home, roots) = fixture()?;
+    let script = roots.config.join("plugin/clock.lua");
+    fs::write(
+        &script,
+        include_str!("../../../examples/clock.orbmux/plugin/clock.lua"),
+    )?;
+    let rt = Runtime::start(roots.clone(), false);
+    let info = registry(&rt);
+    assert!(info.diagnostics.is_empty() && !info.needs_threads);
+    let clock = info.status_right.unwrap();
+    assert!(clock.top);
+    let time = Local.with_ymd_and_hms(2026, 1, 15, 23, 59, 59).unwrap();
+    assert_eq!(clock.render(time)?, "23:59");
+    assert_eq!(clock.render(time + chrono::Duration::seconds(1))?, "00:00");
+    assert!(
+        registry(&Runtime::start(roots, true))
+            .status_right
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn status_format_errors_preserve_the_last_working_plugin() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let script = roots.config.join("plugin/status.lua");
+    fs::write(&script, r#"orb.ui.status_right({ format = "working" })"#)?;
+    let rt = Runtime::start(roots, false);
+    assert!(!registry(&rt).status_right.unwrap().top);
+    for options in [
+        r#"format = "%Q""#,
+        r#"format = "a%nb""#,
+        r#"format = "\027[2J""#,
+        r#"format = string.rep("a", 129)"#,
+        r#"format = "%H:%M", position = "middle""#,
+    ] {
+        fs::write(&script, format!("orb.ui.status_right({{{options}}})"))?;
+        rt.submit(Job::Reload)?;
+        let info = registry(&rt);
+        assert!(info.diagnostics.iter().any(|d| d.contains("status.lua")));
+        assert_eq!(
+            info.status_right.unwrap().render(chrono::Local::now())?,
+            "working"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn personal_reload() -> Result<()> {
     let (_home, roots) = fixture()?;
     let script = roots.config.join("plugin/waiting.lua");

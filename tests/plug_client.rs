@@ -11,9 +11,83 @@ mod tmux;
 use common::Orb;
 use std::fs;
 const WAITING: &str = include_str!("../examples/waiting.orbmux/plugin/waiting.lua");
+const CLOCK: &str = include_str!("../examples/clock.orbmux/plugin/clock.lua");
 
 fn personal(orb: &Orb, script: &str) {
     fs::write(plug::config(&orb.dir).join("plugin/waiting.lua"), script).unwrap();
+}
+
+#[test]
+fn clock_follows_the_client_timezone_and_reloads() {
+    let mut orb = Orb::new();
+    orb.start();
+    let script = plug::config(&orb.dir).join("plugin/clock.lua");
+    fs::write(&script, CLOCK).unwrap();
+    let tm = plug::client(&orb, &orb.dir);
+    // A normal tmux pane already has a status line.
+    let nested = tm.dashboard(&orb, &[]);
+    tm.shows(&nested, "[0] default");
+    tm.command(&nested, "Plug");
+    tm.shows(&nested, "clock.lua");
+    assert!(!tm.capture(&nested).contains("orbmux*"));
+
+    // Use tmux as a terminal for the standalone client.
+    let pane = tm.run(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "env",
+        "-u",
+        "TMUX",
+        "-u",
+        "TMUX_PANE",
+        "TZ=Asia/Kathmandu",
+        env!("CARGO_BIN_EXE_orbmux"),
+        "-c",
+        orb.config.to_str().unwrap(),
+        "dashboard",
+    ]);
+    let check_clock = || {
+        let frame = tm.capture(&pane);
+        let top = frame.lines().next().unwrap();
+        let local = chrono::Utc::now() + chrono::Duration::minutes(345);
+        assert!(
+            [local, local - chrono::Duration::seconds(1)]
+                .iter()
+                .any(|time| top.ends_with(&format!("devbox  {}", time.format("%H:%M")))),
+            "{frame}"
+        );
+    };
+    tm.shows(&pane, "devbox  ");
+    check_clock();
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Write a prompt");
+    check_clock();
+    tm.keys(&pane, &["i", "draft"]);
+    tm.shows(&pane, "› draft");
+    let row: usize = tm
+        .run(&["display-message", "-t", &pane, "-p", "#{cursor_y}"])
+        .parse()
+        .unwrap();
+    assert!(
+        tm.capture(&pane)
+            .lines()
+            .nth(row)
+            .unwrap()
+            .ends_with("› draft")
+    );
+    tm.keys(&pane, &["F5"]);
+    fs::remove_file(script).unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    assert!(
+        tm.capture(&pane)
+            .lines()
+            .last()
+            .unwrap()
+            .ends_with("devbox")
+    );
 }
 
 #[test]
