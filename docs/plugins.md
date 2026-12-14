@@ -2,6 +2,24 @@
 
 Plug runs Lua 5.1 extensions in the Orbmux client. You can try a command in your own config, then share the same file through Git. A remote thread stays on its execution host. The extension runs on the machine where you opened Orbmux.
 
+## Show a local clock
+
+To install [clock.orbmux](https://github.com/danilpavlov/clock.orbmux), add the repository to your `init.lua` and run `:Plug install`. Review the revision and press `y` to confirm.
+
+```lua
+require("plug").setup({ "danilpavlov/clock.orbmux" })
+```
+
+For a personal script instead, save [clock.lua](../examples/clock.orbmux/plugin/clock.lua) as `~/.config/orbmux/plugin/clock.lua` (or under `$XDG_CONFIG_HOME/orbmux/plugin/`). In the dashboard or reader, run `:Plug reload`. Use only one installation method so the clock registers once.
+
+```lua
+orb.ui.status_right({ format = "%H:%M", position = "top" })
+```
+
+This moves the Orbmux status line to the top and shows the client's local time after the host name. To keep the line at the bottom, omit `position`. Use `%H:%M:%S` for seconds or `%I:%M %p` for a 12-hour clock. After editing or removing the file, run `:Plug reload` again.
+
+The clock appears in standalone Orbmux and when you switch from tmux with `prefix a`. Inside a regular tmux pane, tmux keeps its own status line. Orbmux hides the clock when it cannot fit in the right half of a pane.
+
 ## Try a personal command
 
 1. Run `orbmux plug health` to find your config directory. It defaults to `~/.config/orbmux` and follows `XDG_CONFIG_HOME`. Changing the daemon’s `-c` file or opening another checkout leaves this directory unchanged.
@@ -120,6 +138,7 @@ Add [the LuaLS definitions](lua/orb.lua) to your editor’s Lua workspace librar
 | `orb.command(name, callback, { desc = "…" })` | Register a command. Start with an ASCII letter, then use letters, digits or underscores. `Plug` is reserved. The description is optional. |
 | `orb.keymap.set(lhs, rhs, { desc = "…" })` | Map a chord such as `<prefix>W` to `<cmd>Waiting<cr>` or a function. |
 | `orb.on(event, callback)` | Listen for `DashboardEnter`, `ThreadEnter` or `ThreadStatusChanged`. The two thread events supply a summary. |
+| `orb.ui.status_right({ format = "%H:%M", position = "top" })` | Register a single-line Chrono time format of up to 128 bytes. The first plugin to register wins. Position is `"top"` or `"bottom"` (default). |
 | `orb.ui.threads({ title = "…", filter = function(thread) … end })` | From a command or mapping, open a live panel. Return true from the filter to include a thread. Background callbacks cannot take focus. |
 
 A summary includes `execution_host`, `thread_id`, `session_host`, `session_id`, `thread_name`, `session_name`, `provider`, `status`, the pending request kind in `pending_request`, and `online`. Identify a thread by both execution host and thread ID. Message bodies, drafts, question text and credentials stay private.

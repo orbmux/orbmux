@@ -41,7 +41,9 @@ Each pane keeps its own selection, scroll position and unsent text. Closing a pa
 
 The layout belongs to this client and survives switching to tmux and back. Dedicated tmux thread tabs use tmux’s own pane commands.
 
-## Add a client command with Plug
+## Add client plugins with Plug
+
+For a 24-hour clock at the top right of the dashboard and thread reader, install [clock.orbmux](https://github.com/danilpavlov/clock.orbmux) with Plug or use the [one-line personal script](docs/plugins.md#show-a-local-clock). Both use your local time.
 
 Copy [waiting.lua](examples/waiting.orbmux/plugin/waiting.lua) to `~/.config/orbmux/plugin/waiting.lua`. In a dashboard list or reader in navigation mode, run `:Plug reload` and then `:Waiting` to see which threads need your input. Personal scripts run automatically, so review them before copying.
 
