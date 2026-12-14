@@ -7,6 +7,9 @@ mod hosts;
 use orbmux_core as model;
 mod plugins {
     pub mod cli;
+    pub mod config;
+    pub mod graph;
+    pub mod lua;
     pub mod paths;
     pub mod review;
 }

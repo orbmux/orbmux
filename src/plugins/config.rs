@@ -1,0 +1,688 @@
+//! Evaluate only the user's declarations. Save every input for review-time
+//! drift checks, including files that currently return an empty list.
+use super::{
+    graph::{Key, Node, Source},
+    lua,
+    paths::Roots,
+};
+use anyhow::{Context, Result, bail, ensure};
+use mlua::{Lua, Table, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Declarations {
+    pub(super) specs: Vec<Node>,
+    pub(super) diagnostics: Vec<String>,
+    files: BTreeMap<PathBuf, (PathBuf, Vec<u8>)>,
+    listings: BTreeMap<PathBuf, Vec<PathBuf>>,
+    local_paths: BTreeMap<PathBuf, Option<PathBuf>>,
+}
+
+struct Reader<'a> {
+    roots: &'a Roots,
+    lua: Lua,
+    input: Declarations,
+    imports: Vec<PathBuf>,
+    remaining: usize,
+}
+
+pub fn read(roots: &Roots) -> Result<Declarations> {
+    let init = roots.config.join("init.lua");
+    let scripts = roots.config.join("plugin");
+    if !init.try_exists()? && !scripts.try_exists()? {
+        return Ok(Declarations::default());
+    }
+    let mut reader = Reader {
+        roots,
+        lua: lua::restricted()?,
+        input: Declarations::default(),
+        imports: vec![],
+        remaining: 16 * 1024 * 1024,
+    };
+    if init.try_exists()? {
+        reader
+            .init(&init)
+            .with_context(|| init.display().to_string())?;
+    }
+    if scripts.try_exists()? {
+        for path in reader.list(&scripts)? {
+            reader.source(&path)?;
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            reader
+                .input
+                .specs
+                .push(Node::new(name, Source::Personal(path.clone()), path));
+        }
+    }
+    Ok(reader.input)
+}
+
+impl Reader<'_> {
+    fn confined(&self, path: &Path) -> Result<PathBuf> {
+        let target = path
+            .canonicalize()
+            .with_context(|| path.display().to_string())?;
+        ensure!(
+            target.starts_with(self.roots.config.canonicalize()?),
+            "{} escapes config root",
+            path.display()
+        );
+        Ok(target)
+    }
+
+    fn source(&mut self, path: &Path) -> Result<&[u8]> {
+        let target = self.confined(path)?;
+        let info = target.metadata()?;
+        ensure!(
+            info.is_file() && info.len() <= self.remaining as u64,
+            "invalid or oversized Lua file: {}",
+            path.display()
+        );
+        let bytes = fs::read(&target)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(bytes.len())
+            .context("Lua inputs exceed 16 MiB")?;
+        Ok(&self
+            .input
+            .files
+            .entry(path.to_owned())
+            .or_insert((target, bytes))
+            .1)
+    }
+
+    fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.confined(dir)?;
+        let mut files = vec![];
+        for entry in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "lua") {
+                ensure!(files.len() < 1024, "too many Lua files");
+                files.push(path);
+            }
+        }
+        files.sort();
+        self.input.listings.insert(dir.to_owned(), files.clone());
+        Ok(files)
+    }
+
+    fn init(&mut self, init: &Path) -> Result<()> {
+        let lua = self.lua.clone();
+        let plug = lua.create_table()?;
+        plug.set(
+            "setup",
+            lua.create_function(|lua, specs: Value| {
+                if specs.is_nil() || !lua.named_registry_value::<Value>("specs")?.is_nil() {
+                    return Err(mlua::Error::runtime("expected one setup(specs) call"));
+                }
+                lua.set_named_registry_value("specs", specs)
+            })?,
+        )?;
+        lua.globals().set(
+            "require",
+            lua.create_function(move |_, name: String| {
+                if name != "plug" {
+                    return Err(mlua::Error::runtime("config can only require plug"));
+                }
+                Ok(plug.clone())
+            })?,
+        )?;
+        lua::load(&lua, self.source(init)?, init).exec()?;
+        match lua.named_registry_value::<Value>("specs")? {
+            Value::Nil => (),
+            Value::String(module) => self.import(&module.to_str()?)?,
+            specs => self.specs(specs, init)?,
+        }
+        lua::check_budget(&lua)
+    }
+
+    fn import(&mut self, module: &str) -> Result<()> {
+        ensure!(
+            module.split('.').all(valid_component),
+            "invalid import path"
+        );
+        ensure!(self.imports.len() < 32, "import nesting limit exceeded");
+        let dir = self.roots.config.join("lua").join(module.replace('.', "/"));
+        let mut paths = self.list(&dir)?;
+        paths.sort_by_key(|p| p.file_name().unwrap() != "init.lua");
+        for path in paths {
+            let target = self.confined(&path)?;
+            if self.imports.contains(&target) {
+                let chain: Vec<_> = self
+                    .imports
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect();
+                bail!("import cycle: {} -> {}", chain.join(" -> "), path.display());
+            }
+            self.imports.push(target);
+            let lua = self.lua.clone();
+            let specs = lua::load(&lua, self.source(&path)?, &path).eval::<Value>()?;
+            self.specs(specs, &path)
+                .with_context(|| path.display().to_string())?;
+            self.imports.pop();
+        }
+        Ok(())
+    }
+
+    fn specs(&mut self, specs: Value, origin: &Path) -> Result<()> {
+        for spec in list(specs)? {
+            lua::check_budget(&self.lua)?;
+            if let Some(t) = spec.as_table()
+                && let Some(module) = field(t, "import")?
+            {
+                fields(t, &["import"], 0)?;
+                self.import(&module)?;
+                continue;
+            }
+            if let Err(e) = self.spec(spec, origin, 0) {
+                self.input
+                    .diagnostics
+                    .push(format!("{}: {e:#}", origin.display()));
+            }
+        }
+        Ok(())
+    }
+
+    fn spec(&mut self, spec: Value, origin: &Path, depth: usize) -> Result<String> {
+        ensure!(
+            depth < 32 && self.input.specs.len() < 512,
+            "too many nested plugin declarations"
+        );
+        let t = match spec {
+            Value::String(s) => self.lua.create_sequence_from([s])?,
+            Value::Table(t) => t,
+            _ => bail!("expected a repository string or spec table"),
+        };
+        let dir = field(&t, "dir")?;
+        let url = field(&t, "url")?;
+        let first = t.raw_get::<Value>(1)?;
+        let source = if let Some(dir) = dir.as_deref() {
+            let path = if let Some(rest) = dir.strip_prefix("~/") {
+                let home = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .context("dir needs an absolute HOME")?;
+                home.join(rest)
+            } else {
+                self.roots.config.join(dir)
+            };
+            self.input
+                .local_paths
+                .insert(path.clone(), path.canonicalize().ok());
+            Source::Local(path)
+        } else {
+            let url = match url.as_deref() {
+                Some(url) => git_source(url)?,
+                None => git_source(&text(&first)?)?,
+            };
+            Source::Git(url)
+        };
+        let base = match &source {
+            Source::Git(s) => s.rsplit(['/', ':']).next().unwrap(),
+            Source::Local(p) => p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid dir basename")?,
+            Source::Personal(_) => unreachable!(),
+        }
+        .trim_end_matches(".git");
+        let name = field(&t, "name")?.unwrap_or_else(|| base.to_owned());
+        ensure!(
+            name.len() <= 128
+                && name
+                    .strip_prefix('.')
+                    .unwrap_or(&name)
+                    .split('.')
+                    .all(valid_component),
+            "invalid plugin name"
+        );
+        let mut node = Node::new(base.to_owned(), source, origin.to_owned());
+        node.name.clone_from(&name);
+        node.top_level = depth == 0;
+        let result = (|| {
+            let sources = usize::from(dir.is_some())
+                + usize::from(url.is_some())
+                + usize::from(!first.is_nil());
+            ensure!(sources == 1, "choose exactly one repository, url or dir");
+            node.bare = fields(
+                &t,
+                &[
+                    "url",
+                    "dir",
+                    "name",
+                    "branch",
+                    "tag",
+                    "commit",
+                    "enabled",
+                    "pin",
+                    "dependencies",
+                    "cmd",
+                    "event",
+                    "keys",
+                    "opts",
+                    "main",
+                ],
+                1,
+            )? == 1;
+            node.enabled = flag(&t, "enabled", true)?;
+            node.pin = flag(&t, "pin", false)?;
+            for kind in ["branch", "tag", "commit"] {
+                if let Some(reference) = field(&t, kind)? {
+                    ensure!(
+                        dir.is_none() && node.requested == "HEAD",
+                        "choose at most one Git ref"
+                    );
+                    node.requested = format!("{kind}:{reference}");
+                    validate_ref(&node.requested)?;
+                }
+            }
+            if let Some(main) = field(&t, "main")? {
+                ensure!(main.split('.').all(valid_component), "invalid main module");
+                node.main = main;
+            }
+            node.cmd = triggers(&t, "cmd", command)?;
+            node.event = triggers(&t, "event", event)?;
+            for value in optional_list(&t, "keys")? {
+                let keymap = value.as_table().context("expected key table")?;
+                fields(keymap, &["desc"], 2)?;
+                let lhs = text(&keymap.raw_get(1)?)?;
+                let target = text(&keymap.raw_get(2)?)?;
+                key(&lhs)?;
+                rhs(&target)?;
+                node.keys.push(Key {
+                    lhs,
+                    rhs: target,
+                    desc: field(keymap, "desc")?,
+                });
+            }
+            let opts = t.raw_get::<Value>("opts")?;
+            if !opts.is_nil() {
+                ensure!(opts.is_table(), "opts must be a data table");
+                node.opts = Some(data(opts, 0, &mut self.remaining)?);
+            }
+            for dep in optional_list(&t, "dependencies")? {
+                let name = self.spec(dep, origin, depth + 1)?;
+                if !node.dependencies.contains(&name) {
+                    node.dependencies.push(name);
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })();
+        if let Err(error) = result {
+            node.error = Some(format!("{}: {name}: {error:#}", origin.display()));
+        }
+        self.input.specs.push(node);
+        Ok(name)
+    }
+}
+
+fn valid_component(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+pub fn git_source(source: &str) -> Result<String> {
+    ensure!(
+        source.len() <= 2048
+            && !source.contains(['?', '#', '\\', '%'])
+            && !source.contains(|c: char| c.is_control() || c.is_whitespace()),
+        "invalid Git source"
+    );
+    let (host, path) = if let Some(url) = source.strip_prefix("https://") {
+        ensure!(
+            !url.contains('@'),
+            "credentials in HTTPS sources are not allowed"
+        );
+        url.split_once('/').context("invalid HTTPS source")?
+    } else if let Some(url) = source.strip_prefix("ssh://") {
+        url.split_once('/').context("invalid SSH source")?
+    } else if source.contains('@') {
+        source.split_once(':').context("invalid SSH source")?
+    } else {
+        let (owner, repo) = source
+            .split_once('/')
+            .context("expected owner/repo, HTTPS or SSH")?;
+        let repo = repo.trim_end_matches(".git");
+        ensure!(
+            !owner.starts_with('-')
+                && valid_component(owner)
+                && repo.split('.').all(valid_component),
+            "invalid GitHub repository"
+        );
+        return Ok(format!("https://github.com/{owner}/{repo}.git"));
+    };
+    let host = if let Some((user, host)) = host.split_once('@') {
+        ensure!(
+            valid_component(user) && !user.starts_with('-'),
+            "invalid SSH username"
+        );
+        host
+    } else {
+        host
+    };
+    let host = if let Some((host, port)) = host.split_once(':') {
+        ensure!(port.parse::<u16>().is_ok(), "invalid Git port");
+        host
+    } else {
+        host
+    };
+    ensure!(
+        host.split('.').all(valid_component)
+            && !host.starts_with('-')
+            && !path.is_empty()
+            && !path.starts_with('-')
+            && path.split('/').all(|p| !matches!(p, "." | ".."))
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/._-~+".contains(&b)),
+        "invalid Git source"
+    );
+    Ok(source.to_owned())
+}
+
+pub fn validate_ref(requested: &str) -> Result<()> {
+    if requested == "HEAD" {
+        return Ok(());
+    }
+    match requested.split_once(':') {
+        Some(("commit", id)) => ensure!(
+            id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected full Git commit ID"
+        ),
+        Some(("branch" | "tag", name)) => ensure!(
+            !name.starts_with('-')
+                && !name.ends_with('.')
+                && name != "@"
+                && !name.contains("..")
+                && !name.contains("@{")
+                && !name.contains(['~', '^', ':', '?', '*', '[', '\\'])
+                && !name.contains(|c: char| c.is_control() || c.is_whitespace())
+                && name
+                    .split('/')
+                    .all(|p| !p.is_empty() && !p.starts_with('.') && !p.ends_with(".lock")),
+            "invalid Git ref"
+        ),
+        _ => bail!("invalid Git revision"),
+    }
+    Ok(())
+}
+
+pub fn command(name: &str) -> Result<()> {
+    ensure!(
+        name.len() <= 256
+            && name != "Plug"
+            && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+        "invalid or reserved command name"
+    );
+    Ok(())
+}
+
+pub fn event(name: &str) -> Result<()> {
+    ensure!(
+        matches!(
+            name,
+            "DashboardEnter" | "ThreadEnter" | "ThreadStatusChanged"
+        ),
+        "unknown event"
+    );
+    Ok(())
+}
+
+pub fn key(lhs: &str) -> Result<char> {
+    let mut chars = lhs
+        .strip_prefix("<prefix>")
+        .context("expected <prefix> chord")?
+        .chars();
+    let c = chars.next().context("empty prefix chord")?;
+    ensure!(
+        !c.is_control() && chars.next().is_none(),
+        "expected one prefix key"
+    );
+    Ok(c)
+}
+
+pub fn rhs(target: &str) -> Result<&str> {
+    let name = target
+        .strip_prefix("<cmd>")
+        .and_then(|s| s.strip_suffix("<cr>"))
+        .context("expected <cmd>Name<cr>")?;
+    command(name)?;
+    Ok(name)
+}
+
+fn text(v: &Value) -> Result<String> {
+    let s = v.as_string().context("expected a string")?.to_str()?;
+    ensure!(
+        !s.is_empty() && s.len() <= 4096 && !s.contains(char::is_control),
+        "invalid string"
+    );
+    Ok(s.to_owned())
+}
+
+fn field(t: &Table, name: &str) -> Result<Option<String>> {
+    match t.raw_get(name)? {
+        Value::Nil => Ok(None),
+        v => Ok(Some(text(&v).with_context(|| name.to_owned())?)),
+    }
+}
+
+fn flag(t: &Table, name: &str, default: bool) -> Result<bool> {
+    match t.raw_get(name)? {
+        Value::Nil => Ok(default),
+        Value::Boolean(flag) => Ok(flag),
+        _ => bail!("{name} must be a boolean"),
+    }
+}
+
+fn fields(t: &Table, allowed: &[&str], positional: i64) -> Result<usize> {
+    let mut count = 0;
+    for pair in t.clone().pairs::<Value, Value>() {
+        match pair?.0 {
+            Value::Integer(i) if (1..=positional).contains(&i) => (),
+            Value::String(s) => ensure!(
+                allowed.contains(&s.to_str()?.as_ref()),
+                "unknown field {}",
+                s.to_str()?
+            ),
+            _ => bail!("unexpected table key"),
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn list(value: Value) -> Result<Vec<Value>> {
+    let t = value.as_table().context("expected a list")?;
+    let len = t.raw_len();
+    ensure!(
+        len <= 1024 && fields(t, &[], len as i64)? == len,
+        "expected a dense list of at most 1024 entries"
+    );
+    Ok(t.clone().sequence_values().collect::<mlua::Result<_>>()?)
+}
+
+fn optional_list(t: &Table, name: &str) -> Result<Vec<Value>> {
+    match t.raw_get(name)? {
+        Value::Nil => Ok(vec![]),
+        value => list(value).with_context(|| name.to_owned()),
+    }
+}
+
+fn triggers(t: &Table, name: &str, validate: fn(&str) -> Result<()>) -> Result<Vec<String>> {
+    let values = match t.raw_get(name)? {
+        Value::Nil => return Ok(vec![]),
+        v @ Value::String(_) => vec![v],
+        v => list(v)?,
+    };
+    values
+        .iter()
+        .map(|v| {
+            let s = text(v)?;
+            validate(&s)?;
+            Ok(s)
+        })
+        .collect()
+}
+
+// Bound expansion of shared or recursive tables when copying out of the VM.
+fn data(value: Value, depth: usize, remaining: &mut usize) -> Result<serde_json::Value> {
+    ensure!(depth < 32, "opts nesting limit exceeded");
+    *remaining = remaining.checked_sub(64).context("oversized opts")?;
+    Ok(match value {
+        Value::Boolean(b) => b.into(),
+        Value::Integer(i) => i.into(),
+        Value::Number(n) if n.is_finite() => n.into(),
+        Value::String(s) => {
+            *remaining = remaining
+                .checked_sub(s.as_bytes().len())
+                .context("oversized opts")?;
+            s.to_str()?.to_owned().into()
+        }
+        Value::Table(t) if t.raw_len() > 0 => list(Value::Table(t))?
+            .into_iter()
+            .map(|v| data(v, depth + 1, remaining))
+            .collect::<Result<Vec<_>>>()?
+            .into(),
+        Value::Table(t) => {
+            let mut object = serde_json::Map::new();
+            for pair in t.pairs::<Value, Value>() {
+                let (key, value) = pair?;
+                let key = text(&key)?;
+                *remaining = remaining.checked_sub(key.len()).context("oversized opts")?;
+                object.insert(key, data(value, depth + 1, remaining)?);
+            }
+            object.into()
+        }
+        _ => bail!("opts must contain data only"),
+    })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::graph::{Source, resolve};
+
+    #[test]
+    fn checkout_basename_can_start_with_dot() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        fs::write(
+            roots.config.join("init.lua"),
+            r#"require('plug').setup({{dir=".local"}})"#,
+        )?;
+        let graph = resolve(&read(&roots)?);
+        assert!(graph.get(".local").is_some(), "{:?}", graph.diagnostics);
+        Ok(())
+    }
+
+    #[test]
+    fn registrations_reject_oversized_names() {
+        assert!(command(&"W".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn inline_and_split_specs() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        let init = roots.config.join("init.lua");
+        let dir = roots.config.join("lua/plugins");
+        fs::create_dir_all(&dir)?;
+        let first = r#"{ "alice/a-b.orbmux", branch = "next", pin = true,
+            cmd = "Waiting", keys = { { "<prefix>W", "<cmd>Waiting<cr>", desc = "Wait" } },
+            event = {"ThreadEnter"}, opts = { title = "Ready", limit = 3 } }"#;
+        fs::write(
+            &init,
+            format!(r#"require("plug").setup({{ {first}, "alice/b", {{ dir = "local" }} }})"#),
+        )?;
+        let inline = resolve(&read(&roots)?);
+        assert!(inline.diagnostics.is_empty(), "{:?}", inline.diagnostics);
+        let a = &inline.nodes[0];
+        assert_eq!(
+            a.source,
+            Source::Git("https://github.com/alice/a-b.orbmux.git".into())
+        );
+        assert_eq!(a.requested, "branch:next");
+        assert_eq!(a.main, "a_b");
+        assert!(a.pin);
+        assert_eq!(a.cmd, ["Waiting"]);
+        assert_eq!(a.event, ["ThreadEnter"]);
+        assert_eq!(a.keys[0].desc.as_deref(), Some("Wait"));
+        assert_eq!(a.opts, Some(serde_json::json!({"title":"Ready","limit":3})));
+        assert_eq!(
+            inline.nodes[2].source,
+            Source::Local(roots.config.join("local"))
+        );
+
+        fs::write(dir.join("init.lua"), format!("return {{ {first} }}"))?;
+        fs::write(dir.join("z.lua"), r#"return {{ dir = "local" }}"#)?;
+        fs::write(
+            dir.join("a.lua"),
+            r#"return {{ url = "https://github.com/alice/b.git" }}"#,
+        )?;
+        for setup in [r#""plugins""#, r#"{{ import = "plugins" }}"#] {
+            fs::write(&init, format!(r#"require("plug").setup({setup})"#))?;
+            let mut split = resolve(&read(&roots)?);
+            for node in &mut split.nodes {
+                node.origin = init.clone();
+            }
+            assert_eq!(split.nodes, inline.nodes);
+        }
+        let snapshot = read(&roots)?;
+        fs::write(dir.join("b.lua"), "return {}")?;
+        assert_ne!(snapshot, read(&roots)?);
+        fs::write(dir.join("b.lua"), r#"return {{import="plugins"}}"#)?;
+        let err = format!("{:#}", read(&roots).unwrap_err());
+        assert!(err.contains("cycle") && err.contains("b.lua"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn config_is_restricted_and_personal_scripts_need_no_init() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().join("config"),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        let scripts = roots.config.join("plugin");
+        fs::create_dir_all(&scripts)?;
+        fs::write(scripts.join("z.lua"), "error('never execute on read')")?;
+        fs::write(scripts.join("a.lua"), "")?;
+        let graph = resolve(&read(&roots)?);
+        assert_eq!(graph.nodes.len(), 2);
+        assert_eq!(
+            graph.nodes[0].source,
+            Source::Personal(scripts.join("a.lua"))
+        );
+        let init = roots.config.join("init.lua");
+        for bad in [
+            r#"require("waiting")"#,
+            r#"require("plug").setup("../x")"#,
+            r#"assert(io or os or debug or package or orb or dofile or print or loadstring)"#,
+            "while true do end",
+            "return string.rep('x', 20000000)",
+            "\x1bLua",
+        ] {
+            fs::write(&init, bad)?;
+            assert!(read(&roots).is_err(), "{bad}");
+        }
+        std::os::unix::fs::symlink(&roots.state, roots.config.join("lua"))?;
+        fs::create_dir_all(roots.state.join("plugins"))?;
+        fs::write(roots.state.join("plugins/escape.lua"), "return {}")?;
+        fs::write(init, r#"require("plug").setup("plugins")"#)?;
+        assert!(read(&roots).is_err());
+        Ok(())
+    }
+}
