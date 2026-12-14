@@ -41,6 +41,18 @@ Each pane keeps its own selection, scroll position and unsent text. Closing a pa
 
 The layout belongs to this client and survives switching to tmux and back. Dedicated tmux thread tabs use tmux’s own pane commands.
 
+## Add a client command with Plug
+
+Copy [waiting.lua](examples/waiting.orbmux/plugin/waiting.lua) to `~/.config/orbmux/plugin/waiting.lua`. In a dashboard list or reader in navigation mode, run `:Plug reload` and then `:Waiting` to see which threads need your input. Personal scripts run automatically, so review them before copying.
+
+To share that command, publish the same `plugin/waiting.lua` in a Git repository. Users add one line to `~/.config/orbmux/init.lua`, replacing the example repository with yours.
+
+```lua
+require("plug").setup({ "alice/waiting.orbmux" })
+```
+
+Run `:Plug install` and review the source, commit and plugin access before confirming. `:Plug` manages local client extensions. In a Codex prompt, `/plugins` still browses the execution host’s plugins. Use `orbmux --clean` to start without user Lua. See [Writing and managing plugins](docs/plugins.md) for configuration, Lua APIs and recovery.
+
 ## Use Orbmux with the tmux Plugin Manager
 
 Add this line above the TPM `run` line in your tmux configuration.

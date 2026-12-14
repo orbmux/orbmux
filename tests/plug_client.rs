@@ -260,6 +260,59 @@ fn effective_help() {
 }
 
 #[test]
+fn shared_dependency_reload() {
+    let mut orb = Orb::new();
+    orb.start();
+    let config = plug::config(&orb.dir);
+    for name in ["First", "Second", "Library", "Remove", "Separate"] {
+        fs::create_dir_all(config.join(name).join("plugin")).unwrap();
+        fs::write(
+            config.join(name).join("plugin/init.lua"),
+            WAITING.replace("Waiting", name),
+        )
+        .unwrap();
+    }
+    let init = config.join("init.lua");
+    let specs = r#"require("plug").setup({
+        {dir="First",dependencies={{dir="Library"}}},
+        {dir="Second",dependencies={{dir="Library"}}},
+        {dir="Remove",enabled=true},{dir="Separate"}
+    })"#;
+    fs::write(&init, specs).unwrap();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Confirm");
+    tm.keys(&pane, &["y"]);
+    tm.shows(&pane, "Reloaded");
+    tm.command(&pane, "Remove");
+    tm.shows(&pane, "Remove for you");
+    tm.keys(&pane, &["q"]);
+    fs::write(
+        config.join("Library/plugin/init.lua"),
+        "error('bad library')",
+    )
+    .unwrap();
+    fs::write(config.join("First/plugin/init.lua"), "").unwrap();
+    fs::write(
+        config.join("Separate/plugin/init.lua"),
+        WAITING.replace("Waiting", "Independent"),
+    )
+    .unwrap();
+    fs::write(&init, specs.replace("enabled=true", "enabled=false")).unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    for name in ["First", "Second", "Independent"] {
+        tm.command(&pane, name);
+        tm.shows(&pane, &format!("{name} for you"));
+        tm.keys(&pane, &["q"]);
+    }
+    tm.command(&pane, "Remove");
+    tm.shows(&pane, "Unknown command");
+}
+
+#[test]
 fn panel_reader_returns_to_invoking_draft() {
     let mut orb = Orb::new();
     orb.start();

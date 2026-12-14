@@ -1,4 +1,4 @@
-use super::{Connection, CommandContext, Invocation};
+use super::{CommandContext, Connection, Invocation};
 use crate::{
     model::{CodexCommand, Control, Provider, ReviewTarget, UserCommand},
     runtime::Runtime,

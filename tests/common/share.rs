@@ -76,6 +76,50 @@ fn share_unchanged_waiting() {
 }
 
 #[test]
+fn documented_install_and_opts() {
+    let guide = fs::read_to_string("docs/plugins.md").unwrap();
+    let snippet = guide.lines().find(|line| *line == INSTALL).unwrap();
+    let repo = Repo::new();
+    repo.commit("plugin/waiting.lua", WAITING);
+    repo.commit(
+        "lua/waiting/init.lua",
+        r#"
+        local called=false
+        return { setup=function(opts)
+            assert(not called)
+            called=true
+            orb.command("Configured",function()
+                orb.ui.threads({title=opts.title,filter=function()return true end})
+            end)
+        end }
+    "#,
+    );
+    let mut orb = Orb::new();
+    orb.start();
+    let init = plug::config(&orb.dir).join("init.lua");
+    fs::write(&init, snippet).unwrap();
+    let tm = remote(&orb, &repo);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "Plug install");
+    tm.shows(&pane, "Confirm");
+    tm.keys(&pane, &["y"]);
+    tm.shows(&pane, "Reloaded");
+    tm.command(&pane, "Waiting");
+    tm.shows(&pane, "Waiting for you · 0");
+    tm.keys(&pane, &["q"]);
+    fs::write(
+        &init,
+        r#"require("plug").setup({{"alice/waiting.orbmux",opts={title="With options"}}})"#,
+    )
+    .unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    tm.command(&pane, "Configured");
+    tm.shows(&pane, "With options · 1");
+}
+
+#[test]
 fn restore_approved_lock_in_running_client() {
     let repo = Repo::new();
     repo.commit("plugin/waiting.lua", WAITING);
