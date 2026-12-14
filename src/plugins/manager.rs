@@ -71,7 +71,8 @@ impl Plan {
         let old = self.old.plugins.get(name);
         let matching =
             old.filter(|entry| entry.source == source && entry.requested == node.requested);
-        let installed = matching.and_then(|entry| store::snapshot(roots, entry).ok());
+        let previous = old.and_then(|entry| store::snapshot(roots, entry).ok());
+        let installed = matching.and(previous.as_ref());
         let tracking =
             !node.pin && (node.requested == "HEAD" || node.requested.starts_with("branch:"));
         let target = match self.action {
@@ -110,16 +111,16 @@ impl Plan {
             }
             _ => unreachable!(),
         };
-        let previous = old.and_then(|entry| store::snapshot(roots, entry).ok());
-        let (commit, path) = if let Some(entry) = target
-            && let Ok(path) = store::snapshot(roots, entry)
-        {
-            if old != Some(entry) {
-                let temp = tempfile::tempdir()?;
-                self.diff
-                    .extend(git::diff(temp.path(), previous.as_deref(), &path)?);
-            }
-            (entry.commit.clone(), path)
+        let cached = target.and_then(|entry| {
+            let path = if Some(entry) == old {
+                installed.cloned()
+            } else {
+                store::snapshot(roots, entry).ok()
+            };
+            path.map(|path| (entry.commit.clone(), path))
+        });
+        let (commit, path) = if let Some(cached) = cached {
+            cached
         } else {
             let scratch = tempfile::tempdir()?;
             let requested = target
@@ -129,12 +130,9 @@ impl Plan {
             if matching.is_some_and(|entry| entry.commit == commit)
                 && let Some(path) = installed
             {
-                (commit, path)
+                (commit, path.clone())
             } else {
                 let path = scratch.path().join("tree");
-                self.diff.push(format!("{name}  {commit}"));
-                self.diff
-                    .extend(git::diff(scratch.path(), previous.as_deref(), &path)?);
                 self.staged.insert(name.clone(), scratch);
                 (commit, path)
             }
@@ -145,6 +143,21 @@ impl Plan {
             commit: commit.clone(),
         };
         let approved = trust::approved(roots, &identity)?;
+        if let Some(scratch) = self.staged.get(name) {
+            self.diff.push(format!("{name}  {commit}"));
+            self.diff
+                .extend(git::diff(scratch.path(), previous.as_deref(), &path)?);
+        } else if !approved || previous.as_ref() != Some(&path) {
+            // An unapproved cached revision still needs a full code review,
+            // even if the portable lock already points at that same tree.
+            let temp = tempfile::tempdir()?;
+            self.diff.push(format!("{name}  {commit}"));
+            self.diff.extend(git::diff(
+                temp.path(),
+                previous.as_deref().filter(|_| approved),
+                &path,
+            )?);
+        }
         let state = match old {
             None => "Missing",
             Some(_) if matching.is_none() => "Replacement pending",
@@ -465,7 +478,7 @@ fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
                 };
             }
         }
-        super::runtime::validate(&plan.graph, &plan.paths)
+        super::runtime::validate(roots, &plan.next, &plan.graph, &plan.paths)
             .context("plugin validation failed (retry a subset by name)")?;
         recheck(roots, &plan)?;
     }

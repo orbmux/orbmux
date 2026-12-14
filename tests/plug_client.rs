@@ -160,6 +160,106 @@ fn manager_narrow_and_cancel() {
 }
 
 #[test]
+fn one_delivery_across_panes() {
+    let mut orb = Orb::new();
+    orb.start();
+    personal(
+        &orb,
+        r#"
+        local changes=0
+        orb.on("ThreadStatusChanged",function(t)
+            assert(t.draft==nil and t.text==nil and t.activity==nil)
+            if t.status=="turn_finished" then changes=changes+1 end
+        end)
+        orb.command("Count",function()
+            orb.ui.threads({title="Observed "..changes,filter=function()return true end})
+        end)
+    "#,
+    );
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.keys(&pane, &["C-b", "%"]);
+    tm.shows(&pane, "Pane 2");
+    tm.command(&pane, "Count");
+    tm.shows(&pane, "Observed 0 · 1");
+    tm.keys(&pane, &["q"]);
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    orb.run(&["say", "Open command session"]);
+    tm.shows(&pane, "Turn finished");
+    tm.command(&pane, "Count");
+    tm.shows(&pane, "Observed 1 · 1");
+    tm.keys(&pane, &["q"]);
+    fs::write(orb.dir.join("workspaces.json"), r#"{"Empty":[]}"#).unwrap();
+    tm.keys(&pane, &["C-b", "x", "y", "C-b", "w"]);
+    tm.shows(&pane, "Empty");
+    tm.keys(&pane, &["2"]);
+    tm.command(&pane, "Count");
+    tm.shows(&pane, "Observed 1 · 0");
+    orb.run(&["say", "Resume command session"]);
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    tm.keys(&pane, &["q"]);
+    tm.command(&pane, "Count");
+    tm.shows(&pane, "Observed 1 · 0");
+}
+
+#[test]
+fn effective_help() {
+    let mut orb = Orb::new();
+    orb.start();
+    let config = plug::config(&orb.dir);
+    fs::create_dir_all(config.join("lazy/plugin")).unwrap();
+    fs::write(
+        config.join("lazy/plugin/w.lua"),
+        r#"
+        local count=0
+        orb.command("Counter",function()
+          count=count+1
+          orb.ui.threads({title="Press "..count, filter=function()return true end})
+        end)
+    "#,
+    )
+    .unwrap();
+    fs::write(config.join("init.lua"),r#"require("plug").setup({
+        {dir="lazy",cmd="Counter", keys={{"<prefix>W","<cmd>Counter<cr>",desc="Count presses"},{"<prefix>s","<cmd>Counter<cr>",desc="Shadowed"}}}
+    })"#).unwrap();
+    let tm = plug::client(&orb, &orb.dir);
+    tm.run(&["set", "-g", "prefix", "C-g"]);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Confirm");
+    tm.keys(&pane, &["y"]);
+    tm.shows(&pane, "Reloaded");
+    tm.keys(&pane, &["?"]);
+    tm.shows(&pane, "Ctrl+g W");
+    tm.shows(&pane, "Count presses");
+    assert!(!tm.capture(&pane).contains("Shadowed"));
+    tm.keys(&pane, &["Escape"]);
+    tm.command(&pane, "Plug health");
+    tm.shows(&pane, "sessions");
+    tm.shows(&pane, "lazy");
+    tm.keys(&pane, &["q", "C-g", "W"]);
+    tm.shows(&pane, "Press 1 · 1");
+    tm.keys(&pane, &["q"]);
+    tm.command(&pane, "Counter");
+    tm.shows(&pane, "Press 2 · 1");
+    tm.keys(&pane, &["q", "C-g", "s"]);
+    tm.shows(&pane, "Active sessions");
+    fs::write(
+        config.join("init.lua"),
+        r#"require("plug").setup({{dir="lazy",cmd="Absent"}})"#,
+    )
+    .unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    tm.command(&pane, "Absent");
+    tm.shows(&pane, "Absent");
+    tm.shows(&pane, "lazy");
+}
+
+#[test]
 fn panel_reader_returns_to_invoking_draft() {
     let mut orb = Orb::new();
     orb.start();
@@ -191,4 +291,49 @@ fn panel_reader_returns_to_invoking_draft() {
     tm.shows(&pane, "Waiting for you · 1");
     tm.keys(&pane, &["q"]);
     tm.shows(&pane, "untouched draft");
+}
+
+#[test]
+fn reader_can_be_first_observed_pane() {
+    let mut orb = Orb::new();
+    orb.start();
+    personal(
+        &orb,
+        r#"
+        local entered=""
+        orb.on("ThreadEnter",function(t) entered=t.execution_host.."/"..t.thread_id end)
+        orb.command("Seen",function()
+            orb.ui.threads({title="Entered "..entered,filter=function()return true end})
+        end)
+    "#,
+    );
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.command(&pane, "Seen");
+    tm.shows(&pane, "Entered devbox/default · 1");
+}
+
+#[test]
+fn first_listener_reloaded_in_existing_reader() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    personal(
+        &orb,
+        r#"
+        local entry=""
+        orb.on("ThreadEnter",function(t)entry=t.thread_id end)
+        orb.command("Seen",function()
+            orb.ui.threads({title="Entered "..entry,filter=function()return true end})
+        end)
+    "#,
+    );
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    std::thread::sleep(std::time::Duration::from_millis(650));
+    tm.command(&pane, "Seen");
+    tm.shows(&pane, "Entered default · 1");
 }

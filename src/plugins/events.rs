@@ -19,7 +19,7 @@ impl Event {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Tracker {
     statuses: BTreeMap<String, String>,
 }

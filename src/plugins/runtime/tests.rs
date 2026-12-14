@@ -248,13 +248,21 @@ fn validate_deferred_syntax_and_eager_registration() -> Result<()> {
     let paths = BTreeMap::from([("target".into(), dir.clone())]);
     fs::write(dir.join("plugin/a.lua"), "error('late failure')")?;
     let graph = graph::resolve(&config::read(&roots)?);
-    validate(&graph, &paths)?;
+    validate(&roots, &store::Lock::default(), &graph, &paths)?;
     let module = dir.join("lua/sub/c.lua");
     fs::write(&module, "syntax error")?;
-    assert!(validate(&graph, &paths).is_err());
+    assert!(validate(&roots, &store::Lock::default(), &graph, &paths).is_err());
     fs::remove_file(module)?;
     fs::write(config_file, r#"require("plug").setup({{dir="target"}})"#)?;
-    assert!(validate(&graph::resolve(&config::read(&roots)?), &paths).is_err());
+    assert!(
+        validate(
+            &roots,
+            &store::Lock::default(),
+            &graph::resolve(&config::read(&roots)?),
+            &paths
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -276,7 +284,7 @@ fn validation_and_lazy_load_recheck_the_approved_directory() -> Result<()> {
     let moved = roots.config.join("moved");
     fs::rename(&dir, &moved)?;
     std::os::unix::fs::symlink(moved, dir)?;
-    assert!(validate(&graph, &paths).is_err());
+    assert!(validate(&roots, &store::Lock::default(), &graph, &paths).is_err());
     rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
     assert!(registry(&rt).commands.is_empty());
     assert!(matches!(receive(&rt), Reply::Error(Some(_), _)));
@@ -417,5 +425,126 @@ fn a_failed_lazy_library_blocks_its_dependents() -> Result<()> {
         "{failed:?}"
     );
     assert!(matches!(receive(&rt), Reply::Error(_,message) if message.contains("common")));
+    Ok(())
+}
+
+#[allow(dead_code)]
+#[path = "../../../tests/common/git.rs"]
+mod git_fixture;
+
+#[test]
+fn deferred_snapshot_uses_only_verified_scripts_and_modules() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let repo = git_fixture::Repo::new();
+    repo.commit("plugin/waiting.lua", WAITING);
+    repo.commit("lua/label.lua", "return 'Original module'");
+    let commit = repo.commit(
+        "plugin/title.lua",
+        r#"
+        orb.command("Title", function()
+            orb.ui.threads({title=require("label"), filter=function() return true end})
+        end)
+    "#,
+    );
+    let source = repo.source().to_owned();
+    fs::write(
+        roots.config.join("init.lua"),
+        format!(
+            r#"
+        require("plug").setup({{{{url="{source}", cmd={{"Waiting","Title"}}}}}})
+    "#
+        ),
+    )?;
+    let tree = {
+        let _guard = store::writer(&roots)?;
+        crate::plugins::git::export(repo.path(), &commit, &repo.path().join("tree"))?;
+        let entry = store::Entry {
+            source: source.clone(),
+            requested: "HEAD".into(),
+            commit: commit.clone(),
+        };
+        let tree = store::materialize(&roots, &entry, repo.path())?;
+        let mut lock = store::Lock::default();
+        lock.plugins.insert("waiting.orbmux".into(), entry);
+        trust::record(&roots, &[Identity::Git { source, commit }])?;
+        store::publish(&roots, &store::Lock::default(), &lock)?;
+        tree
+    };
+
+    let rt = Runtime::start(roots, false);
+    assert_eq!(registry(&rt).deferred, ["waiting.orbmux"]);
+    fs::write(
+        tree.join("plugin/waiting.lua"),
+        WAITING.replace("Waiting for you", "Modified entry"),
+    )?;
+    rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
+    assert_eq!(registry(&rt).loaded.len(), 1);
+    let Reply::Open(_, _, title) = receive(&rt) else {
+        panic!("missing deferred view")
+    };
+    assert_eq!(title, "Waiting for you");
+
+    fs::write(tree.join("lua/label.lua"), "return 'Modified module'")?;
+    rt.submit(Job::Invoke(ROUTE, "Title".into()))?;
+    let Reply::Open(_, _, title) = receive(&rt) else {
+        panic!("missing module view")
+    };
+    assert_eq!(title, "Original module");
+
+    rt.submit(Job::Reload)?;
+    let reloaded = registry(&rt);
+    assert!(reloaded.commands.is_empty());
+    assert!(reloaded.diagnostics.iter().any(|d| d.contains("snapshot")));
+    Ok(())
+}
+
+#[test]
+fn status_batches_drop_stale_generations_and_continue_after_errors() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/events.lua"),
+        r#"
+        local seen = ""
+        orb.on("ThreadStatusChanged", function(row)
+            if row.status == "failed" then error("event failed") end
+            seen = seen .. row.thread_id
+        end)
+        orb.command("Seen", function()
+            orb.ui.threads({title=seen,filter=function()return true end})
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    let initial = registry(&rt);
+    rt.submit(Job::Reload)?;
+    let current = registry(&rt);
+    let event = |id: &str, status: &str| {
+        Event::ThreadStatusChanged(Summary {
+            thread_id: id.to_owned(),
+            status: status.to_owned(),
+            ..Default::default()
+        })
+    };
+    rt.submit(Job::Events(
+        initial.generation,
+        vec![event("old", "working")],
+    ))?;
+    rt.submit(Job::Events(
+        current.generation,
+        vec![
+            event("before", "working"),
+            event("error", "failed"),
+            event("after", "done"),
+        ],
+    ))?;
+    assert!(matches!(receive(&rt), Reply::Error(None,message) if message.contains("event failed")));
+    rt.submit(Job::Invoke(
+        Route {
+            generation: current.generation,
+            ..ROUTE
+        },
+        "Seen".into(),
+    ))?;
+    assert!(matches!(receive(&rt),Reply::Open(_,_,title) if title=="beforeafter"));
     Ok(())
 }

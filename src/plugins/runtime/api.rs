@@ -4,7 +4,6 @@ use anyhow::{Context, Result, ensure};
 use mlua::{Function, Lua, LuaSerdeExt, SerializeOptions, Table, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    path::PathBuf,
     time::{Duration, Instant},
 };
 
@@ -119,14 +118,14 @@ impl Plugin {
             .to_value_with(&row, SerializeOptions::new().serialize_none_to_null(false))
     }
 
-    pub fn load(node: &Node, roots: Vec<PathBuf>, order: usize) -> Result<Self> {
+    pub fn load(node: &Node, roots: Vec<source::SourceRoot>, order: usize) -> Result<Self> {
         let started = Instant::now();
         let lua = lua::restricted()?;
         install_api(&lua)?;
         let root = roots[0].clone();
         let require = source::require(&lua, roots)?;
         lua.globals().set("require", require.clone())?;
-        source::scripts(&lua, node, &root, false)?;
+        root.scripts(&lua, node, false)?;
         if let Some(opts) = &node.opts {
             let module = require.call::<Table>(node.main.as_str())?;
             module

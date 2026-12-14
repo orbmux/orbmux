@@ -13,11 +13,19 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Declarations {
-    pub(super) specs: Vec<Node>,
+    pub(super) specs: Vec<Spec>,
     pub(super) diagnostics: Vec<String>,
     files: BTreeMap<PathBuf, (PathBuf, Vec<u8>)>,
     listings: BTreeMap<PathBuf, Vec<PathBuf>>,
     local_paths: BTreeMap<PathBuf, Option<PathBuf>>,
+}
+
+// Keep references by declaration until aliases have been resolved. Two
+// dependencies with the same basename can refer to different repositories.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Spec {
+    pub node: Node,
+    pub dependencies: Vec<usize>,
 }
 
 struct Reader<'a> {
@@ -48,12 +56,15 @@ pub fn read(roots: &Roots) -> Result<Declarations> {
     }
     if scripts.try_exists()? {
         for path in reader.list(&scripts)? {
-            reader.source(&path)?;
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            reader
-                .input
-                .specs
-                .push(Node::new(name, Source::Personal(path.clone()), path));
+            let mut node = Node::new(name, Source::Personal(path.clone()), path.clone());
+            if let Err(error) = reader.source(&path) {
+                node.error = Some(format!("{}: {error:#}", path.display()));
+            }
+            reader.input.specs.push(Spec {
+                node,
+                dependencies: vec![],
+            });
         }
     }
     Ok(reader.input)
@@ -186,7 +197,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn spec(&mut self, spec: Value, origin: &Path, depth: usize) -> Result<String> {
+    fn spec(&mut self, spec: Value, origin: &Path, depth: usize) -> Result<usize> {
         ensure!(
             depth < 32 && self.input.specs.len() < 512,
             "too many nested plugin declarations"
@@ -240,6 +251,7 @@ impl Reader<'_> {
             "invalid plugin name"
         );
         let mut node = Node::new(base.to_owned(), source, origin.to_owned());
+        let mut dependencies = vec![];
         node.name.clone_from(&name);
         node.top_level = depth == 0;
         let result = (|| {
@@ -285,17 +297,33 @@ impl Reader<'_> {
             }
             node.cmd = triggers(&t, "cmd", command)?;
             node.event = triggers(&t, "event", event)?;
-            for value in optional_list(&t, "keys")? {
+            let keys = optional_list(&t, "keys")?;
+            ensure!(
+                node.cmd.len() + node.event.len() + keys.len() <= 256,
+                "too many plugin triggers"
+            );
+            let bytes: usize = node.cmd.iter().chain(&node.event).map(String::len).sum();
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes)
+                .context("oversized triggers")?;
+            for value in keys {
                 let keymap = value.as_table().context("expected key table")?;
                 fields(keymap, &["desc"], 2)?;
                 let lhs = text(&keymap.raw_get(1)?)?;
                 let target = text(&keymap.raw_get(2)?)?;
                 key(&lhs)?;
                 rhs(&target)?;
+                let desc = field(keymap, "desc")?;
+                let bytes = lhs.len() + target.len() + desc.as_ref().map_or(0, String::len);
+                self.remaining = self
+                    .remaining
+                    .checked_sub(bytes)
+                    .context("oversized keys")?;
                 node.keys.push(Key {
                     lhs,
                     rhs: target,
-                    desc: field(keymap, "desc")?,
+                    desc,
                 });
             }
             let opts = t.raw_get::<Value>("opts")?;
@@ -304,18 +332,16 @@ impl Reader<'_> {
                 node.opts = Some(data(opts, 0, &mut self.remaining)?);
             }
             for dep in optional_list(&t, "dependencies")? {
-                let name = self.spec(dep, origin, depth + 1)?;
-                if !node.dependencies.contains(&name) {
-                    node.dependencies.push(name);
-                }
+                dependencies.push(self.spec(dep, origin, depth + 1)?);
             }
             Ok::<(), anyhow::Error>(())
         })();
         if let Err(error) = result {
             node.error = Some(format!("{}: {name}: {error:#}", origin.display()));
         }
-        self.input.specs.push(node);
-        Ok(name)
+        let index = self.input.specs.len();
+        self.input.specs.push(Spec { node, dependencies });
+        Ok(index)
     }
 }
 
@@ -484,11 +510,14 @@ fn fields(t: &Table, allowed: &[&str], positional: i64) -> Result<usize> {
     for pair in t.clone().pairs::<Value, Value>() {
         match pair?.0 {
             Value::Integer(i) if (1..=positional).contains(&i) => (),
-            Value::String(s) => ensure!(
-                allowed.contains(&s.to_str()?.as_ref()),
-                "unknown field {}",
-                s.to_str()?
-            ),
+            Value::String(s) => {
+                let name = s.to_str()?;
+                ensure!(
+                    name.len() <= 128 && !name.contains(char::is_control),
+                    "invalid field name"
+                );
+                ensure!(allowed.contains(&name.as_ref()), "unknown field {name}");
+            }
             _ => bail!("unexpected table key"),
         }
         count += 1;
@@ -589,6 +618,27 @@ mod tests {
     }
 
     #[test]
+    fn configs_cannot_expand_unbounded_registration_lists() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        fs::write(
+            roots.config.join("init.lua"),
+            r#"
+            local keys = {}
+            for i = 1, 257 do keys[i] = { "<prefix>W", "<cmd>Wait<cr>" } end
+            require("plug").setup({{ "alice/tool", keys = keys }})
+        "#,
+        )?;
+        let graph = resolve(&read(&roots)?);
+        assert!(graph.get("tool").unwrap().error.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn inline_and_split_specs() -> Result<()> {
         let home = tempfile::tempdir()?;
         let roots = Roots {
@@ -672,7 +722,7 @@ mod tests {
             r#"require("plug").setup("../x")"#,
             r#"assert(io or os or debug or package or orb or dofile or print or loadstring)"#,
             "while true do end",
-            "return string.rep('x', 20000000)",
+            "return string.rep('xxxxxxxxxxxxxxxxxxxx', 1000000)",
             "\x1bLua",
         ] {
             fs::write(&init, bad)?;
@@ -683,6 +733,26 @@ mod tests {
         fs::write(roots.state.join("plugins/escape.lua"), "return {}")?;
         fs::write(init, r#"require("plug").setup("plugins")"#)?;
         assert!(read(&roots).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_bad_personal_path_does_not_hide_unrelated_commands() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().join("config"),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        let dir = roots.config.join("plugin");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("ok.lua"), "")?;
+        let outside = home.path().join("outside.lua");
+        fs::write(&outside, "error('outside config')")?;
+        std::os::unix::fs::symlink(outside, dir.join("escape.lua"))?;
+        let graph = resolve(&read(&roots)?);
+        assert!(graph.get("ok.lua").unwrap().error.is_none());
+        assert!(graph.get("escape.lua").unwrap().error.is_some());
         Ok(())
     }
 }

@@ -56,6 +56,27 @@ pub fn restricted() -> Result<Lua> {
     for name in ["dump", "find", "gfind", "gmatch", "gsub", "match"] {
         string.raw_set(name, Value::Nil)?;
     }
+    // Both helpers loop in C. Bound their work even for an empty table or
+    // string, which can otherwise bypass both the memory and instruction limits.
+    lua.load(
+        r#"
+        local insert, rep = table.insert, string.rep
+        local select, assert, type = select, assert, type
+        table.insert = function(t, ...)
+            if select('#', ...) == 2 then
+                local i = ...
+                assert(type(i) == "number" and i >= 1 and i <= #t + 1, "invalid position")
+            end
+            return insert(t, ...)
+        end
+        string.rep = function(s, n)
+            assert(type(n) == "number" and n >= 0 and n <= 1048576, "invalid repeat count")
+            return rep(s, n)
+        end
+    "#,
+    )
+    .set_mode(ChunkMode::Text)
+    .exec()?;
     reset_budget(&lua)?;
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(10_000),
@@ -71,4 +92,26 @@ pub fn load<'a>(lua: &Lua, source: &'a [u8], path: &Path) -> Chunk<'a> {
     lua.load(source)
         .set_name(format!("@{}", path.display()))
         .set_mode(ChunkMode::Text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_operations_reject_unbounded_loop_arguments() -> Result<()> {
+        let lua = restricted()?;
+        // Even a tiny table can make Lua 5.1's native insert loop arbitrarily
+        // far before the head. Instruction hooks cannot preempt native code.
+        assert!(lua.load("table.insert({}, -10, 'x')").exec().is_err());
+        lua.load("local t = {}; table.insert(t, 'x'); table.insert(t, 1, 'y'); assert(table.concat(t) == 'yx' and string.rep(t[1], 2) == 'yy')").exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_repeated_strings_still_have_a_count_limit() -> Result<()> {
+        let lua = restricted()?;
+        assert!(lua.load("string.rep('', 20000000)").exec().is_err());
+        Ok(())
+    }
 }

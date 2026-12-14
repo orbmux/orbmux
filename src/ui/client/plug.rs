@@ -577,27 +577,35 @@ impl Client {
                 _ => None,
             };
             if state.last_screen != current {
-                match &current {
-                    Some(key) if key.is_empty() => {
-                        let _ = self.send(Job::Event(events::Event::DashboardEnter));
-                    }
-                    Some(key) => {
-                        if let Some(row) = state.visible.iter().find(|r| r.address() == *key) {
-                            let _ = self.send(Job::Event(events::Event::ThreadEnter(row.clone())));
-                        }
-                    }
-                    None => {}
+                // A direct reader can acquire its first listener on reload,
+                // before the next filtered list snapshot is available.
+                let event = match &current {
+                    None => None,
+                    Some(key) if key.is_empty() => Some(events::Event::DashboardEnter),
+                    Some(key) => state
+                        .visible
+                        .iter()
+                        .find(|row| row.address() == *key)
+                        .cloned()
+                        .map(events::Event::ThreadEnter),
+                };
+                if current.is_none()
+                    || event.is_some_and(|event| {
+                        self.send(Job::Events(self.registry.generation, vec![event]))
+                            .is_ok()
+                    })
+                {
+                    state.last_screen = current;
                 }
-                state.last_screen = current;
             }
             if std::mem::take(&mut state.changed) {
                 observe = true;
                 if let Some(panel) = state.panel() {
                     let id = panel.id;
-                    if let Err(e) = self.send(Job::Filter(state.route(), id, state.visible.clone()))
-                    {
-                        app.notice = e.to_string();
-                    }
+                    // Retry next frame on backpressure, keeping only the latest rows.
+                    state.changed = self
+                        .send(Job::Filter(state.route(), id, state.visible.clone()))
+                        .is_err();
                 }
             }
         }
@@ -607,8 +615,16 @@ impl Client {
                 .iter()
                 .map(|p| p.app.plug.visible.clone())
                 .collect::<Vec<_>>();
-            for event in self.tracker.observe(&rows) {
-                let _ = self.send(Job::Event(event));
+            let mut next = self.tracker.clone();
+            let events = next.observe(&rows);
+            if events.is_empty()
+                || self
+                    .send(Job::Events(self.registry.generation, events))
+                    .is_ok()
+            {
+                self.tracker = next;
+            } else {
+                panes.active().plug.changed = true;
             }
         }
     }
@@ -783,5 +799,56 @@ impl Client {
             app.notice = e.to_string();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reject_filter_results_from_closed_panes_and_old_workspaces() {
+        let config: Config = serde_json::from_str(
+            r#"{"thread":"devbox/default","listen":"127.0.0.1:1234","control_token":"fixture"}"#,
+        )
+        .unwrap();
+        let make = || Dashboard::new(&config, Settings::default(), None, None, false);
+        let mut panes = Panes::new(make());
+        let stale = panes.active().plug.route();
+        let mut replacement = make();
+        let old_scope = replacement.plug.route();
+        replacement.plug.reset();
+        let route = replacement.plug.route();
+        replacement.plug.visible.push(Summary {
+            execution_host: "devbox".into(),
+            thread_id: "default".into(),
+            ..Summary::default()
+        });
+        replacement.apply_plugin_reply(Reply::Open(route, 7, "Current".into()));
+        *panes.active() = replacement;
+        for old in [
+            stale,
+            old_scope,
+            Route {
+                generation: 0,
+                ..route
+            },
+        ] {
+            panes.active().apply_plugin_reply(Reply::Filtered(
+                old,
+                7,
+                vec!["devbox/default".into()],
+            ));
+            assert!(panes.active().plug.panel().unwrap().pending);
+        }
+        panes.active().apply_plugin_reply(Reply::Filtered(
+            route,
+            7,
+            vec!["devbox/default".into(), "hidden/private".into()],
+        ));
+        assert_eq!(
+            panes.active().plug.panel().unwrap().rows,
+            ["devbox/default"]
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Build complete replacement groups before dropping their old callbacks.
 use super::{
     Binding, Graph, Identity, Leases, Node, Registry, Roots, Source, api::Plugin, lua, plain,
-    source, store, trust,
+    source::SourceRoot, store, trust,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,15 +9,15 @@ use std::path::PathBuf;
 
 pub(super) struct Instance {
     pub node: Node,
-    path: PathBuf,
+    root: SourceRoot,
     pub plugin: Option<Plugin>,
 }
 
 impl Instance {
-    fn new(node: &Node, path: PathBuf) -> Self {
+    fn new(node: &Node, root: SourceRoot) -> Self {
         Self {
             node: node.clone(),
-            path,
+            root,
             plugin: None,
         }
     }
@@ -30,7 +30,7 @@ impl Instance {
     fn check_path(&self) -> Result<()> {
         if let Source::Local(path) = &self.node.source {
             ensure!(
-                path.canonicalize()? == self.path,
+                path.canonicalize()? == self.root.path,
                 "checkout changed since approval"
             );
         }
@@ -38,16 +38,16 @@ impl Instance {
     }
 }
 
-fn approved_path(
+fn approved_root(
     roots: &Roots,
     node: &Node,
     lock: &store::Lock,
     leases: &Leases,
     pending: &mut Vec<PathBuf>,
-) -> Result<PathBuf> {
+) -> Result<SourceRoot> {
     let entry = lock.plugins.get(&node.name);
     match &node.source {
-        Source::Personal(_) => Ok(roots.config.canonicalize()?),
+        Source::Personal(_) => Ok(SourceRoot::local(roots.config.canonicalize()?)),
         Source::Local(path) => {
             ensure!(entry.is_none(), "Replacement pending");
             let path = trust::local(roots, path)?;
@@ -57,7 +57,7 @@ fn approved_path(
                 }
                 anyhow::bail!("local approval required");
             }
-            Ok(path)
+            Ok(SourceRoot::local(path))
         }
         Source::Git(source) => {
             let entry = entry.context("missing, use :Plug install")?;
@@ -78,7 +78,7 @@ fn approved_path(
                 leases.contains(roots, entry),
                 "missing snapshot, use :Plug install"
             );
-            Ok(store::snapshot(roots, entry)?.canonicalize()?)
+            SourceRoot::snapshot(roots, entry)
         }
     }
 }
@@ -111,14 +111,14 @@ impl Instances {
         if entry.plugin.is_some() {
             return Ok(());
         }
-        let mut roots = vec![entry.path.clone()];
+        let mut roots = vec![entry.root.clone()];
         entry.check_path()?;
         for dep in entry.node.dependencies.clone() {
             self.activate(&dep)?;
             let library = &self.entries[&dep];
             library.check_path()?;
-            if !roots.contains(&library.path) {
-                roots.push(library.path.clone());
+            if !roots.iter().any(|r| r.path == library.root.path) {
+                roots.push(library.root.clone());
             }
         }
         let entry = self.entries.get_mut(name).unwrap();
@@ -148,8 +148,8 @@ impl Instances {
             if !selected.contains(name) || !node.enabled || node.error.is_some() {
                 continue;
             }
-            let path = match approved_path(roots, node, &info.lock, leases, &mut info.pending) {
-                Ok(path) => path,
+            let root = match approved_root(roots, node, &info.lock, leases, &mut info.pending) {
+                Ok(root) => root,
                 Err(err) => {
                     info.diagnostics.push(plain(&format!("{name}: {err:#}")));
                     continue;
@@ -164,10 +164,10 @@ impl Instances {
                     .push(plain(&format!("{name} blocked by {dep}")));
                 continue;
             }
-            let entry = Instance::new(node, path);
+            let entry = Instance::new(node, root);
             let activate = entry.eager()
                 || self.entries.get(name).is_some_and(|old| {
-                    old.node == *node && old.path == entry.path && old.plugin.is_some()
+                    old.node == *node && old.root.path == entry.root.path && old.plugin.is_some()
                 });
             next.entries.insert(name.clone(), entry);
             if activate && let Err(err) = next.activate(name) {
@@ -184,7 +184,7 @@ impl Instances {
                 // resurrected by a sibling failing to reload.
                 if let Some(fresh) = next.entries.remove(name)
                     && let Some(old) = self.entries.remove(name)
-                    && fresh.path == old.path
+                    && fresh.root.path == old.root.path
                     && fresh.node.source == old.node.source
                     && fresh.node.dependencies == old.node.dependencies
                     && old
@@ -292,19 +292,31 @@ fn bind(
 }
 
 /// Check the reviewed paths only. Lazy entries are compiled but not executed.
-pub fn validate(graph: &Graph, paths: &BTreeMap<String, PathBuf>) -> Result<()> {
+pub fn validate(
+    roots: &Roots,
+    lock: &store::Lock,
+    graph: &Graph,
+    paths: &BTreeMap<String, PathBuf>,
+) -> Result<()> {
     let mut candidates = Instances::default();
     for node in &graph.nodes {
         if let Some(path) = paths.get(&node.name) {
             // A reviewed local path is already canonical. Resolving it again
             // would silently accept a symlink substituted since the preview.
             let root = match node.source {
-                Source::Local(_) => path.clone(),
-                _ => path.canonicalize()?,
+                Source::Git(_) => SourceRoot::snapshot(
+                    roots,
+                    lock.plugins
+                        .get(&node.name)
+                        .context("missing reviewed Git snapshot")?,
+                )?,
+                _ => SourceRoot::local(path.clone()),
             };
             let entry = Instance::new(node, root);
             entry.check_path()?;
-            source::scripts(&lua::restricted()?, node, &entry.path, true)
+            entry
+                .root
+                .scripts(&lua::restricted()?, node, true)
                 .with_context(|| format!("invalid source in {}", node.name))?;
             let eager = entry.eager();
             candidates.entries.insert(node.name.clone(), entry);

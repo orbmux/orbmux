@@ -59,8 +59,8 @@ impl Node {
 
     fn merge(&mut self, mut other: Node) {
         let top_level = self.top_level || other.top_level;
-        if self.source == other.source && self.error.is_none() && other.error.is_none() {
-            if self.bare {
+        if self.source == other.source {
+            if self.bare && self.error.is_none() {
                 *self = other;
                 self.top_level = top_level;
                 return;
@@ -68,7 +68,7 @@ impl Node {
             other.top_level = self.top_level;
             let origin = other.origin.clone();
             other.origin.clone_from(&self.origin);
-            if other.bare || other == *self {
+            if (other.bare && other.error.is_none()) || other == *self {
                 self.top_level = top_level;
                 return;
             }
@@ -100,16 +100,49 @@ impl Graph {
 }
 
 pub fn resolve(input: &Declarations) -> Graph {
+    let mut configured = HashMap::<&Source, HashSet<&str>>::new();
+    for spec in &input.specs {
+        let node = &spec.node;
+        if node.top_level {
+            configured
+                .entry(&node.source)
+                .or_default()
+                .insert(&node.name);
+        }
+    }
+    let names: Vec<_> = input
+        .specs
+        .iter()
+        .map(|spec| {
+            let n = &spec.node;
+            if !n.top_level
+                && n.bare
+                && let Some(names) = configured.get(&n.source)
+                && names.len() == 1
+            {
+                return *names.iter().next().unwrap();
+            }
+            &n.name
+        })
+        .collect();
     let mut pending = HashMap::<String, Node>::new();
     let mut roots = vec![];
-    for node in &input.specs {
+    for (spec, name) in input.specs.iter().zip(&names) {
+        let mut node = spec.node.clone();
+        node.name = (*name).to_owned();
+        for &dep in &spec.dependencies {
+            let dependency = names[dep];
+            if !node.dependencies.iter().any(|name| name == dependency) {
+                node.dependencies.push(dependency.to_owned());
+            }
+        }
         if node.top_level {
             roots.push(node.name.clone());
         }
         if let Some(first) = pending.get_mut(&node.name) {
-            first.merge(node.clone());
+            first.merge(node);
         } else {
-            pending.insert(node.name.clone(), node.clone());
+            pending.insert(node.name.clone(), node);
         }
     }
     let mut graph = Graph {
@@ -200,6 +233,54 @@ mod tests {
     use super::*;
     use crate::plugins::{config, paths::Roots};
     use std::fs;
+
+    #[test]
+    fn bare_dependencies_follow_their_configured_source_even_when_aliased() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        fs::write(
+            roots.config.join("init.lua"),
+            r#"require('plug').setup({
+            { 'alice/a', dependencies = { 'alice/lib', 'bob/lib' } },
+            { 'alice/lib', name = 'shared', tag = 'stable' },
+            { 'bob/lib', branch = 'next' }
+        })"#,
+        )?;
+        let graph = resolve(&config::read(&roots)?);
+        assert!(graph.diagnostics.is_empty(), "{:?}", graph.diagnostics);
+        assert_eq!(graph.get("a").unwrap().dependencies, ["shared", "lib"]);
+        assert_eq!(graph.get("shared").unwrap().requested, "tag:stable");
+        assert_eq!(graph.get("lib").unwrap().requested, "branch:next");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_configured_dependency_explains_which_field_failed() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        fs::write(
+            roots.config.join("init.lua"),
+            r#"require('plug').setup({
+            { 'alice/a', dependencies = { 'alice/lib' } },
+            { 'alice/lib', brnch = 'main' }
+        })"#,
+        )?;
+        let graph = resolve(&config::read(&roots)?);
+        let error = graph.get("a").unwrap().error.as_deref().unwrap();
+        assert!(
+            error.contains("brnch") && error.contains("lib") && error.contains("a ->"),
+            "{error}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn aliases_and_cycles() -> anyhow::Result<()> {

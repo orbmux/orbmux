@@ -6,7 +6,8 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -34,12 +35,40 @@ impl Default for Lock {
     }
 }
 
+const MAX_LOCK: u64 = 8 * 1024 * 1024;
+
+fn regular(path: &Path) -> Result<Option<File>> {
+    match File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => {
+            ensure!(
+                file.metadata()?.is_file(),
+                "{} must be a regular file",
+                path.display()
+            );
+            Ok(Some(file))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn bounded(file: File, limit: u64) -> Result<Vec<u8>> {
+    ensure!(file.metadata()?.len() <= limit, "plugin file too large");
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "plugin file too large");
+    Ok(bytes)
+}
+
 fn read_file(path: &Path) -> Result<Option<Lock>> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(file) = regular(path)? else {
+        return Ok(None);
     };
+    let bytes = bounded(file, MAX_LOCK).context("reading plug-lock.json")?;
     let lock: Lock = serde_json::from_slice(&bytes).context("invalid plug-lock.json")?;
     ensure!(lock.version == 1, "unsupported plug-lock.json format");
     for (name, entry) in &lock.plugins {
@@ -82,22 +111,36 @@ fn check_dir(path: &Path) -> Result<()> {
 }
 
 pub fn snapshot(roots: &Roots, entry: &Entry) -> Result<PathBuf> {
+    verify(roots, entry, None)
+}
+
+// The runtime keeps exactly the bytes covered by the verified digest, even for
+// entry points and modules that won't be executed until the first invocation.
+pub fn verified_sources(
+    roots: &Roots,
+    entry: &Entry,
+) -> Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>)> {
+    let mut sources = BTreeMap::new();
+    let tree = verify(roots, entry, Some(&mut sources))?;
+    Ok((tree.canonicalize()?, sources))
+}
+
+fn verify(
+    roots: &Roots,
+    entry: &Entry,
+    sources: Option<&mut BTreeMap<PathBuf, Vec<u8>>>,
+) -> Result<PathBuf> {
     let dir = directory(roots, entry);
     check_dir(&roots.data)?;
     check_dir(dir.parent().unwrap())?;
     check_dir(&dir)?;
     let tree = dir.join("tree");
     check_dir(&tree)?;
-    let receipt = dir.join("receipt.json");
-    ensure!(
-        fs::symlink_metadata(&receipt)?.is_file(),
-        "unsafe snapshot receipt"
-    );
-    let recorded: Receipt = serde_json::from_slice(&fs::read(receipt)?)?;
+    let recorded = read_receipt(&dir)?;
     ensure!(
         recorded.source == entry.source
             && recorded.commit == entry.commit
-            && recorded.hash == tree_hash(&tree)?,
+            && recorded.hash == tree_hash(&tree, sources)?,
         "snapshot does not match approved revision"
     );
     Ok(tree)
@@ -110,9 +153,14 @@ struct Receipt {
     hash: String,
 }
 
+fn read_receipt(dir: &Path) -> Result<Receipt> {
+    let file = regular(&dir.join("receipt.json"))?.context("missing snapshot receipt")?;
+    Ok(serde_json::from_slice(&bounded(file, 8192)?)?)
+}
+
 // Include file names and lengths in the digest so moving a module, adding a new
 // entry point or replacing a file with a link invalidates the snapshot.
-fn tree_hash(root: &Path) -> Result<String> {
+fn tree_hash(root: &Path, mut sources: Option<&mut BTreeMap<PathBuf, Vec<u8>>>) -> Result<String> {
     let mut pending = vec![root.to_owned()];
     let mut hash = Sha256::new();
     let mut remaining = git::MAX_TREE;
@@ -127,19 +175,24 @@ fn tree_hash(root: &Path) -> Result<String> {
                 continue;
             }
             ensure!(kind.is_file(), "unsafe file in snapshot");
-            let name = path.strip_prefix(root)?.as_os_str().as_encoded_bytes();
-            ensure!(
-                file.metadata()?.len() <= remaining as u64,
-                "snapshot too large"
-            );
-            let bytes = fs::read(&path)?;
+            let name = path.strip_prefix(root)?;
+            let bytes = bounded(
+                regular(&path)?.context("missing snapshot file")?,
+                remaining as u64,
+            )?;
             remaining = remaining
                 .checked_sub(bytes.len())
                 .context("snapshot too large")?;
-            hash.update(name);
+            hash.update(name.as_os_str().as_encoded_bytes());
             hash.update([0]);
             hash.update((bytes.len() as u64).to_le_bytes());
-            hash.update(bytes);
+            hash.update(&bytes);
+            if let Some(sources) = sources.as_mut()
+                && name.extension().is_some_and(|ext| ext == "lua")
+                && (name.starts_with("plugin") || name.starts_with("lua"))
+            {
+                sources.insert(name.to_owned(), bytes);
+            }
         }
     }
     Ok(format!("{:x}", hash.finalize()))
@@ -172,10 +225,10 @@ pub fn materialize(roots: &Roots, entry: &Entry, scratch: &Path) -> Result<PathB
     let receipt = Receipt {
         source: entry.source.clone(),
         commit: entry.commit.clone(),
-        hash: tree_hash(&tree)?,
+        hash: tree_hash(&tree, None)?,
     };
     ensure!(
-        receipt.hash == tree_hash(&scratch.join("tree"))?,
+        receipt.hash == tree_hash(&scratch.join("tree"), None)?,
         "staged plugin changed"
     );
     let file = File::create(staging.path().join("receipt.json"))?;
@@ -193,6 +246,10 @@ fn save(path: &Path, value: &Lock) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer_pretty(&mut temp, value)?;
     temp.write_all(b"\n")?;
+    ensure!(
+        temp.as_file().metadata()?.len() <= MAX_LOCK,
+        "plug-lock.json too large"
+    );
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     File::open(parent)?.sync_all()?;
@@ -217,7 +274,6 @@ pub fn previous(roots: &Roots) -> Result<Option<Lock>> {
 // Logs are diagnostic only. Failure to append must never turn a published
 // transaction into a reported failure.
 pub fn log(roots: &Roots, message: &str) {
-    use std::os::unix::fs::OpenOptionsExt;
     let Ok(()) = fs::create_dir_all(&roots.state) else {
         return;
     };
@@ -245,17 +301,15 @@ pub fn log(roots: &Roots, message: &str) {
 }
 
 pub fn recent(roots: &Roots) -> Result<Vec<String>> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = match File::open(roots.state.join("history.log")) {
-        Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
-        Err(e) => return Err(e.into()),
+    use std::io::{Seek, SeekFrom};
+    let Some(mut file) = regular(&roots.state.join("history.log"))? else {
+        return Ok(vec![]);
     };
     let len = file.metadata()?.len();
     file.seek(SeekFrom::Start(len.saturating_sub(128 * 1024)))?;
-    let mut lines = String::new();
-    file.take(128 * 1024).read_to_string(&mut lines)?;
-    Ok(lines
+    let mut lines = vec![];
+    file.take(128 * 1024).read_to_end(&mut lines)?;
+    Ok(String::from_utf8_lossy(&lines)
         .lines()
         .rev()
         .take(200)
@@ -290,12 +344,7 @@ fn managed(roots: &Roots, dir: &Path) -> Result<Entry> {
         fs::read_dir(dir)?.count() == 2,
         "unexpected files beside snapshot"
     );
-    let path = dir.join("receipt.json");
-    ensure!(
-        path.symlink_metadata()?.is_file(),
-        "unsafe snapshot receipt"
-    );
-    let receipt: Receipt = serde_json::from_slice(&fs::read(path)?)?;
+    let receipt = read_receipt(dir)?;
     ensure!(
         git::commit(&receipt.commit) && config::git_source(&receipt.source)? == receipt.source,
         "unsafe snapshot identity"

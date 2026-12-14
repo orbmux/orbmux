@@ -58,6 +58,7 @@ pub enum Job {
     Invoke(Route, String),
     Key(Route, String),
     Event(Event),
+    Events(u64, Vec<Event>),
     Filter(Route, u64, Vec<Summary>),
     Close(u64),
 }
@@ -166,6 +167,14 @@ impl Worker {
             Job::Invoke(route, name) => self.command(route, &name),
             Job::Key(route, key) => self.key(route, &key),
             Job::Event(event) => self.event(event),
+            Job::Events(generation, events) => {
+                if generation == self.info.generation {
+                    for event in events {
+                        self.dispatch(Job::Event(event));
+                    }
+                }
+                Ok(())
+            }
             Job::Filter(route, id, rows) => self.filter(route, id, &rows),
             Job::Close(id) => {
                 self.filters.remove(&id);

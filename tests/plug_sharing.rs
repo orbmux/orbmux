@@ -563,3 +563,71 @@ fn interruption_before_publication_preserves_startup() {
     tm.command(&reader, "Waiting");
     tm.shows(&reader, "Waiting for you · 0");
 }
+
+#[test]
+fn reused_unapproved_snapshot_offers_full_diff() {
+    let repo = Repo::new();
+    repo.commit("plugin/waiting.lua", WAITING);
+    let orb = Orb::new();
+    setup(&orb, "'alice/waiting.orbmux'");
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    tm.run(&[
+        "set-environment",
+        "-g",
+        "XDG_STATE_HOME",
+        orb.dir.join("fresh-state").to_str().unwrap(),
+    ]);
+    tm.run(&["set-environment", "-g", "GIT_SSH_COMMAND", "/bin/false"]);
+    let pane = tm.review("restore");
+    tm.keys(&pane, &["d", "Enter"]);
+    tm.shows(&pane, "orb.command");
+    tm.answer(&pane, "y", true);
+}
+
+#[test]
+fn health_rejects_nonregular_and_oversized_lock_without_blocking() {
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let orb = Orb::new();
+    let lock = lockfile(&orb);
+    assert!(
+        Command::new("mkfifo")
+            .arg(&lock)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut health = plug::shell(&orb)
+        .args(["plug", "health"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while health.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = health.kill();
+            let _ = health.wait();
+            panic!("Plug health waited for a FIFO writer");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let text = String::from_utf8(health.wait_with_output().unwrap().stdout).unwrap();
+    assert!(text.contains("regular file"), "{text}");
+    fs::remove_file(&lock).unwrap();
+    fs::File::create(lock)
+        .unwrap()
+        .set_len(32 * 1024 * 1024)
+        .unwrap();
+    let text = String::from_utf8(
+        plug::shell(&orb)
+            .args(["plug", "health"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(text.contains("too large"), "{text}");
+}
