@@ -45,6 +45,11 @@ For coding-agent assignments, use the [parallel task queue](../superpowers/plans
   In one feature session, start two agents on the same host from different tmux panes. Edit a file with the first and verify the second sees the uncommitted change in the same worktree. Explicitly start a third thread in a separate worktree and check that the next default thread uses the feature’s shared checkout. Reopen each thread in its original checkout. [Git worktree design](../superpowers/specs/2026-11-27-orbmux-design.md#git-worktrees)
   On devbox, stage a fix and make a further unstaged edit. Check that buildbox can read devbox’s activity report while its own checkout still shows the original file. Commit the staged fix, make the ref available, and have buildbox verify the fix at the announced commit ID while the later edit stays on devbox.
 
+## Client plugins
+
+- [x] **[ORB-19](../superpowers/plans/2026-12-03-parallel-agent-tasks.md#orb-19) · Implement Plug, the built-in Lua plugin manager**
+  Use Codex effort `ultra`. Let an author publish an unchanged personal Lua command in a Git repository. A second user adds one line to `init.lua`, reviews the revision in `:Plug` and runs `:Waiting` without restarting Orbmux. Verify that a second machine can restore the same versions and a broken update preserves the working setup. [Design](../superpowers/specs/2026-12-14-plugin-manager-design.md) · [Implementation plan](../superpowers/plans/2026-12-14-plugin-manager.md)
+
 ## Task review
 
 - [ ] **ORB-14 · Accept a submitted task result**

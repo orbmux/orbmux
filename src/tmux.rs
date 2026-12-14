@@ -378,7 +378,7 @@ pub async fn run(action: Action, api: &Api<'_>, config: &Config, local: &Path) -
         Action::Picker(viewer) => picker(api, config, &local, &viewer).await,
         Action::Read { address, compose } => {
             address_parts(&address)?;
-            client::run_view(api, config, Some(address), None, Some(compose), None)
+            client::run_view(api, config, Some(address), None, Some(compose), None, false)
                 .await
                 .map(|_| ())
         }

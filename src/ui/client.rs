@@ -1,4 +1,6 @@
+mod command_line;
 mod panes;
+mod plug;
 use super::{
     autopilot::{Details as PilotDetails, Panel as PilotPanel},
     commands::{self, Picker as CommandPicker},
@@ -694,6 +696,7 @@ impl ReaderPrefix {
 }
 
 struct Dashboard {
+    plug: plug::Pane,
     screen: Screen,
     reader_views: HashMap<String, (ThreadView, Option<PendingRequest>)>,
     starting_directory: PathBuf,
@@ -727,6 +730,7 @@ impl Dashboard {
         attached: bool,
     ) -> Self {
         Self {
+            plug: plug::Pane::new(),
             has_tmux_target: attached,
             can_quit: !attached,
             own_status_line: attached || std::env::var_os("TMUX").is_none(),
@@ -849,7 +853,12 @@ impl Dashboard {
                 picker: Some(_), ..
             } => self.refresh_list(api, config, self.list_mode).await?,
             Screen::Pairs(picker) => picker.refresh(api).await?,
-            Screen::Thread(reader) => reader.refresh(api, false).await?,
+            Screen::Thread(reader) => {
+                reader.refresh(api, false).await?;
+                if self.plug.needs_list() {
+                    self.refresh_list(api, config, self.list_mode).await?;
+                }
+            }
             Screen::New { .. }
             | Screen::RenameThread { .. }
             | Screen::Provider { .. }
@@ -881,6 +890,38 @@ impl Dashboard {
                 row.session_name.clone_from(&session.session_name);
             }
         }
+        // Project the same active workspace before narrowing the built-in list to
+        // a particular session, tab or archive. No raw host panel crosses into Lua.
+        let projects = self
+            .workspace
+            .as_ref()
+            .map(|_| Projects::load(config))
+            .transpose()?;
+        let mut seen = std::collections::HashSet::new();
+        let visible = rows
+            .iter()
+            .filter(|row| {
+                let session = session_key(row);
+                !row.archived
+                    && !self
+                        .sessions
+                        .records
+                        .get(&session)
+                        .is_some_and(|s| s.archived)
+                    && projects
+                        .as_ref()
+                        .is_none_or(|p| Some(p.owner(&session)) == self.workspace.as_deref())
+                    && seen.insert(address(row))
+            })
+            .map(|row| {
+                let online = self
+                    .hosts
+                    .iter()
+                    .any(|h| h.host == row.execution_host && h.online);
+                plug::summary(row, online)
+            })
+            .collect();
+        self.plug.observe(visible);
         match mode {
             ListMode::Active => rows.retain(|row| {
                 !self
@@ -937,8 +978,7 @@ impl Dashboard {
             })
             .cloned()
             .collect();
-        if let Some(workspace) = &self.workspace {
-            let projects = Projects::load(config)?;
+        if let (Some(workspace), Some(projects)) = (&self.workspace, projects) {
             rows.retain(|row| projects.owner(&session_key(row)) == workspace);
             self.empty_sessions
                 .retain(|s| projects.owner(&s.key()) == workspace);
@@ -1217,6 +1257,10 @@ impl Dashboard {
         if w == 0 || h == 0 {
             return (vec![], None);
         }
+        if let Some(mut frame) = self.plug.frame(&self.notice, w, h, theme) {
+            self.plug.command_frame(&mut frame, w);
+            return frame;
+        }
         let switch = (self.has_tmux_target || self.native_reader.is_some())
             .then(|| self.settings.sequence(&self.settings.toggle));
         let status =
@@ -1232,6 +1276,11 @@ impl Dashboard {
             &self.notice
         } else {
             &self.connection_error
+        };
+        let message = if message.is_empty() && self.plug.newer() {
+            "New plugin lock available · :Plug reload"
+        } else {
+            message
         };
         let message = (!message.is_empty()).then(|| clip(message, w));
         let h = h.saturating_sub(usize::from(message.is_some()));
@@ -1353,7 +1402,9 @@ impl Dashboard {
             lines.insert(0, String::new());
         }
         lines.extend(status);
-        (lines, cursor.map(|(row, col)| (row + top, col + margin)))
+        let mut frame = (lines, cursor.map(|(row, col)| (row + top, col + margin)));
+        self.plug.command_frame(&mut frame, w + 2 * margin);
+        frame
     }
 
     fn help_lines(&self, w: usize, theme: Theme) -> Vec<String> {
@@ -1437,6 +1488,7 @@ impl Dashboard {
             };
             keys.push(quit.into());
         }
+        keys.extend(self.plug.help(&self.settings));
         keys.push("Esc close help".into());
         lines.extend(fields(keys, w));
         lines
@@ -1701,6 +1753,7 @@ impl Dashboard {
             let choice = browser.key(config, key, self.settings.base_index)?;
             if !matches!(choice, Choice::Stay) {
                 if let Choice::Select(project) = choice {
+                    self.plug.reset();
                     self.workspace = project;
                     self.archived_threads = false;
                     self.list_mode = ListMode::Active;
@@ -2248,8 +2301,9 @@ pub async fn run(
     config: &Config,
     thread: Option<String>,
     directory: Option<PathBuf>,
+    clean: bool,
 ) -> Result<()> {
-    run_view(api, config, thread, directory, None, None)
+    run_view(api, config, thread, directory, None, None, clean)
         .await
         .map(|_| ())
 }
@@ -2266,7 +2320,9 @@ pub async fn run_view(
     directory: Option<PathBuf>,
     native_reader: Option<bool>,
     mut handoff: Option<&mut Origin>,
+    clean: bool,
 ) -> Result<Exit> {
+    let mut plugins = plug::Client::start(clean);
     let settings = match &handoff {
         Some(origin) => origin.settings.clone(),
         None => std::env::var("TMUX_PANE")
@@ -2283,6 +2339,11 @@ pub async fn run_view(
     );
     if let Some(key) = thread {
         app.open(api, key).await?;
+        if plugins.configured() {
+            if let Err(error) = app.refresh_list(api, config, app.list_mode).await {
+                app.notice = error.to_string();
+            }
+        }
         // A dedicated local reader gives a new tmux split the thread's saved cwd.
         if let Screen::Thread(reader) = &app.screen
             && reader.data.summary.execution_host == config.host()
@@ -2318,6 +2379,8 @@ pub async fn run_view(
             }
             next = Instant::now() + REFRESH;
         }
+        plugins.poll(&mut panes);
+        let plug_poll = plugins.poll_interval(&panes);
         if let Screen::Thread(reader) = &mut panes.active().screen {
             reader.sync_commands(api).await;
         }
@@ -2329,7 +2392,9 @@ pub async fn run_view(
         let closing = panes.closing;
         let app = panes.active();
         terminal.draw(lines, cursor)?;
-        let mut poll_for = next.saturating_duration_since(Instant::now());
+        let mut poll_for = next
+            .saturating_duration_since(Instant::now())
+            .min(plug_poll);
         if matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
         {
             poll_for = poll_for.min(Duration::from_millis(40));
@@ -2342,19 +2407,43 @@ pub async fn run_view(
             Event::Key(key) if closing && key.kind != KeyEventKind::Release => {
                 panes.closing = false;
                 if matches!(key.code, Key::Char('y' | 'Y')) {
+                    plugins.close(panes.active());
                     panes.close();
                 }
             }
             Event::Paste(content) if !closing => {
-                if let Some(text) = app.editor() {
+                if app.plug.overlay() {
+                    app.plug.paste(&content);
+                } else if let Some(text) = app.editor() {
                     text.push_str(&content.replace("\r\n", "\n").replace('\r', "\n"));
                 }
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if app.native_reader.is_none()
+                if !app.plug.modal()
+                    && app.native_reader.is_none()
                     && let Some(action) = shortcuts.press(&app.settings, key, multiple)
-                    && let Some(action) = reader_prefix.resolve(app, api, config, action).await
                 {
+                    if matches!(
+                        action,
+                        Shortcut::Workspaces
+                            | Shortcut::Sessions
+                            | Shortcut::RenameThread
+                            | Shortcut::NewThread
+                            | Shortcut::SelectIndex(_)
+                    ) {
+                        plugins.leave_panel(app);
+                    }
+                    if matches!(action, Shortcut::Unbound)
+                        && plugins.mapped(app, &mut reader_prefix, key)
+                    {
+                        continue;
+                    }
+                    let Some(action) = reader_prefix.resolve(app, api, config, action).await else {
+                        if let Err(e) = app.key(api, config, key, h).await {
+                            app.notice = e.to_string();
+                        }
+                        continue;
+                    };
                     if matches!(app.screen, Screen::RenameThread { .. })
                         && !matches!(action, Shortcut::Toggle | Shortcut::Pane(_))
                     {
@@ -2431,6 +2520,14 @@ pub async fn run_view(
                         Shortcut::Prefix | Shortcut::Unbound => {}
                     }
                     continue;
+                }
+                match plugins.key(app, api, config, key).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        app.notice = format!("{e:#}");
+                        continue;
+                    }
                 }
                 if prompt_editor::shortcut(key)
                     && let Some(prompt) = app.external_prompt()

@@ -273,3 +273,22 @@ fn tmux_key(mut key: &str) -> Option<(KeyCode, KeyModifiers)> {
     };
     Some((code, mods))
 }
+
+/// Resolve collisions through the same chord table used for input.
+pub(crate) fn reserved(settings: &Settings, lhs: &str) -> Option<&'static str> {
+    let c = lhs.strip_prefix("<prefix>")?.chars().next()?;
+    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    Some(
+        match (Shortcuts { armed: true }).press(settings, key, true)? {
+            Shortcut::Toggle => "switch view",
+            Shortcut::Sessions => "sessions",
+            Shortcut::Workspaces => "workspaces",
+            Shortcut::NewThread => "new thread",
+            Shortcut::RenameThread => "rename thread",
+            Shortcut::SelectIndex(_) => "select index",
+            Shortcut::Prefix => "prefix",
+            Shortcut::Pane(_) => "panes",
+            Shortcut::Unbound => return None,
+        },
+    )
+}

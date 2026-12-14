@@ -6,7 +6,7 @@ The execution orb owns thread state and the provider process. A feature session 
 
 ## Assignment queue
 
-Each row is one assignment. Dependencies refer to a **finished, tested brief** in this table. Suffixes split a backlog item so an agent can begin before the whole feature is integrated. `default` uses the coding session’s usual reasoning effort. Set Codex effort to **`ultra`** for the five rows marked below. These settings apply to the implementers.
+Each row is one assignment. Dependencies refer to a **finished, tested brief** in this table. Suffixes split a backlog item so an agent can begin before the whole feature is integrated. `default` uses the coding session’s usual reasoning effort. Set Codex effort to **`ultra`** for the rows marked below. These settings apply to the implementers.
 
 | Brief | Deliverable | Start after | Codex effort |
 | --- | --- | --- | --- |
@@ -33,6 +33,7 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 | [ORB-16b](#orb-16b) | Automatic teammate status and reconnect | ORB-10, ORB-16a | `ultra` |
 | [ORB-17](#orb-17) | Reproducible teammate test requests and reports | ORB-11, ORB-13b, ORB-16b | `default` |
 | [ORB-18](#orb-18) | Bounded automatic repair and retest | ORB-17 | `ultra` |
+| [ORB-19](#orb-19) | Implement Plug, the built-in Lua plugin manager | ORB-12 | `ultra` |
 
 **Copy into an agent session**, substituting any ready brief ID for ORB-01a.
 
@@ -219,6 +220,16 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 **Own** new `src/a2a/repair.rs` and `tests/repair_retest.rs`. A new failure for the current attempt queues one repair on the requesting orb. Reuse the original request, check and expectation, assign a new attempt, and publish the revised commit and artifacts for the tester. Persist the report, attempt transition and queued work consistently. Enforce peer bounds on both hosts and charge each participating thread’s turns against its active Autopilot allowance when present.
 
 - [x] Fail revision A, automatically fix on buildbox, retest revision B on devbox, pass and submit the completed task for review. Replay A’s failure and B’s success across a restart and observe zero extra turns. Race duplicate failures against manual takeover. Cover exhausted budget, pending approval and no progress, retaining the last failure and stop reason on existing rows. Only accepting the submitted result shows `Done`. Run `cargo test --locked --test repair_retest`. **`ultra`** covers stale evidence, racing deliveries and bounded retries across both orbs.
+
+## Client plugins
+
+### ORB-19
+
+**Own** the client-side Lua runtime, Git manager, `:Plug` screen and `orbmux plug` commands. Use Codex effort **`ultra`**. Follow the [Plug design](../specs/2026-12-14-plugin-manager-design.md) and all four milestones in the [implementation plan](2026-12-14-plugin-manager.md). Keep provider `/plugins`, the reviewer API and remote orbs unchanged.
+
+- [x] Use two fresh configurations to share the one-file `:Waiting` command through Git. Verify local reload, one-line installation, lazy activation and workspace filtering without losing an unsent draft.
+- [x] Verify revision review, exact lockfile restore, rollback, cleanup with two clients, restricted Lua access and `orbmux --clean` recovery. Ship the tested example and author guide.
+- [x] Run `cargo test --locked --test plug_cli --test plug_client --test plug_sharing`, `cargo fmt --check`, `cargo test --locked` and `git diff --check`. Report the changed paths, results and any remaining limitations.
 
 ## Review focus
 

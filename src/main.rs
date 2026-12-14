@@ -6,7 +6,19 @@ mod daemon;
 mod hosts;
 use orbmux_core as model;
 mod plugins {
+    pub mod cli;
+    pub mod config;
+    pub mod events;
+    pub mod git;
+    pub mod graph;
+    pub mod leases;
+    pub mod lua;
+    pub mod manager;
+    pub mod paths;
     pub mod review;
+    pub mod runtime;
+    pub mod store;
+    pub mod trust;
 }
 mod provider;
 mod runtime;
@@ -36,6 +48,9 @@ use uuid::Uuid;
 #[derive(Parser)]
 #[command(about = "Manage agent threads on their execution orb", version)]
 struct Cli {
+    /// Start a dashboard without loading client Lua or plugins.
+    #[arg(long, global = true)]
+    clean: bool,
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
     /// Select a thread by its stable execution address (defaults to the configured thread).
@@ -66,6 +81,8 @@ impl RequestTarget {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Manage local Orbmux client plugins.
+    Plug(plugins::cli::PlugArgs),
     #[command(hide = true)]
     Tmux {
         #[command(subcommand)]
@@ -175,6 +192,10 @@ enum Action {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Action::Dashboard { directory: None });
+    if let Action::Plug(args) = command {
+        ensure!(cli.thread.is_none(), "--thread does not apply to plug");
+        return plugins::cli::run(args, plugins::paths::Roots::discover()?);
+    }
     let path = match cli.config {
         Some(path) => path,
         None => config::default_path()?,
@@ -206,11 +227,12 @@ async fn main() -> Result<()> {
     }
     let api = api::Api::new(&config)?;
     let request = match command {
+        Action::Plug(_) => unreachable!(),
         Action::Tmux { action } => return tmux::run(action, &api, &config, &path).await,
         Action::Start => return daemon::start(&path, &config, &api).await,
         Action::Dashboard { directory } => {
             daemon::start(&path, &config, &api).await?;
-            return ui::client::run(&api, &config, cli.thread, directory).await;
+            return ui::client::run(&api, &config, cli.thread, directory, cli.clean).await;
         }
         Action::Status => api.get("/status"),
         Action::List => api.get("/threads"),
