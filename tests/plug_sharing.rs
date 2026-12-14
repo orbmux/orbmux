@@ -281,3 +281,103 @@ fn bad_dependency_preserves_lock() {
     let error = tm.answer(&tm.review("install"), "y", false);
     assert!(error.contains("optional.lua"), "{error}");
 }
+
+#[test]
+fn restore_on_second_machine() {
+    let repo = Repo::new();
+    let first = repo.commit("plugin/waiting.lua", WAITING);
+    let alice = Orb::new();
+    setup(&alice, "'alice/waiting.orbmux'");
+    remote(&alice, &repo).approve("install");
+    let bob = Orb::new();
+    let config = plug::config(&bob.dir);
+    for file in ["init.lua", "plug-lock.json"] {
+        fs::copy(plug::config(&alice.dir).join(file), config.join(file)).unwrap();
+    }
+    let next = repo.commit("plugin/waiting.lua", "error('moved branch executed')");
+    let preview = run(&bob, &repo, &["restore"], false);
+    assert!(
+        preview.contains(&first) && !preview.contains(&next),
+        "{preview}"
+    );
+    let tm = remote(&bob, &repo);
+    tm.approve("restore");
+    assert_eq!(lock(&alice), lock(&bob));
+    assert!(run(&bob, &repo, &["restore"], true).contains("Unchanged"));
+
+    setup(&bob, "'bob/waiting.orbmux'");
+    let error = run(&bob, &repo, &["restore"], false);
+    assert!(error.contains("mismatch"), "{error}");
+    setup(&bob, "'alice/waiting.orbmux'");
+    let missing = "a".repeat(40);
+    let mut broken = lock(&bob);
+    broken["plugins"]["waiting.orbmux"]["commit"] = json!(missing);
+    fs::write(lockfile(&bob), broken.to_string()).unwrap();
+    let error = run(&bob, &repo, &["restore"], false);
+    assert!(
+        error.contains(&missing) && !error.contains(&next),
+        "{error}"
+    );
+    assert_eq!(lock(&bob), broken);
+    setup(&bob, "'alice/other'");
+    let error = run(&bob, &repo, &["restore"], false);
+    assert!(error.contains("missing"), "{error}");
+}
+
+#[test]
+fn only_tracking_plugins_advance() {
+    let repo = Repo::new();
+    let first = repo.commit("plugin/waiting.lua", WAITING);
+    repo.git(&["tag", "stable"]);
+    let orb = Orb::new();
+    let list = format!(
+        "'alice/head',{{'alice/tracking',branch='main'}},{{'alice/tagged',tag='stable'}},{{'alice/fixed',commit='{first}'}},{{'alice/pinned',pin=true}},{{'alice/disabled',enabled=true}}"
+    );
+    setup(&orb, &list);
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    let next = repo.commit("plugin/waiting.lua", "-- next");
+    repo.git(&["tag", "-f", "stable"]);
+    setup(
+        &orb,
+        &format!(
+            "{}, 'alice/missing'",
+            list.replace("enabled=true", "enabled=false")
+        ),
+    );
+    tm.approve("update");
+    let entries = &lock(&orb)["plugins"];
+    for name in ["head", "tracking"] {
+        assert_eq!(entries[name]["commit"], next);
+    }
+    for name in ["tagged", "fixed", "pinned", "disabled"] {
+        assert_eq!(entries[name]["commit"], first);
+    }
+    assert!(entries.get("missing").is_none());
+    let check = run(&orb, &repo, &["check", "tagged"], true);
+    assert!(
+        check.contains("moved") && check.contains(&first) && check.contains(&next),
+        "{check}"
+    );
+}
+
+#[test]
+fn recover_failed_update() {
+    let repo = Repo::new();
+    let first = repo.commit("plugin/waiting.lua", WAITING);
+    let orb = Orb::new();
+    setup(&orb, "{'alice/waiting.orbmux',cmd='Waiting'}");
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    let broken = repo.commit("plugin/waiting.lua", "error('activation failed')");
+    tm.approve("update");
+    assert_eq!(lock(&orb)["plugins"]["waiting.orbmux"]["commit"], broken);
+    let latest = repo.commit("plugin/waiting.lua", "error('not a rollback')");
+    let log = run(&orb, &repo, &["log"], true);
+    assert!(log.contains(&broken) && log.contains("rollback"), "{log}");
+    let pane = tm.review("rollback");
+    let text = tm.capture(&pane);
+    assert!(text.contains(&first) && !text.contains(&latest), "{text}");
+    tm.answer(&pane, "y", true);
+    assert_eq!(lock(&orb)["plugins"]["waiting.orbmux"]["commit"], first);
+}

@@ -189,7 +189,7 @@ pub fn export(repo: &Path, id: &str, tree: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn diff(scratch: &Path, previous: Option<&Path>) -> Result<Vec<String>> {
+pub fn diff(scratch: &Path, previous: Option<&Path>, candidate: &Path) -> Result<Vec<String>> {
     let empty = scratch.join("empty");
     fs::create_dir(&empty)?;
     let bytes = output(
@@ -203,7 +203,7 @@ pub fn diff(scratch: &Path, previous: Option<&Path>) -> Result<Vec<String>> {
                 "--",
             ])
             .arg(previous.unwrap_or(&empty))
-            .arg("tree"),
+            .arg(candidate),
         "diff",
         MAX_DIFF,
     )?;

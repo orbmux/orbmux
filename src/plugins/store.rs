@@ -209,3 +209,56 @@ pub fn publish(roots: &Roots, previous: &Lock, next: &Lock) -> Result<()> {
     }
     Ok(())
 }
+
+pub fn previous(roots: &Roots) -> Result<Option<Lock>> {
+    read_file(&roots.state.join("previous.json"))
+}
+
+// Logs are diagnostic only. Failure to append must never turn a published
+// transaction into a reported failure.
+pub fn log(roots: &Roots, message: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Ok(()) = fs::create_dir_all(&roots.state) else {
+        return;
+    };
+    let Ok(mut file) = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(roots.state.join("history.log"))
+    else {
+        return;
+    };
+    let line = git::plain(message, 2048)
+        .split_whitespace()
+        .map(|word| {
+            if word.contains("://") && word.contains(['@', '?', '#']) {
+                "[redacted]"
+            } else {
+                word
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let _ = file.write_all(format!("{line}\n").as_bytes());
+}
+
+pub fn recent(roots: &Roots) -> Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match File::open(roots.state.join("history.log")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(128 * 1024)))?;
+    let mut lines = String::new();
+    file.take(128 * 1024).read_to_string(&mut lines)?;
+    Ok(lines
+        .lines()
+        .rev()
+        .take(200)
+        .map(|s| git::plain(s, 2048))
+        .collect())
+}

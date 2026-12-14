@@ -23,6 +23,14 @@ pub enum Action {
     Check,
     /// Review missing plugins and changed declarations.
     Install,
+    /// Advance installed tracking branches.
+    Update,
+    /// Reproduce the exact revisions in plug-lock.json.
+    Restore,
+    /// Review prior revisions from the previous local lock.
+    Rollback,
+    /// Show recent revisions and failures.
+    Log,
     /// Review local directories for the running client.
     #[value(skip)]
     Reload,
@@ -37,6 +45,7 @@ pub struct Plan {
     input: Declarations,
     old: Lock,
     next: Lock,
+    rollback: Option<Lock>,
     staged: BTreeMap<String, TempDir>,
     paths: BTreeMap<String, PathBuf>,
     grants: Vec<Identity>,
@@ -54,28 +63,71 @@ impl Plan {
         let matching =
             old.filter(|entry| entry.source == source && entry.requested == node.requested);
         let installed = matching.and_then(|entry| store::snapshot(roots, entry).ok());
-        let requested = if self.action == Action::Install
-            && let Some(entry) = matching
-        {
-            format!("commit:{}", entry.commit)
-        } else {
-            node.requested.clone()
+        let tracking =
+            !node.pin && (node.requested == "HEAD" || node.requested.starts_with("branch:"));
+        let target = match self.action {
+            Action::Check => None,
+            Action::Install => matching,
+            Action::Update if installed.is_none() => {
+                let reason = if old.is_some() && matching.is_none() {
+                    "Replacement pending"
+                } else {
+                    "Missing"
+                };
+                self.lines.push(format!("{name}  {reason} (use install)"));
+                return Ok(());
+            }
+            Action::Update if tracking => None,
+            Action::Update => matching,
+            Action::Restore => {
+                ensure!(old.is_some(), "missing lock entry for {name}");
+                Some(matching.context("source or requested ref mismatch")?)
+            }
+            Action::Rollback => {
+                let previous = self
+                    .rollback
+                    .as_ref()
+                    .and_then(|lock| lock.plugins.get(name));
+                let Some(entry) = previous else {
+                    self.lines.push(format!("{name}  No prior revision"));
+                    return Ok(());
+                };
+                ensure!(
+                    entry.source == source && entry.requested == node.requested,
+                    "previous source or requested ref mismatch"
+                );
+                Some(entry)
+            }
+            _ => unreachable!(),
         };
-
-        let (commit, path) = if self.action == Action::Install
-            && let (Some(entry), Some(path)) = (matching, installed)
+        let previous = old.and_then(|entry| store::snapshot(roots, entry).ok());
+        let (commit, path) = if let Some(entry) = target
+            && let Ok(path) = store::snapshot(roots, entry)
         {
+            if old != Some(entry) {
+                let temp = tempfile::tempdir()?;
+                self.diff
+                    .extend(git::diff(temp.path(), previous.as_deref(), &path)?);
+            }
             (entry.commit.clone(), path)
         } else {
             let scratch = tempfile::tempdir()?;
+            let requested = target
+                .map(|entry| format!("commit:{}", entry.commit))
+                .unwrap_or_else(|| node.requested.clone());
             let commit = git::stage(source, &requested, scratch.path())?;
-            let previous = old.and_then(|entry| store::snapshot(roots, entry).ok());
-            self.diff.push(format!("{name}  {commit}"));
-            self.diff
-                .extend(git::diff(scratch.path(), previous.as_deref())?);
-            let path = scratch.path().join("tree");
-            self.staged.insert(name.clone(), scratch);
-            (commit, path)
+            if matching.is_some_and(|entry| entry.commit == commit)
+                && let Some(path) = installed
+            {
+                (commit, path)
+            } else {
+                let path = scratch.path().join("tree");
+                self.diff.push(format!("{name}  {commit}"));
+                self.diff
+                    .extend(git::diff(scratch.path(), previous.as_deref(), &path)?);
+                self.staged.insert(name.clone(), scratch);
+                (commit, path)
+            }
         };
 
         let identity = Identity::Git {
@@ -189,7 +241,11 @@ pub fn health(roots: &Roots) -> Vec<String> {
 }
 
 pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan> {
-    let input = config::read(roots)?;
+    let input = if action == Action::Log {
+        Declarations::default()
+    } else {
+        config::read(roots)?
+    };
     let graph = graph::resolve(&input);
     let old = store::read(roots)?;
     let mut plan = Plan {
@@ -199,11 +255,33 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         diff: vec![],
         input,
         next: old.clone(),
+        rollback: if action == Action::Rollback {
+            Some(store::previous(roots)?.context("no recoverable previous lock")?)
+        } else {
+            None
+        },
         old,
         staged: BTreeMap::new(),
         paths: BTreeMap::new(),
         grants: vec![],
     };
+    if action == Action::Log {
+        if store::previous(roots)?.is_some() {
+            plan.lines.push(
+                "Review the previous lock with :Plug rollback or orbmux plug rollback".into(),
+            );
+        }
+        plan.lines.extend(
+            store::recent(roots)?
+                .into_iter()
+                .filter(|line| name.is_none_or(|name| line.contains(name))),
+        );
+        return Ok(plan);
+    }
+    if action == Action::Health {
+        plan.lines = health(roots);
+        return Ok(plan);
+    }
     let names = selected(&graph, name)?;
     if name.is_none() && action != Action::Reload {
         ensure!(
@@ -226,6 +304,11 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         }
         match &node.source {
             Source::Git(source) if action != Action::Reload => plan.git(roots, node, source),
+            Source::Local(_)
+                if matches!(action, Action::Update | Action::Restore | Action::Rollback) =>
+            {
+                continue;
+            }
             Source::Local(path) if action == Action::Reload => {
                 if let Err(error) = plan.local(roots, &node.name, path) {
                     plan.lines
@@ -272,7 +355,16 @@ fn recheck(roots: &Roots, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-pub fn apply(roots: &Roots, mut plan: Plan) -> Result<Lock> {
+pub fn apply(roots: &Roots, plan: Plan) -> Result<Lock> {
+    let action = plan.action;
+    let result = commit(roots, plan);
+    if let Err(error) = &result {
+        store::log(roots, &format!("{action:?} failed: {error:#}"));
+    }
+    result
+}
+
+fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
     ensure!(plan.needs_confirmation(), "nothing to apply");
     let _writer = store::writer(roots)?;
     recheck(roots, &plan)?;
@@ -294,5 +386,15 @@ pub fn apply(roots: &Roots, mut plan: Plan) -> Result<Lock> {
     }
     trust::record(roots, &plan.grants)?;
     store::publish(roots, &plan.old, &plan.next)?;
+    for (name, entry) in &plan.next.plugins {
+        let old = plan.old.plugins.get(name);
+        if old != Some(entry) || plan.staged.contains_key(name) {
+            let from = old.map(|e| e.commit.as_str()).unwrap_or("missing");
+            store::log(
+                roots,
+                &format!("{:?} {name} {from} -> {}", plan.action, entry.commit),
+            );
+        }
+    }
     Ok(plan.next)
 }
