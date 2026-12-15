@@ -1,7 +1,7 @@
 //! All callback handles stay beside their owning VM on the worker.
 use super::{Node, StatusRight, Summary, config, lua, plain, source};
 use anyhow::{Context, Result, ensure};
-use mlua::{Function, Lua, LuaSerdeExt, SerializeOptions, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, SerializeOptions, StdLib, Table, Value};
 use std::{
     collections::{BTreeMap, HashSet},
     time::{Duration, Instant},
@@ -23,7 +23,34 @@ pub(super) struct Registrations {
     pub commands: BTreeMap<String, (Function, String)>,
     pub keys: BTreeMap<String, (Action, String)>,
     pub events: Vec<(String, Function)>,
-    pub status_right: Option<StatusRight>,
+    status_right: Option<StatusProvider>,
+}
+
+struct StatusProvider {
+    render: Function,
+    value: StatusRight,
+    interval: Option<Duration>,
+    next: Option<Instant>,
+}
+
+impl StatusProvider {
+    fn update(&mut self, lua: &Lua) -> Result<bool> {
+        let Value::String(output) = self.render.call::<Value>(())? else {
+            anyhow::bail!("status_right must return a string");
+        };
+        lua::check_budget(lua)?;
+        let text = output.to_str()?;
+        ensure!(
+            text.len() <= 128 && !text.trim().is_empty() && !text.chars().any(char::is_control),
+            "expected single-line status text of 1–128 bytes"
+        );
+        self.next = self.interval.map(|interval| Instant::now() + interval);
+        if self.value.text == text.as_ref() {
+            return Ok(false);
+        }
+        self.value.text = text.to_owned();
+        Ok(true)
+    }
 }
 
 pub(super) struct Plugin {
@@ -59,6 +86,21 @@ fn description(options: Option<Table>) -> mlua::Result<String> {
 }
 
 fn install_api(lua: &Lua) -> Result<()> {
+    // Keep only date from the standard OS library, before any user code runs.
+    // Bound the native formatting loop, which cannot be interrupted by a Lua hook.
+    lua.load_std_libs(StdLib::OS)?;
+    let os = lua.globals().get::<Table>("os")?;
+    let date = os.get::<Function>("date")?;
+    os.clear()?;
+    os.set(
+        "date",
+        lua.create_function(move |_, format: Option<mlua::String>| {
+            if format.as_ref().is_some_and(|s| s.as_bytes().len() > 128) {
+                return Err(mlua::Error::runtime("date format exceeds 128 bytes"));
+            }
+            date.call::<Value>(format)
+        })?,
+    )?;
     let orb = lua.create_table()?;
     orb.set("api_version", 1)?;
     lua.set_app_data(Registrations::default());
@@ -113,20 +155,21 @@ fn install_api(lua: &Lua) -> Result<()> {
                     ));
                 }
             };
-            let status = StatusRight {
-                format: options.get("format")?,
-                top,
-            };
-            // Validate the expansion too. Directives such as %n emit control characters.
-            if status.format.len() > 128
-                || !status.render(chrono::Local::now()).is_ok_and(|text| {
-                    !text.trim().is_empty() && !text.chars().any(char::is_control)
-                })
-            {
+            let interval = options.get::<Option<u64>>("interval_ms")?;
+            if interval.is_some_and(|ms| !(250..=86_400_000).contains(&ms)) {
                 return Err(mlua::Error::runtime(
-                    "expected a single-line status format of 1–128 bytes",
+                    "status interval_ms must be between 250 and 86400000",
                 ));
             }
+            let status = StatusProvider {
+                render: options.get("render")?,
+                value: StatusRight {
+                    text: String::new(),
+                    top,
+                },
+                interval: interval.map(Duration::from_millis),
+                next: None,
+            };
             register(lua, |regs| regs.status_right = Some(status))
         })?,
     )?;
@@ -168,9 +211,12 @@ impl Plugin {
                 .call::<()>(lua.to_value(opts)?)?;
         }
         lua::check_budget(&lua)?;
-        let registrations = lua
+        let mut registrations = lua
             .remove_app_data::<Registrations>()
             .context("missing registrations")?;
+        if let Some(status) = &mut registrations.status_right {
+            status.update(&lua).context("status_right")?;
+        }
         for name in &node.cmd {
             ensure!(
                 registrations.commands.contains_key(name),
@@ -183,6 +229,29 @@ impl Plugin {
             elapsed: started.elapsed(),
             order,
         })
+    }
+
+    pub fn status_right(&self) -> Option<&StatusRight> {
+        self.registrations.status_right.as_ref().map(|s| &s.value)
+    }
+
+    pub fn next_status(&self) -> Option<Instant> {
+        self.registrations.status_right.as_ref()?.next
+    }
+
+    pub fn refresh_status(&mut self) -> Result<Option<StatusRight>> {
+        lua::reset_budget(&self.lua)?;
+        let Some(status) = &mut self.registrations.status_right else {
+            return Ok(None);
+        };
+        match status.update(&self.lua) {
+            Ok(changed) => Ok(changed.then(|| status.value.clone())),
+            Err(error) => {
+                // A failed background callback must not run again every tick.
+                self.registrations.status_right = None;
+                Err(error)
+            }
+        }
     }
 
     pub fn invoke(&self, callback: &Function) -> Result<Option<View>> {

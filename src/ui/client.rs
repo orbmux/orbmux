@@ -1531,15 +1531,11 @@ impl Dashboard {
             _ => (selected.or(self.workspace.as_deref()), "orbmux"),
         };
         let limit = width / 2;
-        let right = match self
-            .plug
-            .status_right()
-            .and_then(|status| status.render(chrono::Local::now()).ok())
-        {
+        let right = match self.plug.status_right().map(|status| &status.text) {
             Some(text) if text.width() <= limit => {
                 let host = clip(host, limit.saturating_sub(text.width() + 2));
                 if host.is_empty() {
-                    text
+                    text.clone()
                 } else {
                     format!("{host}  {text}")
                 }

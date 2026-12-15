@@ -87,6 +87,7 @@ fn approved_root(
 pub(super) struct Instances {
     pub entries: BTreeMap<String, Instance>,
     order: usize,
+    status_owner: Option<String>,
 }
 
 impl Instances {
@@ -212,12 +213,18 @@ impl Instances {
         }
     }
 
-    pub fn bindings(&self, info: &mut Registry) {
+    pub fn status_provider(&mut self) -> Option<(&str, &mut Plugin)> {
+        let name = self.status_owner.as_deref()?;
+        Some((name, self.entries.get_mut(name)?.plugin.as_mut()?))
+    }
+
+    pub fn bindings(&mut self, info: &mut Registry) {
         info.loaded.clear();
         info.deferred.clear();
         info.commands.clear();
         info.keys.clear();
         info.status_right = None;
+        self.status_owner = None;
         info.needs_threads = false;
         let mut active = vec![];
         // Reserve declarations before adding callbacks in first-loaded order.
@@ -255,8 +262,9 @@ impl Instances {
         active.sort_by_key(|(_, p)| p.order);
         for (node, p) in active {
             info.needs_threads |= !p.registrations.events.is_empty();
-            if let Some(status) = &p.registrations.status_right {
+            if let Some(status) = p.status_right() {
                 if info.status_right.is_none() {
+                    self.status_owner = Some(node.name.clone());
                     info.status_right = Some(status.clone());
                 } else {
                     let conflict =
@@ -279,7 +287,7 @@ impl Instances {
                 bind(&mut info.keys, &mut info.diagnostics, key, &node.name, desc);
             }
         }
-        // A declarative status line needs neither thread snapshots nor Lua events.
+        // Status providers alone do not need thread snapshots.
         info.needs_threads |= !info.commands.is_empty() || !info.keys.is_empty();
     }
 }

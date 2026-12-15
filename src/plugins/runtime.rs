@@ -23,7 +23,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::mpsc::{self, Receiver, SyncSender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -66,6 +66,7 @@ pub enum Job {
 #[derive(Debug)]
 pub enum Reply {
     Registry(Registry),
+    Status(StatusRight),
     Open(Route, u64, String),
     Filtered(Route, u64, Vec<String>),
     Error(Option<Route>, String),
@@ -79,16 +80,8 @@ pub struct Binding {
 
 #[derive(Clone, Debug)]
 pub struct StatusRight {
-    format: String,
+    pub text: String,
     pub top: bool,
-}
-
-impl StatusRight {
-    pub fn render(&self, time: chrono::DateTime<chrono::Local>) -> Result<String, std::fmt::Error> {
-        let mut text = String::new();
-        time.format(&self.format).write_to(&mut text)?;
-        Ok(text)
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,7 +120,7 @@ impl Runtime {
                 next_id: 0,
             };
             worker.dispatch(Job::Reload);
-            for job in queue {
+            while let Some(job) = worker.next_job(&queue) {
                 worker.dispatch(job);
             }
         });
@@ -167,6 +160,36 @@ struct Worker {
 }
 
 impl Worker {
+    // Only the active provider runs, once per client regardless of redraws or pane count.
+    fn next_job(&mut self, queue: &Receiver<Job>) -> Option<Job> {
+        while let Some((owner, plugin)) = self.instances.status_provider()
+            && let Some(next) = plugin.next_status()
+        {
+            let wait = next.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                match queue.recv_timeout(wait) {
+                    Ok(job) => return Some(job),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+            match plugin.refresh_status() {
+                Ok(None) => {}
+                Ok(Some(status)) => {
+                    // Send just the new text and placement, without rebuilding all bindings.
+                    self.tx.send(Reply::Status(status)).ok()?;
+                }
+                Err(err) => {
+                    self.info
+                        .diagnostics
+                        .push(plain(&format!("{owner} status_right: {err:#}")));
+                    self.announce();
+                }
+            }
+        }
+        queue.recv().ok()
+    }
+
     fn dispatch(&mut self, job: Job) {
         let route = match &job {
             Job::Invoke(r, _) | Job::Key(r, _) | Job::Filter(r, _, _) => Some(*r),

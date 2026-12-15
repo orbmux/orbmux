@@ -131,6 +131,7 @@ pub(super) struct Pane {
     id: u64,
     revision: u64,
     registry: Rc<Registry>,
+    status_right: Option<Rc<StatusRight>>,
     line: Option<String>,
     manager: Option<ManagerView>,
     panel: Option<Panel>,
@@ -181,7 +182,7 @@ impl Pane {
         self.manager.is_some() || self.panel().is_some()
     }
     pub fn status_right(&self) -> Option<&StatusRight> {
-        self.registry.status_right.as_ref()
+        self.status_right.as_deref()
     }
     pub fn needs_list(&self) -> bool {
         self.panel.is_some() || self.registry.needs_threads
@@ -315,6 +316,7 @@ pub(super) struct Client {
     runtime: Option<Runtime>,
     clean: bool,
     registry: Rc<Registry>,
+    status_right: Option<Rc<StatusRight>>,
     tracker: Tracker,
     work: Vec<Work>,
     request: u64,
@@ -337,6 +339,7 @@ impl Client {
             runtime,
             clean,
             registry: Rc::default(),
+            status_right: None,
             tracker: Tracker::default(),
             work: vec![],
             request: 0,
@@ -470,8 +473,9 @@ impl Client {
         }
     }
 
-    fn registration(&mut self, panes: &mut Panes, info: Registry) {
+    fn registration(&mut self, panes: &mut Panes, mut info: Registry) {
         let reload = self.registry.generation > 0 && info.generation != self.registry.generation;
+        self.status_right = info.status_right.take().map(Rc::new);
         self.registry = Rc::new(info);
         if reload {
             self.tracker = Tracker::default();
@@ -517,17 +521,19 @@ impl Client {
             return;
         };
         for reply in runtime.poll() {
-            let route = match &reply {
-                Reply::Registry(_) => {
-                    if let Reply::Registry(info) = reply {
-                        self.registration(panes, info);
-                    }
+            let route = match reply {
+                Reply::Registry(info) => {
+                    self.registration(panes, info);
+                    continue;
+                }
+                Reply::Status(status) => {
+                    self.status_right = Some(Rc::new(status));
                     continue;
                 }
                 Reply::Error(None, _) => panes.active().plug.route(),
                 Reply::Error(Some(route), _)
                 | Reply::Open(route, ..)
-                | Reply::Filtered(route, ..) => *route,
+                | Reply::Filtered(route, ..) => route,
             };
             let app = panes
                 .items
@@ -571,6 +577,7 @@ impl Client {
             let app = &mut pane.app;
             let state = &mut app.plug;
             state.registry = self.registry.clone();
+            state.status_right = self.status_right.clone();
             state.newer = self.newer;
             if let Some(view) = &mut state.manager {
                 view.newer = self.newer;
