@@ -219,7 +219,9 @@ Use the returned execution host and thread ID with `--thread devbox/ID` to open,
 
 ## Archive and restore a thread
 
-In a thread list, press `a` to archive the selected thread. Press `A` (Shift+a) to switch between active and archived threads in that view. In the archive, press `Enter` to read a thread or `r` to restore it. To find a thread inside an archived session, open that session first, then press `A`.
+In Orbmux, press `prefix d` to archive the open thread or the selected thread in a list. The default `prefix a` switches back to tmux. In a thread list, plain `a` also archives the selection.
+
+Press `A` (Shift+a) to switch between active and archived threads in the list. In the archive, press `Enter` to read a thread or `r` to restore it. To find a thread inside an archived session, open that session first, then press `A`.
 
 In a reader, press `F6` outside the composer to archive or restore the current thread. Archiving from a dedicated tmux tab closes that reader. Archiving preserves the thread’s history and saved prompt, leaves the session and other threads alone, and lets running work continue.
 
@@ -232,7 +234,7 @@ orbmux -c orb.json --thread buildbox/t1 restore-thread
 
 ## Archive and restore a session
 
-Press `s` in the dashboard to open **Sessions**. Select a session by name and owning orb, then press `a` to archive it. Press `Tab` to switch between **Active** and **Archived**. In either list, `Enter` opens the member threads and their current statuses. Press `r` in Archived to restore the session. The Active list opens with that session selected.
+Press `s` in the dashboard to open **Sessions**. Select a session by name and owning orb, then press `prefix d` or plain `a` to archive it. Plain `d` opens the deletion prompt. Press `Tab` to switch between **Active** and **Archived**. In either list, `Enter` opens the member threads and their current statuses. Press `r` in Archived to restore the session. The Active list opens with that session selected.
 
 The session owner saves the change. Parent dashboards pick it up on refresh, and execution-host panels keep showing their running threads. The same tmux windows and providers stay open throughout. From the CLI, use the stable session address for either action.
 
