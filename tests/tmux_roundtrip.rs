@@ -60,6 +60,7 @@ fn remapped_keys_native_chooser_and_two_clients_returning_from_the_same_thread()
 
     first.keys(&["C-a", "T"]);
     first.shows("[0] Catalog Alpha");
+    first.shows(concat!("Orbmux v", env!("CARGO_PKG_VERSION")));
     first.keys(&["Down", "0"]);
     first.shows("Session Catalog Alpha on devbox");
     first.keys(&["Enter"]);
