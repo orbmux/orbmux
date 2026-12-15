@@ -35,6 +35,114 @@ fn registry(runtime: &Runtime) -> Registry {
 }
 
 #[test]
+fn status_provider_updates_without_thread_events() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let script = roots.config.join("plugin/status.lua");
+    fs::write(
+        &script,
+        r#"
+        local n = 0
+        orb.ui.status_right({
+            position = "top", interval_ms = 250,
+            render = function()
+                n = n + 1
+                if n == 1 then return "100% ready" end
+                if n == 2 then return "updated" end
+                return "bad\noutput"
+            end,
+        })"#,
+    )?;
+    let rt = Runtime::start(roots.clone(), false);
+    let info = registry(&rt);
+    assert!(
+        info.diagnostics.is_empty() && !info.needs_threads,
+        "{info:?}"
+    );
+    let status = info.status_right.unwrap();
+    assert!(status.top);
+    assert_eq!(status.text, "100% ready");
+    assert!(matches!(receive(&rt), Reply::Status(status) if status.text == "updated"));
+    let failed = registry(&rt);
+    assert!(failed.status_right.is_none());
+    assert!(
+        failed
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("status.lua") && d.contains("single-line"))
+    );
+    assert!(
+        registry(&Runtime::start(roots, true))
+            .status_right
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn status_errors_preserve_the_last_working_plugin() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let script = roots.config.join("plugin/status.lua");
+    fs::write(
+        &script,
+        r#"orb.ui.status_right({ render = function() return "working" end })"#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(!registry(&rt).status_right.unwrap().top);
+    for options in [
+        r#"render = "wrong type""#,
+        r#"render = function() return nil end"#,
+        r#"render = function() return " " end"#,
+        r#"render = function() return "\027[2J" end"#,
+        r#"render = function() return string.rep("a", 129) end"#,
+        r#"render = function() return "ok" end, position = "middle""#,
+        r#"render = function() return "ok" end, interval_ms = 0"#,
+        r#"render = function() while true do end end"#,
+    ] {
+        fs::write(&script, format!("orb.ui.status_right({{{options}}})"))?;
+        rt.submit(Job::Reload)?;
+        let info = registry(&rt);
+        assert!(
+            info.diagnostics.iter().any(|d| d.contains("status.lua")),
+            "{info:?}"
+        );
+        assert_eq!(info.status_right.unwrap().text, "working");
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_first_status_provider_refreshes_until_removed() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let first = roots.config.join("plugin/a.lua");
+    fs::write(
+        &first,
+        r#"orb.ui.status_right({ render = function() return "first" end })"#,
+    )?;
+    fs::write(
+        roots.config.join("plugin/b.lua"),
+        r#"
+        local n = 0
+        orb.ui.status_right({ interval_ms = 250, render = function()
+            n = n + 1
+            return "second " .. n
+        end })"#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    let info = registry(&rt);
+    assert_eq!(info.status_right.unwrap().text, "first");
+    assert!(
+        info.diagnostics
+            .iter()
+            .any(|d| d.contains("status_right already registered"))
+    );
+    fs::remove_file(first)?;
+    rt.submit(Job::Reload)?;
+    assert_eq!(registry(&rt).status_right.unwrap().text, "second 1");
+    assert!(matches!(receive(&rt), Reply::Status(status) if status.text == "second 2"));
+    Ok(())
+}
+
+#[test]
 fn personal_reload() -> Result<()> {
     let (_home, roots) = fixture()?;
     let script = roots.config.join("plugin/waiting.lua");
@@ -118,7 +226,15 @@ fn restricted_and_bounded() -> Result<()> {
     fs::write(roots.config.join("plugin/bytecode.lua"), b"\x1bLua")?;
     let rt = Runtime::start(roots.clone(), false);
     let info = registry(&rt);
-    for failure in ["bytecode", "paths", "symlink", "ambiguous", "loop", "large"] {
+    for failure in [
+        "oversize_date",
+        "bytecode",
+        "paths",
+        "symlink",
+        "ambiguous",
+        "loop",
+        "large",
+    ] {
         assert!(
             info.diagnostics
                 .iter()

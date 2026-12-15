@@ -17,6 +17,91 @@ fn personal(orb: &Orb, script: &str) {
 }
 
 #[test]
+fn plugin_status_updates_in_the_dashboard_and_reader_and_unloads() {
+    let mut orb = Orb::new();
+    orb.start();
+    let script = plug::config(&orb.dir).join("plugin/status.lua");
+    fs::write(
+        &script,
+        r#"
+        local ready = false
+        orb.ui.status_right({
+            position = "top", interval_ms = 250,
+            render = function()
+                if ready then return "100% ready" end
+                ready = true
+                return "starting"
+            end,
+        })"#,
+    )
+    .unwrap();
+    let tm = plug::client(&orb, &orb.dir);
+    // A normal tmux pane already has a status line.
+    let nested = tm.dashboard(&orb, &[]);
+    tm.shows(&nested, "[0] default");
+    tm.command(&nested, "Plug");
+    tm.shows(&nested, "status.lua");
+    assert!(!tm.capture(&nested).contains("orbmux*"));
+
+    // Use tmux as a terminal for the standalone client.
+    let pane = tm.run(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "env",
+        "-u",
+        "TMUX",
+        "-u",
+        "TMUX_PANE",
+        env!("CARGO_BIN_EXE_orbmux"),
+        "-c",
+        orb.config.to_str().unwrap(),
+        "dashboard",
+    ]);
+    let check_status = || {
+        tm.shows(&pane, "devbox  100% ready");
+        let frame = tm.capture(&pane);
+        assert!(
+            frame
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("devbox  100% ready"),
+            "{frame}"
+        );
+    };
+    check_status();
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Write a prompt");
+    check_status();
+    tm.keys(&pane, &["i", "draft"]);
+    tm.shows(&pane, "› draft");
+    let row: usize = tm
+        .run(&["display-message", "-t", &pane, "-p", "#{cursor_y}"])
+        .parse()
+        .unwrap();
+    assert!(
+        tm.capture(&pane)
+            .lines()
+            .nth(row)
+            .unwrap()
+            .ends_with("› draft")
+    );
+    tm.keys(&pane, &["F5"]);
+    fs::remove_file(script).unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    assert!(
+        tm.capture(&pane)
+            .lines()
+            .last()
+            .unwrap()
+            .ends_with("devbox")
+    );
+}
+
+#[test]
 fn waiting_in_a_split() {
     let mut orb = hosts::orb("laptop", &[]);
     let mut dev = hosts::orb("devbox", &["laptop"]);
