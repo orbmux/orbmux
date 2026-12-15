@@ -1,6 +1,6 @@
 use super::layout::{
-    NUMBER_LABEL_WIDTH, Theme, choice, clip, fields, highlight, muted, numbered_label, padded,
-    paint, shortcuts, wrap,
+    NUMBER_LABEL_WIDTH, Theme, choice, clip, edges, fields, highlight, muted, numbered_label,
+    padded, paint, shortcuts, wrap,
 };
 use super::terminal;
 use crate::{
@@ -134,12 +134,27 @@ impl Sessions {
     ) -> Vec<String> {
         let (w, h) = size;
         let group = if self.archived { "Archived" } else { "Active" };
+        let version = [
+            crate::CLIENT_LABEL,
+            concat!("Orbmux v", env!("CARGO_PKG_VERSION")),
+            concat!("v", env!("CARGO_PKG_VERSION")),
+        ]
+        .into_iter()
+        .find(|label| label.width() <= w / 2)
+        .unwrap_or_default();
+        let scope = format!("{host} and children");
+        let left = if scope.width() + version.width() + 1 <= w {
+            &scope
+        } else {
+            host
+        };
+        let (scope, gap, version) = edges(left, version, w);
         let mut lines = vec![
             paint(
                 &clip(&format!("{group} sessions"), w),
                 theme.active_label.bold(),
             ),
-            muted(&clip(&format!("{host} and children"), w)),
+            muted(&format!("{scope}{gap}{version}")),
             String::new(),
         ];
         let archive = terminal::archive_hint(settings);

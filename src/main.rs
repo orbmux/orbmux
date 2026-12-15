@@ -45,8 +45,10 @@ use provider::{Decision, RequestReply};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+const CLIENT_LABEL: &str = concat!("Orbmux v", env!("ORBMUX_VERSION"));
+
 #[derive(Parser)]
-#[command(about = "Manage agent threads on their execution orb", version)]
+#[command(about = "Manage agent threads on their execution orb", version = env!("ORBMUX_VERSION"))]
 struct Cli {
     /// Start a dashboard without loading client Lua or plugins.
     #[arg(long, global = true)]
