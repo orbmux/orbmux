@@ -31,8 +31,9 @@
 ---@field filter fun(thread: OrbThread): boolean
 
 ---@class OrbStatusRight
----@field format string Single-line local time format, e.g. "%H:%M" (up to 128 bytes).
+---@field render fun(): string Return one line of plain text, up to 128 bytes.
 ---@field position? "top"|"bottom" Position of the status line. Defaults to "bottom".
+---@field interval_ms? integer Refresh every 250–86400000 ms. Omit to render once.
 
 ---@class Orb
 ---@field api_version integer The supported major version, currently 1.
