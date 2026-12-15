@@ -120,7 +120,6 @@ Add [the LuaLS definitions](lua/orb.lua) to your editor’s Lua workspace librar
 | `orb.command(name, callback, { desc = "…" })` | Register a command. Start with an ASCII letter, then use letters, digits or underscores. `Plug` is reserved. The description is optional. |
 | `orb.keymap.set(lhs, rhs, { desc = "…" })` | Map a chord such as `<prefix>W` to `<cmd>Waiting<cr>` or a function. |
 | `orb.on(event, callback)` | Listen for `DashboardEnter`, `ThreadEnter` or `ThreadStatusChanged`. The two thread events supply a summary. |
-| `orb.ui.status_right({ render = callback, position = "top" })` | Display the text returned by a Lua function after the host name. The first plugin to register wins. |
 | `orb.ui.threads({ title = "…", filter = function(thread) … end })` | From a command or mapping, open a live panel. Return true from the filter to include a thread. Background callbacks cannot take focus. |
 
 A summary includes `execution_host`, `thread_id`, `session_host`, `session_id`, `thread_name`, `session_name`, `provider`, `status`, the pending request kind in `pending_request`, and `online`. Identify a thread by both execution host and thread ID. Message bodies, drafts, question text and credentials stay private.
@@ -128,28 +127,6 @@ A summary includes `execution_host`, `thread_id`, `session_host`, `session_id`, 
 A panel sees the active threads visible in its invoking pane. Events span the union of visible panes in this client. The first snapshot establishes a baseline. Each observed status change produces one event even when two panes show the thread. Transitions while disconnected can be missed. Plugins share state across panes and can remember previously seen information after a workspace switch.
 
 Approve only code you trust. Each plugin has a restricted Lua state with a 16 MiB memory limit and a 100 ms execution budget. Source-only loading excludes bytecode and native modules. File, process, network and debug APIs are unavailable. The limited standard library also omits protected calls, coroutines and Lua pattern matching. These limits provide no OS-level isolation. Use ordinary files in Git repositories and avoid symlinks, submodules and build steps.
-
-## Add a status item
-
-Return a single line of plain text from `render`. For example, this script counts the status changes the client has observed.
-
-```lua
-local changes = 0
-orb.on("ThreadStatusChanged", function()
-  changes = changes + 1
-end)
-orb.ui.status_right({
-  position = "top",
-  interval_ms = 1000,
-  render = function() return "Changes " .. changes end,
-})
-```
-
-Plug calls `render` once after setup. To refresh it, set `interval_ms` from 250 to 86,400,000 milliseconds. The callback runs on the plugin worker once per client and shares its result across panes. Return 1–128 bytes of nonblank UTF-8 text without control characters. An invalid first result fails the load. A later error disables the item until reload and appears in `:Plug health`.
-
-The status line defaults to `"bottom"`. Orbmux hides the item if it cannot fit in the right half of the pane. Inside a regular tmux pane, tmux draws its own status line.
-
-Plugins can also use Lua’s `os.date(format)` with the current client time and a format of up to 128 bytes. The rest of `os` is unavailable. The config interpreter has no `os` table.
 
 ## Manage versions and recover
 

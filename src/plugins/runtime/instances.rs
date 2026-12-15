@@ -87,7 +87,6 @@ fn approved_root(
 pub(super) struct Instances {
     pub entries: BTreeMap<String, Instance>,
     order: usize,
-    status_owner: Option<String>,
 }
 
 impl Instances {
@@ -213,19 +212,11 @@ impl Instances {
         }
     }
 
-    pub fn status_provider(&mut self) -> Option<(&str, &mut Plugin)> {
-        let name = self.status_owner.as_deref()?;
-        Some((name, self.entries.get_mut(name)?.plugin.as_mut()?))
-    }
-
-    pub fn bindings(&mut self, info: &mut Registry) {
+    pub fn bindings(&self, info: &mut Registry) {
         info.loaded.clear();
         info.deferred.clear();
         info.commands.clear();
         info.keys.clear();
-        info.status_right = None;
-        self.status_owner = None;
-        info.needs_threads = false;
         let mut active = vec![];
         // Reserve declarations before adding callbacks in first-loaded order.
         for n in &info.graph.nodes {
@@ -233,7 +224,6 @@ impl Instances {
                 continue;
             };
             let node = &entry.node;
-            info.needs_threads |= !node.event.is_empty();
             for command in &node.cmd {
                 bind(
                     &mut info.commands,
@@ -261,19 +251,6 @@ impl Instances {
         }
         active.sort_by_key(|(_, p)| p.order);
         for (node, p) in active {
-            info.needs_threads |= !p.registrations.events.is_empty();
-            if let Some(status) = p.status_right() {
-                if info.status_right.is_none() {
-                    self.status_owner = Some(node.name.clone());
-                    info.status_right = Some(status.clone());
-                } else {
-                    let conflict =
-                        plain(&format!("{}: status_right already registered", node.name));
-                    if !info.diagnostics.contains(&conflict) {
-                        info.diagnostics.push(conflict);
-                    }
-                }
-            }
             for (name, (_, desc)) in &p.registrations.commands {
                 bind(
                     &mut info.commands,
@@ -287,8 +264,6 @@ impl Instances {
                 bind(&mut info.keys, &mut info.diagnostics, key, &node.name, desc);
             }
         }
-        // Status providers alone do not need thread snapshots.
-        info.needs_threads |= !info.commands.is_empty() || !info.keys.is_empty();
     }
 }
 

@@ -64,10 +64,6 @@ fn preview_does_not_run_code() {
         install.contains("confirm") && install.contains(&id),
         "{install}"
     );
-    assert!(
-        install.contains("status line") && install.contains("local time"),
-        "{install}"
-    );
     assert!(!install.contains('\x1b'));
     for path in [
         "config/orbmux/plug-lock.json",

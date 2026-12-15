@@ -30,11 +30,6 @@
 ---@field title string
 ---@field filter fun(thread: OrbThread): boolean
 
----@class OrbStatusRight
----@field render fun(): string Return one line of plain text, up to 128 bytes.
----@field position? "top"|"bottom" Position of the status line. Defaults to "bottom".
----@field interval_ms? integer Refresh every 250–86400000 ms. Omit to render once.
-
 ---@class Orb
 ---@field api_version integer The supported major version, currently 1.
 orb = { keymap = {}, ui = {} }
@@ -56,10 +51,6 @@ function orb.keymap.set(lhs, rhs, options) end
 ---@param event "ThreadEnter"|"ThreadStatusChanged"
 ---@param callback fun(thread: OrbThread)
 function orb.on(event, callback) end
-
----Register a right-aligned status item during plugin loading or setup.
----@param options OrbStatusRight
-function orb.ui.status_right(options) end
 
 ---Open a live panel in the invoking pane from a command or key callback.
 ---@param panel OrbThreadPanel
