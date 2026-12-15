@@ -1106,14 +1106,8 @@ impl Dashboard {
         };
         if self.list_mode == ListMode::Sessions {
             return (
-                self.sessions.frame(
-                    host,
-                    &self.rows,
-                    self.settings.base_index,
-                    (w, h),
-                    theme,
-                    offline,
-                ),
+                self.sessions
+                    .frame(host, &self.rows, &self.settings, (w, h), theme, offline),
                 None,
             );
         }
@@ -1183,14 +1177,11 @@ impl Dashboard {
         let mut hints = Vec::new();
         if !self.rows.is_empty() {
             hints.push("digit / Enter open".into());
-            hints.push(
-                if self.archived_threads {
-                    "r restore"
-                } else {
-                    "a archive"
-                }
-                .into(),
-            );
+            hints.push(if self.archived_threads {
+                "r restore".into()
+            } else {
+                terminal::archive_hint(&self.settings).unwrap_or_else(|| "a archive".into())
+            });
         }
         hints.push(
             if self.archived_threads {
@@ -1446,11 +1437,22 @@ impl Dashboard {
                 "{} open numbered row or switch threads",
                 b.sequence("digit")
             ));
-            if self.focused_thread().is_some() {
+            if let Some(thread) = self.focused_thread() {
                 keys.push(format!("{} rename thread", b.sequence(",")));
+                if !thread.archived
+                    && let Some(hint) = terminal::archive_hint(b)
+                {
+                    keys.push(format!("{hint} thread"));
+                }
                 if matches!(self.screen, Screen::Thread(_)) {
                     keys.push(b.sequence("show threads in this session"));
                 }
+            } else if matches!(self.screen, Screen::List)
+                && self.list_mode == ListMode::Sessions
+                && !self.sessions.archived
+                && let Some(hint) = terminal::archive_hint(b)
+            {
+                keys.push(format!("{hint} session"));
             }
         }
         if let Screen::Thread(r) = &self.screen {
@@ -1974,11 +1976,14 @@ impl Dashboard {
             self.help = true;
             return Ok(false);
         }
-        if matches!(self.screen, Screen::List)
-            && let Some(index) = terminal::list_index(key, self.settings.base_index)
-        {
-            self.open_index(api, config, index).await?;
-            return Ok(false);
+        if matches!(self.screen, Screen::List) {
+            if let Some(index) = terminal::list_index(key, self.settings.base_index) {
+                self.open_index(api, config, index).await?;
+                return Ok(false);
+            }
+            if let Key::Char(c @ ('a' | 'r')) = key.code {
+                return self.change_archive(api, config, c == 'a').await;
+            }
         }
         if matches!(self.screen, Screen::List) && self.list_mode == ListMode::Sessions {
             match key.code {
@@ -1988,12 +1993,6 @@ impl Dashboard {
                 Key::Tab => {
                     self.sessions.archived = !self.sessions.archived;
                     self.sessions.reconcile();
-                }
-                Key::Char('a') if !self.sessions.archived => {
-                    self.change_archive(api, config, true).await?
-                }
-                Key::Char('r') if self.sessions.archived => {
-                    self.change_archive(api, config, false).await?
                 }
                 Key::Char('d') if self.sessions.current().is_some() => {
                     self.screen = Screen::Delete(
@@ -2039,21 +2038,6 @@ impl Dashboard {
                     self.archived_threads = !self.archived_threads;
                     self.scroll = 0;
                     self.refresh(api, config).await?;
-                }
-                Key::Char('a' | 'r') => {
-                    if let Some(i) = self.selected_index() {
-                        let row = &self.rows[i];
-                        let archived = key.code == Key::Char('a');
-                        if archived != row.archived {
-                            api::body(
-                                api.control(Control::ArchiveThread { archived })
-                                    .query(&thread_target(row)),
-                            )
-                            .await?;
-                            self.archived_threads = false;
-                            self.refresh(api, config).await?;
-                        }
-                    }
                 }
                 Key::Char('p') if self.selected_index().is_some() => {
                     self.screen = Screen::Pairs(
@@ -2118,19 +2102,7 @@ impl Dashboard {
                     }
                     Key::F(6) if reader.view.draft.is_none() => {
                         let archived = !s.archived;
-                        reader
-                            .command(api, Control::ArchiveThread { archived })
-                            .await?;
-                        if self.native_reader.is_some() {
-                            if archived {
-                                return Ok(true);
-                            }
-                        } else {
-                            self.remember_reader();
-                            self.screen = Screen::List;
-                            self.archived_threads = false;
-                        }
-                        self.refresh(api, config).await?;
+                        return self.change_archive(api, config, archived).await;
                     }
                     Key::Esc | Key::Backspace => {
                         if key.code == Key::Esc
@@ -2231,8 +2203,16 @@ impl Dashboard {
         api: &Api<'_>,
         config: &Config,
         archived: bool,
-    ) -> Result<()> {
-        if let Some(session) = self.sessions.current() {
+    ) -> Result<bool> {
+        if self.help || self.plug.overlay() {
+            return Ok(false);
+        }
+        self.notice.clear();
+        self.sessions.feedback = None;
+        if matches!(self.screen, Screen::List) && self.list_mode == ListMode::Sessions {
+            let Some(session) = self.sessions.current().filter(|s| s.archived != archived) else {
+                return Ok(false);
+            };
             let updated: Session = api::json(api.set_archived(session.key(), archived)).await?;
             let verb = if archived { "Archived" } else { "Restored" };
             self.sessions.archived = false;
@@ -2240,9 +2220,26 @@ impl Dashboard {
                 "{verb} {} / {}.",
                 updated.session_host, updated.session_name
             ));
-            self.refresh(api, config).await?;
+        } else if let Some(thread) = self.focused_thread().filter(|t| t.archived != archived) {
+            api::body(
+                api.control(Control::ArchiveThread { archived })
+                    .query(&thread_target(thread)),
+            )
+            .await?;
+            if self.native_reader.is_some() {
+                if archived {
+                    return Ok(true);
+                }
+            } else {
+                self.remember_reader();
+                self.screen = Screen::List;
+                self.archived_threads = false;
+            }
+        } else {
+            return Ok(false);
         }
-        Ok(())
+        self.refresh(api, config).await?;
+        Ok(false)
     }
 }
 
@@ -2521,6 +2518,11 @@ pub async fn run_view(
                             }
                         }
                         Shortcut::RenameThread => app.rename_thread(),
+                        Shortcut::Archive => {
+                            if let Err(e) = app.change_archive(api, config, true).await {
+                                app.notice = e.to_string();
+                            }
+                        }
                         Shortcut::Sessions => {
                             app.show_sessions();
                             next = Instant::now();

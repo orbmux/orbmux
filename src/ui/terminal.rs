@@ -150,6 +150,7 @@ pub enum Shortcut {
     Toggle,
     NewThread,
     RenameThread,
+    Archive,
     Workspaces,
     Sessions,
     SelectIndex(usize),
@@ -193,6 +194,8 @@ impl Shortcuts {
                 Shortcut::Sessions
             } else if matches(",") {
                 Shortcut::RenameThread
+            } else if matches("d") {
+                Shortcut::Archive
             } else if (matches!(event.code, KeyCode::Char('%' | '"'))
                 && (mods - KeyModifiers::SHIFT).is_empty())
                 || (multiple
@@ -274,21 +277,28 @@ fn tmux_key(mut key: &str) -> Option<(KeyCode, KeyModifiers)> {
     Some((code, mods))
 }
 
-/// Resolve collisions through the same chord table used for input.
+/// Resolve hints and plugin collisions through the same chord table used for input.
+fn chord(settings: &Settings, c: char) -> Option<Shortcut> {
+    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    (Shortcuts { armed: true }).press(settings, key, true)
+}
+
+pub(super) fn archive_hint(settings: &Settings) -> Option<String> {
+    matches!(chord(settings, 'd'), Some(Shortcut::Archive)).then(|| settings.sequence("d archive"))
+}
+
 pub(crate) fn reserved(settings: &Settings, lhs: &str) -> Option<&'static str> {
     let c = lhs.strip_prefix("<prefix>")?.chars().next()?;
-    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
-    Some(
-        match (Shortcuts { armed: true }).press(settings, key, true)? {
-            Shortcut::Toggle => "switch view",
-            Shortcut::Sessions => "sessions",
-            Shortcut::Workspaces => "workspaces",
-            Shortcut::NewThread => "new thread",
-            Shortcut::RenameThread => "rename thread",
-            Shortcut::SelectIndex(_) => "select index",
-            Shortcut::Prefix => "prefix",
-            Shortcut::Pane(_) => "panes",
-            Shortcut::Unbound => return None,
-        },
-    )
+    Some(match chord(settings, c)? {
+        Shortcut::Toggle => "switch view",
+        Shortcut::Sessions => "sessions",
+        Shortcut::Workspaces => "workspaces",
+        Shortcut::NewThread => "new thread",
+        Shortcut::RenameThread => "rename thread",
+        Shortcut::Archive => "archive",
+        Shortcut::SelectIndex(_) => "select index",
+        Shortcut::Prefix => "prefix",
+        Shortcut::Pane(_) => "panes",
+        Shortcut::Unbound => return None,
+    })
 }

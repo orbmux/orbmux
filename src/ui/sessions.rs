@@ -2,11 +2,13 @@ use super::layout::{
     NUMBER_LABEL_WIDTH, Theme, choice, clip, fields, highlight, muted, numbered_label, padded,
     paint, shortcuts, wrap,
 };
+use super::terminal;
 use crate::{
     api::{self, Api},
     catalog::Session,
     model::ThreadSummary,
     sessions::delete::{Decision, Progress},
+    tmux::handoff::Settings,
 };
 use anyhow::Result;
 use crossterm::event::KeyCode;
@@ -125,7 +127,7 @@ impl Sessions {
         &self,
         host: &str,
         threads: &[ThreadSummary],
-        base_index: usize,
+        settings: &Settings,
         size: (usize, usize),
         theme: Theme,
         offline: impl Fn(&str) -> Option<String>,
@@ -140,13 +142,14 @@ impl Sessions {
             muted(&clip(&format!("{host} and children"), w)),
             String::new(),
         ];
+        let archive = terminal::archive_hint(settings);
         let mut actions = Vec::new();
         if self.current().is_some() {
             actions.extend([
                 if self.archived {
                     "r restore"
                 } else {
-                    "a archive"
+                    archive.as_deref().unwrap_or("a archive")
                 },
                 "d delete",
                 "digit / Enter threads",
@@ -183,7 +186,7 @@ impl Sessions {
         }
         let mut body = Vec::new();
         let mut skip = 0;
-        for ((key, session), number) in self.choices().zip(base_index..) {
+        for ((key, session), number) in self.choices().zip(settings.base_index..) {
             let threads = members
                 .get(&(&session.session_host, &session.session_id))
                 .map_or(&[][..], Vec::as_slice);
