@@ -121,12 +121,49 @@ Add [the LuaLS definitions](lua/orb.lua) to your editor’s Lua workspace librar
 | `orb.keymap.set(lhs, rhs, { desc = "…" })` | Map a chord such as `<prefix>W` to `<cmd>Waiting<cr>` or a function. |
 | `orb.on(event, callback)` | Listen for `DashboardEnter`, `ThreadEnter` or `ThreadStatusChanged`. The two thread events supply a summary. |
 | `orb.ui.threads({ title = "…", filter = function(thread) … end })` | From a command or mapping, open a live panel. Return true from the filter to include a thread. Background callbacks cannot take focus. |
+| `orb.ui.thread_picker({ title = "…", items = function(threads, query) … end })` | Open an editable prompt from a command or mapping. Return matching rows in display order. |
 
 A summary includes `execution_host`, `thread_id`, `session_host`, `session_id`, `thread_name`, `session_name`, `provider`, `status`, the pending request kind in `pending_request`, and `online`. Identify a thread by both execution host and thread ID. Message bodies, drafts, question text and credentials stay private.
 
 A panel sees the active threads visible in its invoking pane. Events span the union of visible panes in this client. The first snapshot establishes a baseline. Each observed status change produces one event even when two panes show the thread. Transitions while disconnected can be missed. Plugins share state across panes and can remember previously seen information after a workspace switch.
 
 Approve only code you trust. Each plugin has a restricted Lua state with a 16 MiB memory limit and a 100 ms execution budget. Source-only loading excludes bytecode and native modules. File, process, network and debug APIs are unavailable. The limited standard library also omits protected calls, coroutines and Lua pattern matching. These limits provide no OS-level isolation. Use ordinary files in Git repositories and avoid symlinks, submodules and build steps.
+
+### Interactive thread pickers
+
+The client edits the prompt, renders results and opens the selected reader. The plugin decides which rows to show, their order, labels, highlights and preview lines. Check `if orb.ui.thread_picker then` when supporting older v1 clients.
+
+This command filters by the start of the thread name.
+
+```lua
+orb.command("ByName", function()
+  orb.ui.thread_picker({
+    title = "Threads by name",
+    prompt = "Name > ",
+    items = function(threads, query)
+      local rows = {}
+      for i, t in ipairs(threads) do
+        if t.thread_name:sub(1, #query) == query then
+          rows[#rows + 1] = {
+            index = i,
+            label = t.thread_name,
+            preview = { t.session_name, t.execution_host, t.status },
+          }
+        end
+      end
+      return rows
+    end,
+  })
+end)
+```
+
+- `title` and `items` are required. The optional `prompt` defaults to `"> "`. Set `query` to prefill the editable text.
+- Orbmux calls `items(threads, query)` on open and when the query or visible summaries change. Rapid edits may be combined. Only the picker receives its prompt text and the extra summary field `workspace_name`, the owning session’s workspace or `""` if unassigned.
+- Return a dense array of rows. Each row needs a string `label` and a unique one-based `index` into that call’s original thread array. Keep indices intact when sorting. The client resolves the selection by host and thread ID and checks visibility again before opening it.
+- Optional `highlights` are one-based Unicode code point positions in the label. For `"東京X"`, `{ 2, 3 }` marks `京X`. Optional `preview` is an array of up to 32 strings. An empty preview shows the thread address.
+- Input and displayed strings are limited to 512 characters with control characters removed. Each returned string must be valid UTF-8 of at most 64 KiB. A row can have up to 4,096 highlight positions. The expanded result is limited to 2 MiB.
+
+Type or paste to edit, use Left, Right, Home, End, Backspace or Delete, and clear with Ctrl-U. All printable characters, including `j`, `k`, `q` and `:`, enter the query. Use ↑/↓ or Ctrl-P/Ctrl-N to select, Enter to open and Esc or Ctrl-C to cancel. From reader navigation mode, Backspace returns to the picker with its query intact.
 
 ## Manage versions and recover
 
