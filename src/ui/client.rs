@@ -1,6 +1,7 @@
 mod command_line;
 mod panes;
 mod plug;
+mod refresh;
 use super::{
     autopilot::{Details as PilotDetails, Panel as PilotPanel},
     commands::{self, Picker as CommandPicker},
@@ -88,6 +89,7 @@ fn session_panel<'a>(row: &'a ThreadSummary, ancestors: &[String]) -> Panel<'a> 
 }
 
 struct Conversation {
+    revision: Option<Uuid>,
     autopilot: PilotDetails,
     summary: ThreadSummary,
     active_turn_id: Option<String>,
@@ -100,6 +102,11 @@ struct Conversation {
     command_context: agent_commands::CommandContext,
     location: String,
     working_directory: Option<PathBuf>,
+}
+
+enum ReaderUpdate {
+    Full(Box<Conversation>, Option<agent_commands::Menu>),
+    Checkout(Option<Checkout>, Option<String>),
 }
 
 impl Conversation {
@@ -130,71 +137,83 @@ impl Conversation {
         !self.saved_draft && !self.autopilot.has_goal() && self.summary.status == Status::Parked
     }
 
+    fn set_location(&mut self, checkout: Option<Checkout>, error: Option<String>) {
+        let directory = &self.command_context.directory;
+        self.working_directory = error.is_none().then(|| directory.clone());
+        self.location = match (checkout, error) {
+            (Some(tree), _) => format!(
+                "{} · {}",
+                tree.branch.as_deref().unwrap_or("detached HEAD"),
+                directory.display()
+            ),
+            (_, Some(error)) => format!("{} · {error}", directory.display()),
+            _ => directory.display().to_string(),
+        };
+    }
+
     async fn load(
         api: &Api<'_>,
         key: &str,
         with_menu: bool,
-    ) -> Result<(Self, Option<agent_commands::Menu>)> {
+        since: Option<Uuid>,
+    ) -> Result<ReaderUpdate> {
         #[derive(serde::Deserialize)]
         struct Snapshot {
-            #[serde(flatten)]
-            state: State,
+            reader_revision: Option<Uuid>,
             summary: ThreadSummary,
             default_provider: Option<Provider>,
             command_menu: Option<agent_commands::Menu>,
             checkout: Option<Checkout>,
             checkout_error: Option<String>,
         }
-        let mut request = api.get("/status").query(&[("thread", key)]);
+        let mut request = api
+            .get("/status")
+            .query(&[("thread", key), ("reader", "true")]);
         if with_menu {
             request = request.query(&[("command_menu", true)]);
+        } else if let Some(revision) = since {
+            request = request.query(&[("since", revision)]);
         }
+        // Read metadata without buffering the flattened event log in serde.
+        // Older daemons omit the revision and always return the full state.
+        let body = api::body(request).await?;
         let Snapshot {
-            state,
+            reader_revision,
             summary,
             default_provider,
             command_menu,
             checkout,
             checkout_error,
-        } = api::json(request).await?;
-        ensure!(
-            state.thread == key && address(&summary) == key,
-            "orb returned a different thread"
-        );
-        let working_directory = checkout_error
-            .is_none()
-            .then(|| state.context.directory.clone());
-        let location = match (checkout, checkout_error) {
-            (Some(tree), _) => format!(
-                "{} · {}",
-                tree.branch.as_deref().unwrap_or("detached HEAD"),
-                tree.root.display()
+        } = serde_json::from_str(&body)?;
+        ensure!(address(&summary) == key, "orb returned a different thread");
+        if !with_menu && since.is_some() && since == reader_revision {
+            return Ok(ReaderUpdate::Checkout(checkout, checkout_error));
+        }
+        let state: State = serde_json::from_str(&body)?;
+        drop(body);
+        ensure!(state.thread == key, "orb returned a different thread");
+        let mut data = Self {
+            revision: reader_revision,
+            command_context: agent_commands::CommandContext::new(
+                &state,
+                default_provider.unwrap_or_default(),
             ),
-            (_, Some(error)) => format!("{} · {error}", state.context.directory.display()),
-            _ => state.context.directory.display().to_string(),
+            autopilot: PilotDetails::from_thread(&state, &summary),
+            summary,
+            questions: crate::catalog::optional_questions(&state)
+                .cloned()
+                .collect(),
+            can_configure: state.can_configure_provider(),
+            active_turn_id: state.active.as_ref().map(|turn| turn.id.clone()),
+            provider_settings: state.provider_settings.clone(),
+            default_provider,
+            saved_draft: state.draft.is_some(),
+            location: String::new(),
+            working_directory: None,
+            entries: live::transcript(state),
         };
-        Ok((
-            Self {
-                command_context: agent_commands::CommandContext::new(
-                    &state,
-                    default_provider.unwrap_or_default(),
-                ),
-                autopilot: PilotDetails::from_thread(&state, &summary),
-                summary,
-                entries: live::transcript(&state),
-                questions: crate::catalog::optional_questions(&state)
-                    .cloned()
-                    .collect(),
-                can_configure: state.can_configure_provider(),
-                active_turn_id: state.active.map(|turn| turn.id),
-                provider_settings: state.provider_settings,
-                default_provider,
-                saved_draft: state.draft.is_some(),
-                location,
-                working_directory,
-            },
-            command_menu,
-        ))
+        data.set_location(checkout, checkout_error);
+        Ok(ReaderUpdate::Full(Box::new(data), command_menu))
     }
 }
 
@@ -204,6 +223,7 @@ struct Reader {
     command_output: Option<commands::Output>,
     key: String,
     data: Conversation,
+    loaded_at: Instant,
     view: ThreadView,
     shown: Option<ThreadFrame>,
     // Capture the request when composing begins, even if a new snapshot arrives.
@@ -331,28 +351,44 @@ impl Reader {
 
     async fn refresh(&mut self, api: &Api<'_>, with_menu: bool) -> Result<()> {
         let started = Instant::now();
-        let (mut next, menu) = Conversation::load(api, &self.key, with_menu).await?;
-        next.focus_question(self.answer_to.as_ref().or(self.selected_question.as_ref()));
-        if self.data.command_context != next.command_context
-            || self.data.working_directory != next.working_directory
-        {
+        let next = Conversation::load(api, &self.key, with_menu, None).await?;
+        self.apply_snapshot(started, next, with_menu);
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, started: Instant, update: ReaderUpdate, with_menu: bool) {
+        self.loaded_at = started;
+        let was_available = self.data.working_directory.is_some();
+        let (context_changed, menu) = match update {
+            ReaderUpdate::Checkout(checkout, error) => {
+                self.data.set_location(checkout, error);
+                (false, None)
+            }
+            ReaderUpdate::Full(mut next, menu) => {
+                next.focus_question(self.answer_to.as_ref().or(self.selected_question.as_ref()));
+                if next.summary.pending_request.is_some()
+                    && next.summary.pending_request != self.data.summary.pending_request
+                {
+                    self.view.request_arrived();
+                }
+                let changed = self.data.command_context != next.command_context;
+                self.shown = None;
+                self.data = *next;
+                self.view.first_prompt &= self.data.needs_first_prompt();
+                (changed, menu)
+            }
+        };
+        if context_changed || was_available != self.data.working_directory.is_some() {
             let menu = menu.or_else(|| {
                 (!with_menu).then(|| {
-                    next.command_context
-                        .builtins(next.working_directory.is_some())
+                    self.data
+                        .command_context
+                        .builtins(self.data.working_directory.is_some())
                 })
             });
             self.commands = CommandPicker::new(menu, started);
             self.view.selecting_command = false;
         }
-        if next.summary.pending_request.is_some()
-            && next.summary.pending_request != self.data.summary.pending_request
-        {
-            self.view.request_arrived();
-        }
-        self.data = next;
-        self.view.first_prompt &= self.data.needs_first_prompt();
-        Ok(())
     }
 
     fn pilot_key(&self, key: char) -> char {
@@ -431,13 +467,13 @@ impl Reader {
                     .rows(text, w - 2 * margin, h.saturating_sub(5).min(5), theme)
             })
             .unwrap_or_default();
-        let mut frame = self.view.render(
+        let mut frame = self.view.render_cached(
             &self.data.summary,
             &self.data.entries,
-            w,
-            h - suggestions.len(),
+            (w, h - suggestions.len()),
             theme,
             &keys,
+            self.shown.take(),
         );
         let mut lines = std::mem::take(&mut frame.lines);
         let cursor = frame.cursor;
@@ -701,6 +737,7 @@ impl ReaderPrefix {
 
 struct Dashboard {
     plug: plug::Pane,
+    pending: Option<refresh::Pending>,
     screen: Screen,
     reader_views: HashMap<String, (ThreadView, Option<PendingRequest>)>,
     starting_directory: PathBuf,
@@ -735,6 +772,7 @@ impl Dashboard {
     ) -> Self {
         Self {
             plug: plug::Pane::new(),
+            pending: None,
             has_tmux_target: attached,
             can_quit: !attached,
             own_status_line: attached || std::env::var_os("TMUX").is_none(),
@@ -851,6 +889,7 @@ impl Dashboard {
     }
 
     async fn refresh(&mut self, api: &Api<'_>, config: &Config) -> Result<()> {
+        self.pending = None;
         match &mut self.screen {
             Screen::List
             | Screen::New {
@@ -874,8 +913,16 @@ impl Dashboard {
     }
 
     async fn refresh_list(&mut self, api: &Api<'_>, config: &Config, mode: ListMode) -> Result<()> {
-        let panels: Vec<HostPanel> = api::json(api.get("/hosts")).await?;
-        let local: Vec<Session> = api::json(api.get("/sessions")).await?;
+        self.pending = None;
+        self.apply_list(config, mode, refresh::List::load(api).await?)
+    }
+
+    fn apply_list(
+        &mut self,
+        config: &Config,
+        mode: ListMode,
+        refresh::List { panels, local }: refresh::List,
+    ) -> Result<()> {
         let mut rows = Vec::new();
         self.hosts.clear();
         self.sessions.records.clear();
@@ -1013,8 +1060,12 @@ impl Dashboard {
         if matches!(&self.screen, Screen::Thread(reader) if reader.key == key) {
             return Ok(());
         }
+        self.pending = None;
         let started = Instant::now();
-        let (mut data, menu) = Conversation::load(api, &key, true).await?;
+        let ReaderUpdate::Full(mut data, menu) = Conversation::load(api, &key, true, None).await?
+        else {
+            anyhow::bail!("missing initial reader snapshot");
+        };
         self.remember_reader();
         self.selected.clone_from(&key);
         self.current_thread.clone_from(&key);
@@ -1031,7 +1082,8 @@ impl Dashboard {
         }
         self.screen = Screen::Thread(Box::new(Reader {
             key,
-            data,
+            data: *data,
+            loaded_at: started,
             view,
             shown: None,
             pilot_panel: PilotPanel::Closed,
@@ -2394,14 +2446,13 @@ pub async fn run_view(
             reader_prefix.show_list(panes.active(), api, config).await;
             next = Instant::now() + REFRESH;
         }
-        if Instant::now() >= next {
-            for pane in &mut panes.items {
-                let app = &mut pane.app;
-                app.connection_error = match app.refresh(api, config).await {
-                    Ok(()) => String::new(),
-                    Err(e) => format!("Disconnected · {e}"),
-                };
-            }
+        let due = Instant::now() >= next;
+        let mut refreshing = false;
+        for pane in &mut panes.items {
+            pane.app.poll_refresh(api, config, due).await;
+            refreshing |= pane.app.pending.is_some();
+        }
+        if due {
             next = Instant::now() + REFRESH;
         }
         plugins.poll(&mut panes);
@@ -2420,7 +2471,8 @@ pub async fn run_view(
         let mut poll_for = next
             .saturating_duration_since(Instant::now())
             .min(plug_poll);
-        if matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
+        if refreshing
+            || matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
         {
             poll_for = poll_for.min(Duration::from_millis(40));
         }

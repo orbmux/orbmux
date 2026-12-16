@@ -9,11 +9,13 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use journal::{Change, Journal};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufWriter, ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+use uuid::Uuid;
 
 pub struct Store {
     pub data: Catalog,
@@ -21,6 +23,7 @@ pub struct Store {
     directory: File,
     journal: Journal,
     lock: File,
+    reader_revisions: HashMap<String, Uuid>,
     task_updates: tokio::sync::broadcast::Sender<Task>,
 }
 
@@ -56,6 +59,7 @@ impl Store {
             directory,
             journal,
             lock,
+            reader_revisions: HashMap::new(),
             task_updates: tokio::sync::broadcast::channel(128).0,
         };
         if changed {
@@ -70,6 +74,16 @@ impl Store {
         Ok(store)
     }
 
+    // Scoped to one thread and one daemon lifetime. Only readers that have
+    // requested a snapshot need a token, and a restart always forces a reload.
+    pub fn reader_revision(&mut self, key: &str) -> Result<Uuid> {
+        let thread = self.data.thread(key)?;
+        Ok(*self
+            .reader_revisions
+            .entry(thread.thread.clone())
+            .or_insert_with(Uuid::new_v4))
+    }
+
     // Commit each change before acknowledging it or exposing it to another task.
     pub fn edit<T>(&mut self, change: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         let mut next = self.data.clone();
@@ -77,6 +91,7 @@ impl Store {
         self.journal
             .checkpoint(&self.path, &self.directory, &mut next)?;
         self.data = next;
+        self.reader_revisions.clear();
         Ok(result)
     }
 
@@ -191,6 +206,7 @@ impl Store {
     }
 
     fn thread_changed(&mut self, key: &str, before: Option<Task>) {
+        self.reader_revisions.remove(key);
         if let Some(task) = self.watched_task(key)
             && before.as_ref() != Some(&task)
         {
@@ -284,6 +300,30 @@ mod tests {
             None,
         )?;
         Ok(store)
+    }
+
+    #[test]
+    fn reader_revisions_follow_committed_stream_and_catalog_changes() -> Result<()> {
+        let config = fixture()?;
+        let mut store = streaming_store(&config)?;
+        let key = &config.thread;
+        let initial = store.reader_revision(key)?;
+        let delta = || ProviderEvent::TextDelta {
+            text: "more".into(),
+        };
+        assert!(store.progress(key, "wrong", delta(), None).is_err());
+        assert_eq!(store.reader_revision(key)?, initial);
+        store.progress(key, "running", delta(), None)?;
+        let streamed = store.reader_revision(key)?;
+        assert_ne!(streamed, initial);
+        store.edit(|catalog| {
+            catalog.thread_mut(key)?.context.thread_name = "New name".into();
+            Ok(())
+        })?;
+        assert_ne!(store.reader_revision(key)?, streamed);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
     }
 
     #[test]

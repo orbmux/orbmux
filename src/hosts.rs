@@ -391,6 +391,18 @@ impl Runtime {
     }
 
     pub async fn host_panels(&self, budget: Duration) -> Result<Vec<HostPanel>, HttpError> {
+        self.collect_panels(budget, true).await
+    }
+
+    pub async fn host_summaries(&self, budget: Duration) -> Result<Vec<HostPanel>, HttpError> {
+        self.collect_panels(budget, false).await
+    }
+
+    async fn collect_panels(
+        &self,
+        budget: Duration,
+        include_refs: bool,
+    ) -> Result<Vec<HostPanel>, HttpError> {
         self.hosts
             .refresh(&self.config, budget, true)
             .await
@@ -417,7 +429,16 @@ impl Runtime {
                         format!("multiple parent links to {}", panel.info.host),
                     ));
                 }
-                panels.push(panel.clone());
+                panels.push(if include_refs {
+                    panel.clone()
+                } else {
+                    HostPanel {
+                        info: panel.info.clone(),
+                        threads: panel.threads.clone(),
+                        sessions: panel.sessions.clone(),
+                        task_refs: BTreeMap::new(),
+                    }
+                });
             }
         }
         let mut threads = self.lock();
@@ -429,11 +450,13 @@ impl Runtime {
             .values()
             .map(crate::catalog::operator_summary)
             .collect();
-        panels[0].task_refs = catalog
-            .threads
-            .iter()
-            .map(|(address, thread)| (address.clone(), thread.status_references()))
-            .collect();
+        if include_refs {
+            panels[0].task_refs = catalog
+                .threads
+                .iter()
+                .map(|(address, thread)| (address.clone(), thread.status_references()))
+                .collect();
+        }
         panels[0].sessions = catalog
             .sessions()
             .filter(|s| s.session_host == owner)
@@ -509,6 +532,8 @@ pub struct HostQuery {
     wait_ms: Option<u64>,
     #[serde(default)]
     online_only: bool,
+    #[serde(default)]
+    summary_only: bool,
 }
 
 pub async fn panels(
@@ -522,7 +547,7 @@ pub async fn panels(
         .map(Duration::from_millis)
         .unwrap_or(DISCOVERY_TIME)
         .min(DISCOVERY_TIME);
-    let mut panels = orb.host_panels(budget).await?;
+    let mut panels = orb.collect_panels(budget, !query.summary_only).await?;
     if query.online_only {
         panels.retain(|p| p.info.online);
     }
@@ -665,11 +690,14 @@ impl Runtime {
 }
 
 #[derive(Deserialize)]
-struct ThreadTarget {
-    thread: Option<String>,
+pub(crate) struct ThreadTarget {
+    pub thread: Option<String>,
     session: Option<String>,
     #[serde(default)]
-    command_menu: bool,
+    pub command_menu: bool,
+    #[serde(default)]
+    pub reader: bool,
+    pub since: Option<Uuid>,
 }
 
 /// Mounted only on addressed operator routes. The execution orb runs its ordinary
@@ -727,6 +755,12 @@ pub async fn route_thread(
         .query(&[("thread", key), ("session", &session)]);
     if reading && target.command_menu {
         forward = forward.query(&[("command_menu", true)]);
+    }
+    if reading && target.reader {
+        forward = forward.query(&[("reader", true)]);
+        if let Some(revision) = target.since {
+            forward = forward.query(&[("since", revision)]);
+        }
     }
     if path == crate::a2a::pairs::RPC_PATH {
         for name in [crate::a2a::pairs::PEER_AUTH, "a2a-version"] {

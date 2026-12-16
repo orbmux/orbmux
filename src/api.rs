@@ -2,11 +2,12 @@ use crate::{config::Config, model::Control, provider::RequestReply, server, sess
 use anyhow::{Result, ensure};
 use reqwest::{Client, RequestBuilder};
 use serde::de::DeserializeOwned;
+use std::borrow::Cow;
 
 pub struct Api<'a> {
     http: Client,
     url: String,
-    token: &'a str,
+    token: Cow<'a, str>,
 }
 
 impl<'a> Api<'a> {
@@ -14,20 +15,28 @@ impl<'a> Api<'a> {
         Ok(Self {
             http: server::http_client()?,
             url: format!("http://{}", config.listen),
-            token: &config.control_token,
+            token: Cow::Borrowed(&config.control_token),
         })
+    }
+
+    pub fn background(&self) -> Api<'static> {
+        Api {
+            http: self.http.clone(),
+            url: self.url.clone(),
+            token: Cow::Owned(self.token.to_string()),
+        }
     }
 
     pub fn get(&self, path: &str) -> RequestBuilder {
         self.http
             .get(format!("{}{path}", self.url))
-            .bearer_auth(self.token)
+            .bearer_auth(&self.token)
     }
 
     pub fn post(&self, path: &str) -> RequestBuilder {
         self.http
             .post(format!("{}{path}", self.url))
-            .bearer_auth(self.token)
+            .bearer_auth(&self.token)
     }
 
     pub fn control(&self, action: Control) -> RequestBuilder {

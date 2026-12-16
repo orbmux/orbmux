@@ -3,7 +3,7 @@ use clap::builder::styling::Style;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Theme {
     /// Effective current-window style of the viewing client.
     pub active_label: Style,

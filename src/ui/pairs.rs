@@ -14,6 +14,13 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    pub fn replace_choices(&mut self, mut updated: Self) {
+        if updated.choices.iter().any(|(key, _)| key == &self.selected) {
+            updated.selected = std::mem::take(&mut self.selected);
+        }
+        *self = updated;
+    }
+
     pub async fn open(api: &Api<'_>, source: String) -> Result<Self> {
         let mut picker = Self {
             source,
