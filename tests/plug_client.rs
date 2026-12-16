@@ -347,6 +347,73 @@ fn panel_reader_returns_to_invoking_draft() {
 }
 
 #[test]
+fn thread_picker_keeps_typeahead_and_restores_the_invoking_reader() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&[
+        "park",
+        "other thread body",
+        "--name",
+        "Other",
+        "--session",
+        "devbox/default",
+    ]);
+    fs::write(
+        orb.dir.join("workspaces.json"),
+        r#"{"Studio":["devbox/default"]}"#,
+    )
+    .unwrap();
+    personal(
+        &orb,
+        r#"
+        orb.keymap.set("<prefix> ", function()
+            orb.ui.thread_picker({
+                title = "Choose a thread", prompt = "Find ",
+                items = function(threads, query)
+                    if query ~= "jkq:" then return {} end
+                    local rows = {}
+                    for i, t in ipairs(threads) do
+                        rows[t.thread_name == "Other" and 2 or 1] = {
+                            index = i, label = t.workspace_name .. "/" .. t.thread_name,
+                            highlights = {1, 2}, preview = {"Selected " .. t.thread_name},
+                        }
+                    end
+                    return rows
+                end,
+            })
+        end, {desc = "Pick with text"})
+    "#,
+    );
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["?"]);
+    tm.shows(&pane, "Pick with text");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i", "untouched draft", "F5"]);
+    tm.shows(&pane, "untouched draft");
+
+    // Queue text with the chord, before the worker can announce the picker.
+    tm.keys(&pane, &["C-b", "Space", "jkq:x"]);
+    tm.shows(&pane, "Find jkq:x");
+    tm.shows(&pane, "No matching threads");
+    tm.keys(&pane, &["BSpace"]);
+    tm.shows(&pane, "› Studio/default");
+    tm.shows(&pane, "Selected default");
+    tm.keys(&pane, &["C-n"]);
+    tm.shows(&pane, "› Studio/Other");
+    tm.shows(&pane, "Selected Other");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "other thread body");
+    tm.keys(&pane, &["BSpace"]);
+    tm.shows(&pane, "Find jkq:");
+    tm.shows(&pane, "› Studio/Other");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "untouched draft");
+}
+
+#[test]
 fn reader_can_be_first_observed_pane() {
     let mut orb = Orb::new();
     orb.start();
