@@ -420,7 +420,7 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
     if plan.needs_confirmation() {
         plan.lines.insert(
             0,
-            "Access to thread summaries, commands, prefix keys and panels. Events span visible panes."
+            "Access to thread summaries, commands, prefix keys and panels. Events span visible panes. Pickers see workspace names and input in their own prompt."
                 .into(),
         );
     }

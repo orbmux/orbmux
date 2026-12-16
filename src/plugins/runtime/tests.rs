@@ -331,13 +331,13 @@ fn optional_fields_are_nil_and_events_cannot_open_panels() -> Result<()> {
         local dashboard, thread
         orb.on("DashboardEnter", function(row) dashboard = row == nil end)
         orb.on("ThreadEnter", function(row)
-            thread = row.provider == nil and row.pending_request == nil
+            thread = row.provider == nil and row.pending_request == nil and row.workspace_name == nil
             orb.ui.threads({title="Unexpected", filter=function() return true end})
         end)
         orb.keymap.set("<prefix>T", function()
             assert(dashboard and thread)
             orb.ui.threads({title="Okay", filter=function(row)
-                return row.provider == nil and row.pending_request == nil
+                return row.provider == nil and row.pending_request == nil and row.workspace_name == nil
             end})
         end)
     "#,
@@ -354,6 +354,212 @@ fn optional_fields_are_nil_and_events_cannot_open_panels() -> Result<()> {
     assert_eq!(title, "Okay");
     rt.submit(Job::Filter(ROUTE, id, vec![Summary::default()]))?;
     assert!(matches!(receive(&rt), Reply::Filtered(_,_,rows) if rows.len()==1));
+    Ok(())
+}
+
+#[test]
+fn picker_preserves_plugin_order_and_resolves_against_the_visible_snapshot() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/pick.lua"),
+        r#"
+        orb.command("Pick", function()
+            orb.ui.thread_picker({
+                title="A\nB", prompt="?\t ", query="λ\r",
+                items=function(threads, query)
+                    if query == "empty" then
+                        assert(#threads == 0)
+                        return {}
+                    end
+                    assert(query == "λ" and #threads == 2)
+                    assert(threads[1].workspace_name == "" and threads[1].provider == nil)
+                    assert(threads[2].workspace_name == "Work" and threads[2].thread_id == "same")
+                    threads[2].thread_id = "forged"
+                    return {
+                        { index=2, label="\t🪐Я\naé", highlights={6,2,2,1,4,3},
+                          preview={threads[2].workspace_name, "\027line\r\n"} },
+                        { index=1, label=string.rep("ü", 513), highlights={512,513} },
+                    }
+                end,
+            })
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).commands.contains_key("Pick"));
+    rt.submit(Job::Invoke(ROUTE, "Pick".into()))?;
+    let Reply::PickerOpen(route, id, title, prompt, query) = receive(&rt) else {
+        panic!("expected picker")
+    };
+    assert_eq!(route, ROUTE);
+    assert_eq!(title, "AB");
+    assert_eq!(prompt, "? ");
+    assert_eq!(query, "λ");
+    let local = Summary {
+        execution_host: "local".into(),
+        thread_id: "same".into(),
+        ..Default::default()
+    };
+    let remote = Summary {
+        execution_host: "remote".into(),
+        workspace_name: "Work".into(),
+        ..local.clone()
+    };
+    rt.submit(Job::Pick(route, id, vec![local, remote], query))?;
+    let reply = receive(&rt);
+    let Reply::PickerRows(r, i, rows) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!((r, i, rows.len()), (route, id, 2));
+    assert_eq!(rows[0].address, "remote/same");
+    assert_eq!(rows[0].label, "🪐Яaé");
+    assert_eq!(rows[0].highlights, [1, 2, 4]);
+    assert_eq!(rows[0].preview, ["Work", "line"]);
+    assert_eq!(rows[1].address, "local/same");
+    assert_eq!(rows[1].label, "ü".repeat(512));
+    assert_eq!(rows[1].highlights, [512]);
+    assert!(rows[1].preview.is_empty());
+    let next = Route {
+        revision: route.revision + 1,
+        ..route
+    };
+    rt.submit(Job::Pick(next, id, vec![], "empty".into()))?;
+    assert!(
+        matches!(receive(&rt), Reply::PickerRows(r, i, rows) if r == next && i == id && rows.is_empty())
+    );
+    Ok(())
+}
+
+#[test]
+fn invalid_picker_results_and_timeouts_do_not_break_later_queries() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/pick.lua"),
+        r#"
+        local row = { index=1, label="ok" }
+        local lines = {}
+        for i=1,33 do lines[i]="line" end
+        local cases = {
+            scalar=1, mixed={row, extra=row}, sparse={[2]=row}, item={false},
+            duplicate={row,row}, same_address={row,{index=2,label="copy"}},
+            zero={{index=0, label="x"}}, outside={{index=3, label="x"}},
+            string={{index="1", label="x"}}, fraction={{index=1.5, label="x"}},
+            label={{index=1, label=9}}, mark={{index=1, label="Я", highlights={2}}},
+            preview={{index=1, label="x", preview={3}}},
+            lines={{index=1, label="x", preview=lines}},
+            valid={row},
+        }
+        orb.keymap.set("<prefix>T", function()
+            orb.ui.thread_picker({title="Pick", items=function(_, query)
+                if query == "loop" then while true do end end
+                return cases[query]
+            end})
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).keys.contains_key("<prefix>T"));
+    rt.submit(Job::Key(ROUTE, "<prefix>T".into()))?;
+    let Reply::PickerOpen(_, id, _, prompt, query) = receive(&rt) else {
+        panic!("expected picker")
+    };
+    assert_eq!(prompt, "> ");
+    assert!(query.is_empty());
+    for (query, expected) in [
+        ("scalar", "array"),
+        ("mixed", "array"),
+        ("sparse", "array"),
+        ("item", "table"),
+        ("duplicate", "duplicate"),
+        ("same_address", "duplicate"),
+        ("zero", "positive integer"),
+        ("outside", "bounds"),
+        ("string", "positive integer"),
+        ("fraction", "positive integer"),
+        ("label", "string"),
+        ("mark", "bounds"),
+        ("preview", "string"),
+        ("lines", "32"),
+        ("loop", "100 ms"),
+    ] {
+        rt.submit(Job::Pick(
+            ROUTE,
+            id,
+            vec![Summary::default(); 2],
+            query.into(),
+        ))?;
+        let reply = receive(&rt);
+        assert!(
+            matches!(&reply, Reply::Error(Some(r), msg) if *r == ROUTE && msg.contains(expected)),
+            "{query}: {reply:?}"
+        );
+    }
+    rt.submit(Job::Pick(
+        ROUTE,
+        id,
+        vec![Summary::default()],
+        "valid".into(),
+    ))?;
+    assert!(matches!(receive(&rt), Reply::PickerRows(_, _, rows) if rows.len() == 1));
+    Ok(())
+}
+
+#[test]
+fn picker_shares_panel_lifetime_and_requires_a_command_or_key() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/pick.lua"),
+        r#"
+        local function pick()
+            orb.ui.thread_picker({title="Pick", items=function() return {} end})
+        end
+        orb.on("DashboardEnter", pick)
+        orb.command("Pick", pick)
+        orb.command("Bad", function() orb.ui.thread_picker({title="Bad", items=42}) end)
+        orb.command("Quiet", function() end)
+    "#,
+    )?;
+    fs::write(roots.config.join("plugin/waiting.lua"), WAITING)?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).commands.contains_key("Pick"));
+    rt.submit(Job::Event(Event::DashboardEnter))?;
+    assert!(matches!(receive(&rt), Reply::Error(None, msg) if msg.contains("commands and keys")));
+    rt.submit(Job::Invoke(ROUTE, "Bad".into()))?;
+    assert!(matches!(receive(&rt), Reply::Error(_, msg) if msg.contains("items")));
+    rt.submit(Job::Invoke(ROUTE, "Quiet".into()))?;
+    assert!(matches!(receive(&rt), Reply::Handled(ROUTE)));
+    let open = || -> Result<u64> {
+        rt.submit(Job::Invoke(ROUTE, "Pick".into()))?;
+        let Reply::PickerOpen(_, id, ..) = receive(&rt) else {
+            panic!("expected picker")
+        };
+        Ok(id)
+    };
+    let pick = |route, id| rt.submit(Job::Pick(route, id, vec![], String::new()));
+    let id = open()?;
+    pick(Route { pane: 99, ..ROUTE }, id)?;
+    assert!(matches!(receive(&rt), Reply::Error(_, msg) if msg.contains("wrong panel")));
+    rt.submit(Job::Filter(ROUTE, id, vec![]))?;
+    assert!(matches!(receive(&rt), Reply::Error(_, msg) if msg.contains("panel type")));
+    rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
+    assert!(matches!(receive(&rt), Reply::Open(..)));
+    pick(ROUTE, id)?;
+    assert!(matches!(receive(&rt), Reply::Error(_, msg) if msg.contains("closed")));
+    let id = open()?;
+    rt.submit(Job::Close(id))?;
+    pick(ROUTE, id)?;
+    assert!(matches!(receive(&rt), Reply::Error(_, msg) if msg.contains("closed")));
+    let id = open()?;
+    rt.submit(Job::Reload)?;
+    let current = Route {
+        generation: registry(&rt).generation,
+        ..ROUTE
+    };
+    pick(ROUTE, id)?;
+    pick(current, id)?;
+    assert!(
+        matches!(receive(&rt), Reply::Error(Some(r), msg) if r == current && msg.contains("closed"))
+    );
     Ok(())
 }
 

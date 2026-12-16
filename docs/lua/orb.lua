@@ -30,6 +30,21 @@
 ---@field title string
 ---@field filter fun(thread: OrbThread): boolean
 
+---@class OrbPickerThread: OrbThread
+---@field workspace_name string Workspace of the owning session, empty if unassigned.
+
+---@class OrbPickerRow
+---@field index integer One-based index into the original threads array.
+---@field label string
+---@field highlights? integer[] One-based Unicode code point positions in the label.
+---@field preview? string[] Up to 32 lines. Defaults to the thread address.
+
+---@class OrbThreadPicker
+---@field title string
+---@field prompt? string Defaults to "> ".
+---@field query? string Initial editable query, empty by default.
+---@field items fun(threads: OrbPickerThread[], query: string): OrbPickerRow[]
+
 ---@class Orb
 ---@field api_version integer The supported major version, currently 1.
 orb = { keymap = {}, ui = {} }
@@ -55,3 +70,8 @@ function orb.on(event, callback) end
 ---Open a live panel in the invoking pane from a command or key callback.
 ---@param panel OrbThreadPanel
 function orb.ui.threads(panel) end
+
+---Open an interactive panel. Return one row per match in display order.
+---Check for this function before use on older v1 clients.
+---@param panel OrbThreadPicker
+function orb.ui.thread_picker(panel) end

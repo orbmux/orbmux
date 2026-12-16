@@ -1,5 +1,7 @@
 //! Each pane owns its overlay and return path. The whole client shares one Lua worker.
 mod manager_view;
+mod picker;
+mod query;
 use super::{
     command_line::{self, Invocation},
     *,
@@ -10,7 +12,7 @@ use crate::plugins::{
     graph::Source,
     manager::{self, Action, Plan},
     paths::Roots,
-    runtime::{Job, Registry, Reply, Route, Runtime, Summary},
+    runtime::{Job, PickerRow, Registry, Reply, Route, Runtime, Summary},
     store,
 };
 use manager_view::{Choice, ManagerView};
@@ -23,8 +25,9 @@ use std::{
     },
 };
 
-pub(super) fn summary(row: &ThreadSummary, online: bool) -> Summary {
+pub(super) fn summary(row: &ThreadSummary, online: bool, workspace: &str) -> Summary {
     Summary {
+        workspace_name: workspace.into(),
         execution_host: row.execution_host.clone(),
         thread_id: row.thread_id.clone(),
         session_host: row.session_host.clone(),
@@ -69,9 +72,31 @@ struct Panel {
     // Preserve the reader behind the overlay and the panel behind its selection.
     return_to: Option<ReturnTo>,
     pending: bool,
+    picker: Option<Picker>,
+}
+
+#[derive(Default)]
+struct Picker {
+    prompt: String,
+    query: String,
+    cursor: usize,
+    rows: Vec<PickerRow>,
+    in_flight: Option<Route>,
 }
 
 impl Panel {
+    fn new(id: u64, title: String, picker: Option<Picker>) -> Self {
+        Self {
+            id,
+            title,
+            picker,
+            rows: vec![],
+            selected: 0,
+            return_to: None,
+            pending: true,
+        }
+    }
+
     fn update(&mut self, rows: Vec<String>) {
         self.selected = self
             .rows
@@ -83,6 +108,9 @@ impl Panel {
     }
 
     fn frame(&self, visible: &[Summary], notice: &str, w: usize, h: usize, theme: Theme) -> Frame {
+        if let Some(picker) = &self.picker {
+            return picker::frame(self, picker, notice, w, h, theme);
+        }
         let mut labels = Vec::new();
         for addr in &self.rows {
             if let Some(row) = visible.iter().find(|r| r.address() == *addr) {
@@ -130,6 +158,7 @@ impl Panel {
 pub(super) struct Pane {
     id: u64,
     revision: u64,
+    invoking: bool,
     registry: Rc<Registry>,
     line: Option<String>,
     manager: Option<ManagerView>,
@@ -158,6 +187,7 @@ impl Pane {
     }
     pub fn reset(&mut self) {
         self.revision += 1;
+        self.invoking = false;
         self.last_screen = None;
         self.panel = None;
         self.visible.clear();
@@ -167,6 +197,13 @@ impl Pane {
         if visible != self.visible {
             self.visible = visible;
             self.changed = true;
+            if let Some(panel) = &mut self.panel
+                && panel.picker.is_some()
+                && panel.return_to.is_none()
+            {
+                self.revision += 1;
+                panel.pending = true;
+            }
         }
     }
 
@@ -180,9 +217,39 @@ impl Pane {
     pub fn needs_list(&self) -> bool {
         self.panel.is_some() || !self.registry.graph.nodes.is_empty()
     }
+    pub fn needs_workspace_names(&self) -> bool {
+        // The first list snapshot can arrive before plugin registration.
+        self.registry.generation == 0 || self.needs_list()
+    }
     pub fn paste(&mut self, text: &str) {
         if let Some(line) = &mut self.line {
             line.extend(text.chars().filter(|c| !c.is_control()).take(1024));
+        } else if self.manager.is_none() {
+            self.edit_query(|picker| picker.insert(text));
+        }
+    }
+
+    pub fn defer_input(&self, event: &Event) -> bool {
+        if self.invoking {
+            return matches!(event, Event::Paste(_) | Event::Key(_));
+        }
+        matches!(event, Event::Key(key) if query::selection(*key).is_some())
+            && self
+                .panel()
+                .is_some_and(|p| p.picker.is_some() && p.pending)
+    }
+
+    fn edit_query(&mut self, edit: impl FnOnce(&mut Picker) -> bool) {
+        if let Some(panel) = self.panel.as_mut().filter(|p| p.return_to.is_none())
+            && let Some(picker) = &mut panel.picker
+            && edit(picker)
+        {
+            self.revision += 1;
+            // An edit selects the new top result. A catalog refresh preserves
+            // the selected address, even when a plugin changes the order.
+            panel.selected = 0;
+            panel.pending = true;
+            panel.rows.clear();
         }
     }
 
@@ -211,23 +278,25 @@ impl Dashboard {
                 matches!(r.pilot_panel,PilotPanel::Closed) && (r.view.draft.is_none()||r.view.reply_parked)))
     }
 
+    fn open_panel(&mut self, route: Route, panel: Panel) {
+        if route == self.plug.route() && self.navigation() && self.plug.manager.is_none() {
+            self.plug.panel = Some(panel);
+            self.plug.changed = true;
+            self.notice.clear();
+        }
+    }
+
     fn apply_plugin_reply(&mut self, reply: Reply) {
         match reply {
-            Reply::Open(route, id, title)
-                if route == self.plug.route()
-                    && self.navigation()
-                    && self.plug.manager.is_none() =>
-            {
-                self.plug.panel = Some(Panel {
-                    id,
-                    title,
-                    rows: vec![],
-                    selected: 0,
-                    return_to: None,
-                    pending: true,
-                });
-                self.plug.changed = true;
-                self.notice.clear();
+            Reply::Open(route, id, title) => self.open_panel(route, Panel::new(id, title, None)),
+            Reply::PickerOpen(route, id, title, prompt, query) => {
+                let picker = Picker {
+                    prompt,
+                    cursor: query.len(),
+                    query,
+                    ..Picker::default()
+                };
+                self.open_panel(route, Panel::new(id, title, Some(picker)));
             }
             Reply::Filtered(route, id, rows) if route == self.plug.route() => {
                 if let Some(panel) = self.plug.panel.as_mut().filter(|p| p.id == id) {
@@ -240,10 +309,29 @@ impl Dashboard {
                     );
                 }
             }
+            Reply::PickerRows(route, id, mut rows) if route == self.plug.route() => {
+                if let Some(panel) = self.plug.panel.as_mut().filter(|p| p.id == id)
+                    && let Some(picker) = &mut panel.picker
+                {
+                    let allowed: HashSet<_> =
+                        self.plug.visible.iter().map(Summary::address).collect();
+                    rows.retain(|row| allowed.contains(&row.address));
+                    let addresses = rows.iter().map(|row| row.address.clone()).collect();
+                    picker.rows = rows;
+                    panel.update(addresses);
+                }
+            }
             Reply::Error(route, error) if route.is_none_or(|r| r == self.plug.route()) => {
                 self.notice = error;
-                if let Some(panel) = &mut self.plug.panel {
+                if route.is_some()
+                    && let Some(panel) = &mut self.plug.panel
+                {
                     panel.pending = false;
+                    if let Some(picker) = &mut panel.picker {
+                        picker.rows.clear();
+                        panel.rows.clear();
+                        panel.selected = 0;
+                    }
                 }
             }
             _ => {}
@@ -477,6 +565,7 @@ impl Client {
             let app = &mut pane.app;
             app.plug.registry = self.registry.clone();
             if reload {
+                app.plug.invoking = false;
                 app.plug.panel = None;
                 app.plug.last_screen = None;
                 app.plug.changed = true;
@@ -520,15 +609,37 @@ impl Client {
                 }
                 Reply::Error(None, _) => panes.active().plug.route(),
                 Reply::Error(Some(route), _)
+                | Reply::Handled(route)
+                | Reply::PickerOpen(route, ..)
+                | Reply::PickerRows(route, ..)
                 | Reply::Open(route, ..)
                 | Reply::Filtered(route, ..) => *route,
             };
-            let app = panes
+            let mut app = panes
                 .items
                 .iter_mut()
                 .map(|p| &mut p.app)
-                .find(|app| app.plug.route() == route);
-            if let Reply::Open(_, id, _) = &reply
+                .find(|app| app.plug.id == route.pane);
+            if let Some(app) = &mut app
+                && let Some(picker) = app.plug.panel.as_mut().and_then(|p| p.picker.as_mut())
+                && picker.in_flight == Some(route)
+                && matches!(reply, Reply::PickerRows(..) | Reply::Error(Some(_), _))
+            {
+                picker.in_flight = None;
+            }
+            let mut app = app.filter(|a| a.plug.route() == route);
+            if let Some(app) = &mut app
+                && matches!(
+                    reply,
+                    Reply::Handled(_)
+                        | Reply::Open(..)
+                        | Reply::PickerOpen(..)
+                        | Reply::Error(Some(_), _)
+                )
+            {
+                app.plug.invoking = false;
+            }
+            if let Reply::Open(_, id, _) | Reply::PickerOpen(_, id, ..) = &reply
                 && app
                     .as_ref()
                     .is_none_or(|a| !a.navigation() || a.plug.manager.is_some())
@@ -599,13 +710,30 @@ impl Client {
                     state.last_screen = current;
                 }
             }
-            if std::mem::take(&mut state.changed) {
-                observe = true;
-                if let Some(panel) = state.panel() {
-                    let id = panel.id;
-                    // Retry next frame on backpressure, keeping only the latest rows.
+            let changed = std::mem::take(&mut state.changed);
+            observe |= changed;
+            let route = state.route();
+            if let Some(panel) = state.panel.as_mut().filter(|p| p.return_to.is_none()) {
+                if let Some(picker) = &mut panel.picker {
+                    // Coalesce edits while a query is in flight. Only the
+                    // latest reply clears pending, so stale replies and a
+                    // full worker queue both retry without a catalog change.
+                    if panel.pending
+                        && picker.in_flight.is_none()
+                        && self
+                            .send(Job::Pick(
+                                route,
+                                panel.id,
+                                state.visible.clone(),
+                                picker.query.clone(),
+                            ))
+                            .is_ok()
+                    {
+                        picker.in_flight = Some(route);
+                    }
+                } else if changed {
                     state.changed = self
-                        .send(Job::Filter(state.route(), id, state.visible.clone()))
+                        .send(Job::Filter(route, panel.id, state.visible.clone()))
                         .is_err();
                 }
             }
@@ -631,7 +759,15 @@ impl Client {
     }
 
     pub fn poll_interval(&self, panes: &Panes) -> Duration {
-        if self.registry.generation == 0
+        if panes.items.iter().any(|p| {
+            let state = &p.app.plug;
+            state.invoking
+                || state
+                    .panel()
+                    .is_some_and(|p| p.picker.is_some() && p.pending)
+        }) {
+            Duration::from_millis(6)
+        } else if self.registry.generation == 0
             || !self.work.is_empty()
             || self.reloading.is_some()
             || !self.registry.graph.nodes.is_empty()
@@ -649,7 +785,9 @@ impl Client {
         app.notice.clear();
         if let Invocation::Command(name) = invocation {
             ensure!(!self.clean, "Clean mode · user Lua disabled");
-            return self.send(Job::Invoke(app.plug.route(), name));
+            self.send(Job::Invoke(app.plug.route(), name))?;
+            app.plug.invoking = true;
+            return Ok(());
         }
         let roots = self.roots.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         app.plug.manager = Some(ManagerView::new(
@@ -696,6 +834,20 @@ impl Client {
             }
             return Ok(true);
         }
+        if app.plug.panel().is_some_and(|p| p.picker.is_some()) {
+            if key.code == Key::Esc
+                || (key.code == Key::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                self.leave_panel(app);
+                app.notice.clear();
+            } else if let Some(key) = query::selection(key) {
+                app.panel_key(key, api, config).await?;
+            } else {
+                app.notice.clear();
+                app.plug.edit_query(|picker| picker.edit(key));
+            }
+            return Ok(true);
+        }
         if !app.navigation() {
             return Ok(false);
         }
@@ -728,6 +880,11 @@ impl Client {
             app.selected = previous.selected;
             app.current_thread = previous.current;
             app.scroll = previous.scroll;
+            if let Some(panel) = &mut app.plug.panel
+                && panel.picker.is_some()
+            {
+                panel.pending = true;
+            }
             app.plug.changed = true;
             app.notice.clear();
             return Ok(true);
@@ -798,6 +955,8 @@ impl Client {
         app.notice.clear();
         if let Err(e) = self.send(Job::Key(app.plug.route(), lhs)) {
             app.notice = e.to_string();
+        } else {
+            app.plug.invoking = true;
         }
         true
     }
@@ -806,6 +965,54 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_defers_selection_until_the_latest_query_and_snapshot_arrive() {
+        let config: Config = serde_json::from_str(
+            r#"{"thread":"devbox/default","listen":"127.0.0.1:1234","control_token":"fixture"}"#,
+        )
+        .unwrap();
+        let mut app = Dashboard::new(&config, Settings::default(), None, None, false);
+        let summary = |id: &str| Summary {
+            execution_host: "devbox".into(),
+            thread_id: id.into(),
+            ..Summary::default()
+        };
+        let row = |id: &str| PickerRow {
+            address: summary(id).address(),
+            label: id.into(),
+            highlights: vec![],
+            preview: vec![],
+        };
+        app.plug.observe(vec![summary("old"), summary("current")]);
+        let initial = app.plug.route();
+        app.apply_plugin_reply(Reply::PickerOpen(
+            initial,
+            7,
+            "Pick".into(),
+            "> ".into(),
+            "".into(),
+        ));
+        app.plug.paste("current");
+        let edited = app.plug.route();
+        app.plug.observe(vec![summary("current")]);
+        let latest = app.plug.route();
+        let enter = Event::Key(KeyEvent::new(Key::Enter, KeyModifiers::NONE));
+        for stale in [initial, edited] {
+            app.apply_plugin_reply(Reply::PickerRows(stale, 7, vec![row("old")]));
+            assert!(app.plug.defer_input(&enter));
+            assert!(!app.plug.defer_input(&Event::Paste("more".into())));
+        }
+        app.apply_plugin_reply(Reply::PickerRows(
+            latest,
+            7,
+            vec![row("old"), row("current")],
+        ));
+        assert!(!app.plug.defer_input(&enter));
+        let panel = app.plug.panel().unwrap();
+        assert_eq!(panel.rows, ["devbox/current"]);
+        assert_eq!(panel.picker.as_ref().unwrap().rows[0].label, "current");
+    }
 
     #[test]
     fn reject_filter_results_from_closed_panes_and_old_workspaces() {
