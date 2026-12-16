@@ -102,6 +102,7 @@ pub fn theme(settings: &Settings) -> Theme {
         active_label: tmux_style(&settings.active_style),
         prompt: tmux_style(&settings.prompt_style),
         surface,
+        status_colors: true,
     }
 }
 

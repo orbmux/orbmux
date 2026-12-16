@@ -10,6 +10,8 @@ pub struct Theme {
     /// Effective active-pane border style of the viewing client.
     pub prompt: Style,
     pub surface: Style,
+    /// Use the terminal's color palette for thread states.
+    pub status_colors: bool,
 }
 
 impl Theme {
