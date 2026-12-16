@@ -620,6 +620,44 @@ fn failure_and_interruption_keep_the_partial_reply_and_outcome_in_order() {
 }
 
 #[test]
+fn redraw_reuses_wrapping_but_updates_the_editor_viewport_and_tool_details() {
+    let summary = callback(Status::Working);
+    let entries = [
+        tool("Ran tests", "details"),
+        agent("an answer that wraps on narrow screens"),
+    ];
+    let mut view = ThreadView::default();
+    let frame = view.render(&summary, &entries, 60, 26, Theme::default(), &[]);
+    let mut previous = Some(frame);
+    view.draft = Some("new draft".into());
+    for (width, height) in [(60, 26), (60, 18), (23, 24), (0, 0), (50, 26)] {
+        let cached = view.render_cached(
+            &summary,
+            &entries,
+            (width, height),
+            Theme::default(),
+            &[],
+            previous,
+        );
+        let fresh = view.render(&summary, &entries, width, height, Theme::default(), &[]);
+        assert_eq!(cached.lines, fresh.lines);
+        assert_eq!(cached.cursor, fresh.cursor);
+        previous = Some(cached);
+    }
+    view.toggle_tools(0);
+    let expanded = view.render_cached(
+        &summary,
+        &entries,
+        (50, 26),
+        Theme::default(),
+        &[],
+        previous,
+    );
+    assert!(expanded.lines.join("\n").contains("details"));
+    assert_eq!(expanded.nearest_tools(&entries), Some(0));
+}
+
+#[test]
 fn legacy_shell_activity_stays_in_expanded_details() {
     let mut summary = callback(Status::Working);
     let command = "/usr/bin/zsh -lc 'echo marker\nmore' (completed)";

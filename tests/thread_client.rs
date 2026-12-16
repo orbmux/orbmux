@@ -70,6 +70,80 @@ fn scripted_orb() -> Orb {
     orb
 }
 
+#[tokio::test]
+async fn reader_combines_adjacent_deltas_only_within_the_same_turn() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.stop();
+    let path = orb.dir.join("state.json");
+    let mut catalog: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let events = json!([
+        {"at":1, "turn_id":"a", "kind":"agent_delta", "text":"one "},
+        {"at":2, "turn_id":"a", "kind":"agent_delta", "text":"two"},
+        {"at":3, "turn_id":"a", "kind":"activity", "text":"Ran tests"},
+        {"at":4, "turn_id":"a", "kind":"command_detail", "text":"4 passed"},
+        {"at":5, "turn_id":"a", "kind":"agent_delta", "text":"three"},
+        {"at":6, "turn_id":"b", "kind":"agent_delta", "text":"four"}
+    ]);
+    catalog["threads"]["devbox/default"]["history"] = events.clone();
+    fs::write(&path, catalog.to_string()).unwrap();
+    orb.start();
+    let config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    let snapshot = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!(
+            "http://{}/status?reader=true",
+            config["listen"].as_str().unwrap()
+        ))
+        .bearer_auth(config["control_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let compact = snapshot["history"].as_array().unwrap();
+    assert_eq!(compact[0]["text"], "one two");
+    assert_eq!(&compact[1..], &events.as_array().unwrap()[2..]);
+    assert_eq!(orb.run(&["status"])["history"], events);
+}
+
+#[test]
+fn typing_stays_responsive_while_the_periodic_reader_refresh_is_stalled() {
+    let mut orb = Orb::new();
+    orb.start();
+    let config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i"]);
+    tm.type_text(&pane, "before");
+    tm.shows(&pane, "› before");
+
+    // Hold the next refresh open until after we see the keystrokes on screen.
+    orb.stop();
+    let listener = std::net::TcpListener::bind(config["listen"].as_str().unwrap()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    let (_stall, _) = loop {
+        if let Ok(connection) = listener.accept() {
+            break connection;
+        }
+        assert!(Instant::now() < until, "no periodic refresh");
+        sleep(Duration::from_millis(10));
+    };
+    tm.type_text(&pane, " and during");
+    let until = Instant::now() + Duration::from_secs(1);
+    while !tm.capture(&pane).contains("› before and during") {
+        assert!(Instant::now() < until, "refresh blocked the prompt editor");
+        sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_direct_reader_can_jump_to_nine_and_reach_the_next_thread_with_arrows() {
     let mut orb = Orb::new();
