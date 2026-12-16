@@ -34,6 +34,9 @@ pub struct Summary {
     pub session_id: String,
     pub thread_name: String,
     pub session_name: String,
+    // Only the invoking picker gets workspace labels. Events span panes.
+    #[serde(skip_serializing)]
+    pub workspace_name: String,
     pub status: String,
     pub provider: Option<String>,
     pub pending_request: Option<String>,
@@ -44,6 +47,15 @@ impl Summary {
     pub fn address(&self) -> String {
         format!("{}/{}", self.execution_host, self.thread_id)
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct PickerRow {
+    pub address: String,
+    pub label: String,
+    /// One-based Unicode character positions in the sanitized label, in increasing order.
+    pub highlights: Vec<usize>,
+    pub preview: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,14 +72,18 @@ pub enum Job {
     Event(Event),
     Events(u64, Vec<Event>),
     Filter(Route, u64, Vec<Summary>),
+    Pick(Route, u64, Vec<Summary>, String),
     Close(u64),
 }
 
 #[derive(Debug)]
 pub enum Reply {
     Registry(Registry),
+    Handled(Route),
     Open(Route, u64, String),
     Filtered(Route, u64, Vec<String>),
+    PickerOpen(Route, u64, String, String, String),
+    PickerRows(Route, u64, Vec<PickerRow>),
     Error(Option<Route>, String),
 }
 
@@ -107,7 +123,7 @@ impl Runtime {
                 info: Registry::default(),
                 instances: Instances::default(),
                 leases: Leases::default(),
-                filters: BTreeMap::new(),
+                panels: BTreeMap::new(),
                 next_id: 0,
             };
             worker.dispatch(Job::Reload);
@@ -129,14 +145,16 @@ impl Runtime {
     }
 }
 
+const MAX_TEXT: usize = 512;
+
 fn plain(text: &str) -> String {
-    super::git::plain(text, 512)
+    super::git::plain(text, MAX_TEXT)
 }
 
-struct Filter {
+struct Panel {
     pane: u64,
     owner: String,
-    predicate: mlua::Function,
+    view: View,
 }
 
 struct Worker {
@@ -146,14 +164,14 @@ struct Worker {
     info: Registry,
     instances: Instances,
     leases: Leases,
-    filters: BTreeMap<u64, Filter>,
+    panels: BTreeMap<u64, Panel>,
     next_id: u64,
 }
 
 impl Worker {
     fn dispatch(&mut self, job: Job) {
         let route = match &job {
-            Job::Invoke(r, _) | Job::Key(r, _) | Job::Filter(r, _, _) => Some(*r),
+            Job::Invoke(r, _) | Job::Key(r, _) | Job::Filter(r, ..) | Job::Pick(r, ..) => Some(*r),
             _ => None,
         };
         if route.is_some_and(|r| r.generation != self.info.generation) {
@@ -175,9 +193,10 @@ impl Worker {
                 }
                 Ok(())
             }
-            Job::Filter(route, id, rows) => self.filter(route, id, &rows),
+            Job::Filter(route, id, rows) => self.refresh(route, id, &rows, None),
+            Job::Pick(route, id, rows, query) => self.refresh(route, id, &rows, Some(&query)),
             Job::Close(id) => {
-                self.filters.remove(&id);
+                self.panels.remove(&id);
                 Ok(())
             }
         };
@@ -193,7 +212,7 @@ impl Worker {
 
     fn reload(&mut self) {
         self.info.generation += 1;
-        self.filters.clear();
+        self.panels.clear();
         if !self.clean {
             let declarations = config::read(&self.roots);
             match declarations
@@ -311,29 +330,53 @@ impl Worker {
     }
 
     fn open(&mut self, route: Route, owner: String, view: Option<View>) {
-        if let Some(View { title, filter }) = view {
-            self.next_id += 1;
-            self.filters.retain(|_, f| f.pane != route.pane);
-            self.filters.insert(
-                self.next_id,
-                Filter {
-                    pane: route.pane,
-                    owner,
-                    predicate: filter,
-                },
-            );
-            let _ = self.tx.send(Reply::Open(route, self.next_id, title));
-        }
+        let Some(view) = view else {
+            let _ = self.tx.send(Reply::Handled(route));
+            return;
+        };
+        self.next_id += 1;
+        let id = self.next_id;
+        let reply = match &view {
+            View::Threads { title, .. } => Reply::Open(route, id, title.clone()),
+            View::Picker {
+                title,
+                prompt,
+                query,
+                ..
+            } => Reply::PickerOpen(route, id, title.clone(), prompt.clone(), query.clone()),
+        };
+        self.panels.retain(|_, panel| panel.pane != route.pane);
+        self.panels.insert(
+            id,
+            Panel {
+                pane: route.pane,
+                owner,
+                view,
+            },
+        );
+        let _ = self.tx.send(reply);
     }
 
-    fn filter(&self, route: Route, id: u64, rows: &[Summary]) -> Result<()> {
-        let filter = self.filters.get(&id).context("panel closed")?;
-        ensure!(filter.pane == route.pane, "wrong panel");
-        let matches = self
-            .plugin(&filter.owner)?
-            .filter(&filter.predicate, rows)
-            .with_context(|| format!("{} filter", filter.owner))?;
-        let _ = self.tx.send(Reply::Filtered(route, id, matches));
+    fn refresh(&self, route: Route, id: u64, rows: &[Summary], query: Option<&str>) -> Result<()> {
+        let panel = self.panels.get(&id).context("panel closed")?;
+        ensure!(panel.pane == route.pane, "wrong panel");
+        let plugin = self.plugin(&panel.owner)?;
+        let reply = match (&panel.view, query) {
+            (View::Threads { filter, .. }, None) => {
+                let matches = plugin
+                    .filter(filter, rows)
+                    .with_context(|| format!("{} filter", panel.owner))?;
+                Reply::Filtered(route, id, matches)
+            }
+            (View::Picker { items, .. }, Some(query)) => {
+                let matches = plugin
+                    .pick(items, rows, query)
+                    .with_context(|| format!("{} thread_picker.items", panel.owner))?;
+                Reply::PickerRows(route, id, matches)
+            }
+            _ => anyhow::bail!("wrong panel type"),
+        };
+        let _ = self.tx.send(reply);
         Ok(())
     }
 

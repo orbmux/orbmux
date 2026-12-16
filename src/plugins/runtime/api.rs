@@ -1,5 +1,5 @@
 //! All callback handles stay beside their owning VM on the worker.
-use super::{Node, Summary, config, lua, plain, source};
+use super::{MAX_TEXT, Node, PickerRow, Summary, config, lua, plain, source};
 use anyhow::{Context, Result, ensure};
 use mlua::{Function, Lua, LuaSerdeExt, SerializeOptions, Table, Value};
 use std::{
@@ -7,9 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) struct View {
-    pub title: String,
-    pub filter: Function,
+pub(super) enum View {
+    Threads {
+        title: String,
+        filter: Function,
+    },
+    Picker {
+        title: String,
+        prompt: String,
+        query: String,
+        items: Function,
+    },
 }
 
 #[derive(Clone)]
@@ -50,6 +58,42 @@ fn description(options: Option<Table>) -> mlua::Result<String> {
         .transpose()?
         .flatten();
     Ok(plain(&desc.unwrap_or_default()))
+}
+
+fn open(lua: &Lua, view: View) -> mlua::Result<()> {
+    let mut pending = lua
+        .app_data_mut::<Option<View>>()
+        .ok_or_else(|| mlua::Error::runtime("only commands and keys can open thread panels"))?;
+    *pending = Some(view);
+    Ok(())
+}
+
+// Lua also accepts numbers as strings. Require actual UTF-8 strings before
+// copying plugin text into the client, including optional fields when present.
+fn text(value: &Value) -> Result<mlua::BorrowedStr<'_>> {
+    let s = value.as_string().context("expected a string")?;
+    ensure!(s.as_bytes().len() <= 64 * 1024, "string too large");
+    Ok(s.to_str()?)
+}
+
+fn picker(options: &Table) -> Result<View> {
+    let field = |name: &str, default: Option<&str>| -> Result<String> {
+        let value = options.raw_get::<Value>(name)?;
+        if value.is_nil()
+            && let Some(s) = default
+        {
+            return Ok(s.to_owned());
+        }
+        Ok(plain(&text(&value).with_context(|| name.to_owned())?))
+    };
+    Ok(View::Picker {
+        title: field("title", None)?,
+        prompt: field("prompt", Some("> "))?,
+        query: field("query", Some(""))?,
+        items: options
+            .raw_get("items")
+            .context("items must be a function")?,
+    })
 }
 
 fn install_api(lua: &Lua) -> Result<()> {
@@ -100,16 +144,92 @@ fn install_api(lua: &Lua) -> Result<()> {
         lua.create_function(|lua, options: Table| {
             let title = plain(&options.get::<String>("title")?);
             let filter = options.get::<Function>("filter")?;
-            let mut view = lua.app_data_mut::<Option<View>>().ok_or_else(|| {
-                mlua::Error::runtime("only commands and keys can open thread panels")
-            })?;
-            *view = Some(View { title, filter });
-            Ok(())
+            open(lua, View::Threads { title, filter })
+        })?,
+    )?;
+    ui.set(
+        "thread_picker",
+        lua.create_function(|lua, options: Table| {
+            let view = picker(&options)
+                .map_err(|e| mlua::Error::runtime(format!("thread_picker: {e:#}")))?;
+            open(lua, view)
         })?,
     )?;
     orb.set("ui", ui)?;
     lua.globals().set("orb", orb)?;
     Ok(())
+}
+
+fn position(value: &Value) -> Result<usize> {
+    value
+        .as_integer()
+        .and_then(|i| usize::try_from(i).ok())
+        .filter(|&i| i > 0)
+        .context("expected a positive integer")
+}
+
+// Lua's length operator alone cannot detect sparse or mixed-key tables.
+fn array(value: Value, limit: usize) -> Result<Vec<Value>> {
+    let t = value.as_table().context("expected an array")?;
+    let len = t.raw_len();
+    ensure!(len <= limit, "expected at most {limit} entries");
+    let mut values = vec![Value::Nil; len];
+    for pair in t.pairs::<Value, Value>() {
+        let (key, value) = pair?;
+        let index = position(&key).context("expected an array")?;
+        ensure!(index <= len, "expected a dense array");
+        values[index - 1] = value;
+    }
+    ensure!(!values.iter().any(Value::is_nil), "expected a dense array");
+    Ok(values)
+}
+
+fn optional_array(item: &Table, field: &str, limit: usize) -> Result<Vec<Value>> {
+    match item.raw_get(field)? {
+        Value::Nil => Ok(vec![]),
+        value => array(value, limit).with_context(|| field.to_owned()),
+    }
+}
+
+fn picker_row(item: &Value, rows: &[Summary]) -> Result<PickerRow> {
+    let item = item.as_table().context("expected a table")?;
+    let index = position(&item.raw_get("index")?).context("index")?;
+    // Resolve against the original snapshot, even if Lua changed its input.
+    let row = rows.get(index - 1).context("thread index out of bounds")?;
+    let raw = item.raw_get("label")?;
+    let raw = text(&raw).context("label")?;
+    let length = raw.chars().count();
+    let mut marked = HashSet::new();
+    for value in optional_array(item, "highlights", 4096)? {
+        let index = position(&value).context("highlights")?;
+        ensure!(index <= length, "highlight index out of bounds");
+        marked.insert(index);
+    }
+    // Keep positions aligned when removing controls and clipping long labels.
+    let mut highlights = Vec::new();
+    let label = raw
+        .chars()
+        .enumerate()
+        .filter(|(_, c)| !c.is_control())
+        .take(MAX_TEXT)
+        .enumerate()
+        .map(|(display, (original, c))| {
+            if marked.contains(&(original + 1)) {
+                highlights.push(display + 1);
+            }
+            c
+        })
+        .collect();
+    let mut preview = Vec::new();
+    for line in optional_array(item, "preview", 32)? {
+        preview.push(plain(&text(&line).context("preview")?));
+    }
+    Ok(PickerRow {
+        address: row.address(),
+        label,
+        highlights,
+        preview,
+    })
 }
 
 impl Plugin {
@@ -186,5 +306,47 @@ impl Plugin {
             lua::check_budget(&self.lua)?;
         }
         Ok(matched)
+    }
+
+    pub fn pick(&self, items: &Function, rows: &[Summary], query: &str) -> Result<Vec<PickerRow>> {
+        lua::reset_budget(&self.lua)?;
+        let threads = self.lua.create_table()?;
+        for (i, row) in rows.iter().enumerate() {
+            let summary = self.summary(Some(row))?;
+            summary
+                .as_table()
+                .context("missing thread summary")?
+                .raw_set("workspace_name", row.workspace_name.as_str())?;
+            threads.raw_set(i + 1, summary)?;
+            lua::check_budget(&self.lua)?;
+        }
+        let result = items.call::<Value>((threads, plain(query)))?;
+        lua::check_budget(&self.lua)?;
+        let entries = array(result, rows.len())?;
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
+        // A Lua table can repeat references to the same strings and tables.
+        // Bound the expanded result separately from the VM's memory limit.
+        let mut remaining = 2 * 1024 * 1024usize;
+        for (i, item) in entries.iter().enumerate() {
+            let row = picker_row(item, rows).with_context(|| format!("item {}", i + 1))?;
+            ensure!(
+                seen.insert(row.address.clone()),
+                "item {}: duplicate thread",
+                i + 1
+            );
+            let bytes = size_of::<PickerRow>()
+                + row.address.len()
+                + row.label.len()
+                + row.highlights.len() * size_of::<usize>()
+                + row.preview.len() * size_of::<String>()
+                + row.preview.iter().map(String::len).sum::<usize>();
+            remaining = remaining
+                .checked_sub(bytes)
+                .context("picker result too large")?;
+            selected.push(row);
+            lua::check_budget(&self.lua)?;
+        }
+        Ok(selected)
     }
 }

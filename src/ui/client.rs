@@ -892,33 +892,40 @@ impl Dashboard {
         }
         // Project the same active workspace before narrowing the built-in list to
         // a particular session, tab or archive. No raw host panel crosses into Lua.
-        let projects = self
-            .workspace
-            .as_ref()
-            .map(|_| Projects::load(config))
-            .transpose()?;
+        // A missing workspace map must never broaden a scoped pane. In All
+        // sessions, unreadable metadata should not prevent opening a reader.
+        let projects = if self.workspace.is_some() {
+            Projects::load(config)?
+        } else if self.plug.needs_workspace_names() {
+            Projects::load(config).unwrap_or_default()
+        } else {
+            Projects::default()
+        };
         let mut seen = std::collections::HashSet::new();
         let visible = rows
             .iter()
-            .filter(|row| {
+            .filter_map(|row| {
                 let session = session_key(row);
-                !row.archived
-                    && !self
+                let workspace = projects.owner(&session);
+                if row.archived
+                    || self
                         .sessions
                         .records
                         .get(&session)
                         .is_some_and(|s| s.archived)
-                    && projects
-                        .as_ref()
-                        .is_none_or(|p| Some(p.owner(&session)) == self.workspace.as_deref())
-                    && seen.insert(address(row))
-            })
-            .map(|row| {
+                    || self
+                        .workspace
+                        .as_deref()
+                        .is_some_and(|name| name != workspace)
+                    || !seen.insert(address(row))
+                {
+                    return None;
+                }
                 let online = self
                     .hosts
                     .iter()
                     .any(|h| h.host == row.execution_host && h.online);
-                plug::summary(row, online)
+                Some(plug::summary(row, online, workspace))
             })
             .collect();
         self.plug.observe(visible);
@@ -978,7 +985,7 @@ impl Dashboard {
             })
             .cloned()
             .collect();
-        if let (Some(workspace), Some(projects)) = (&self.workspace, projects) {
+        if let Some(workspace) = &self.workspace {
             rows.retain(|row| projects.owner(&session_key(row)) == workspace);
             self.empty_sessions
                 .retain(|s| projects.owner(&s.key()) == workspace);
@@ -2361,6 +2368,7 @@ pub async fn run_view(
     let mut last_tmux = None;
     let mut shortcuts = Shortcuts::default();
     let mut reader_prefix = ReaderPrefix::Idle;
+    let mut deferred = None;
     let mut terminal = Terminal::open()?;
     let mut next = Instant::now() + REFRESH;
     loop {
@@ -2399,10 +2407,21 @@ pub async fn run_view(
         {
             poll_for = poll_for.min(Duration::from_millis(40));
         }
-        if !event::poll(poll_for)? {
+        let input = if let Some(event) = deferred.take() {
+            event
+        } else if event::poll(poll_for)? {
+            event::read()?
+        } else {
+            continue;
+        };
+        // Preserve type-ahead across asynchronous Lua calls. Query edits can
+        // supersede previous edits, but selection must use the latest results.
+        if app.plug.defer_input(&input) {
+            deferred = Some(input);
+            tokio::time::sleep(Duration::from_millis(2)).await;
             continue;
         }
-        match event::read()? {
+        match input {
             Event::Resize(..) => terminal.resized(),
             Event::Key(key) if closing && key.kind != KeyEventKind::Release => {
                 panes.closing = false;
