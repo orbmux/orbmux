@@ -36,8 +36,6 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "Ask Codex to create or update this project’s AGENTS.md",
     ),
     ("rename", "Rename this Orbmux thread"),
-    ("pwd", "Show the working directory on the execution host"),
-    ("cwd", "Show the working directory (alias for /pwd)"),
     (
         "native",
         "Show how to open this session in Codex’s full terminal menu",
@@ -54,15 +52,13 @@ impl Runtime {
         let name = invocation.name.as_str();
         let args = invocation.arguments.trim();
         match name {
-            "status" | "diff" | "pwd" | "cwd" | "init" | "compact" | "plugins" | "apps"
-            | "native" => {
+            "status" | "diff" | "init" | "compact" | "plugins" | "apps" | "native" => {
                 ensure!(args.is_empty(), "/{name} takes no arguments");
             }
             "mcp" => ensure!(matches!(args, "" | "verbose"), "use /mcp or /mcp verbose"),
             _ => {}
         }
         match name {
-            "pwd" | "cwd" => return Ok(context.directory.display().to_string()),
             "native" => {
                 let threads = self.lock();
                 let state = threads.store.data.thread(key)?;

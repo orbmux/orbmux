@@ -67,6 +67,71 @@ fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
 }
 
 #[test]
+fn prefix_d_archives_in_orbmux_and_prefix_a_still_switches_views() {
+    let mut orb = Orb::new();
+    orb.start();
+    let rig = Rig::start(&orb);
+    rig.server.run(&["set", "-g", "prefix2", "C-g"]);
+    let detach = || rig.server.run(&["list-keys", "-T", "prefix", "d"]);
+    let native = detach();
+    rig.install();
+    assert_eq!(detach(), native);
+
+    let client = rig.attach("plain");
+    let source = client.where_am_i();
+    client.keys(&["C-b", "a"]);
+    client.shows("Enter open");
+    client.keys(&["Enter", "?"]);
+    client.shows("Ctrl+b d archive thread");
+    client.keys(&["Escape"]);
+    client.shows("Esc dashboard");
+    client.keys(&["i", "draft"]);
+    client.shows("› draft");
+    client.keys(&["C-g"]);
+    client.shows("[0] default");
+    client.shows("Ctrl+b d archive");
+    client.keys(&["d"]);
+    client.shows("No threads");
+    assert_eq!(orb.run(&["status"])["summary"]["archived"], true);
+    assert_eq!(orb.run(&["session", "devbox/default"])["archived"], false);
+
+    client.keys(&["A", "r", "Enter"]);
+    client.shows("› draft");
+    client.keys(&["Escape"]);
+    client.shows("Esc dashboard");
+    client.keys(&["Escape"]);
+    client.shows("Enter open");
+    client.keys(&["C-b", "d"]);
+    client.shows("No threads");
+    assert_eq!(orb.run(&["status"])["summary"]["archived"], true);
+    client.keys(&["C-b", "s"]);
+    client.shows("Active sessions");
+    client.keys(&["C-b", "d"]);
+    client.shows("Archived devbox / default.");
+    client.keys(&["C-b", "a"]);
+    client.at(&source);
+}
+
+#[test]
+fn configured_switch_on_d_takes_priority_over_archive() {
+    let mut orb = Orb::new();
+    orb.start();
+    let rig = Rig::start(&orb);
+    rig.server.run(&["set", "-g", "@orbmux-key", "d"]);
+    rig.install();
+    let client = rig.attach("plain");
+    let source = client.where_am_i();
+    client.keys(&["C-b", "d"]);
+    let frame = client.orbmux_frame();
+    assert!(frame.contains("Ctrl+b d switch view"));
+    assert!(frame.contains("a archive"));
+    assert!(!frame.contains("Ctrl+b d archive"));
+    client.keys(&["C-b", "d"]);
+    client.at(&source);
+    assert_eq!(orb.run(&["status"])["summary"]["archived"], false);
+}
+
+#[test]
 fn numbers_open_sessions_and_threads_with_the_viewing_sessions_base_index() {
     let mut orb = Orb::new();
     orb.start();

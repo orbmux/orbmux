@@ -32,6 +32,7 @@ pub enum Entry {
     Interrupted(String),
 }
 
+#[derive(Clone)]
 pub enum Anchor {
     Latest,
     Offscreen,
@@ -48,19 +49,23 @@ pub struct ThreadFrame {
     top: usize,
     max_top: usize,
     pub page_rows: usize,
-    blocks: Vec<Block>,
+    transcript: Option<Box<Transcript>>,
 }
 
 impl ThreadFrame {
+    fn blocks(&self) -> &[Block] {
+        self.transcript.as_ref().map_or(&[], |body| &body.blocks)
+    }
+
     /// Prefer the activity group at the top of the reader, then the next group.
     pub fn nearest_tools(&self, entries: &[Entry]) -> Option<usize> {
-        let first = self
-            .blocks
+        let blocks = self.blocks();
+        let first = blocks
             .partition_point(|b| b.row <= self.top)
             .saturating_sub(1);
-        self.blocks[first..]
+        blocks[first..]
             .iter()
-            .chain(self.blocks[..first].iter().rev())
+            .chain(blocks[..first].iter().rev())
             .find(|b| matches!(entries.get(b.entry), Some(Entry::Tool { .. })))
             .map(|b| b.entry)
     }
@@ -118,11 +123,10 @@ impl ThreadView {
 
     pub fn scroll_by(&mut self, frame: &ThreadFrame, delta: isize) {
         let top = frame.top.saturating_add_signed(delta);
+        let blocks = frame.blocks();
         if top >= frame.max_top {
             self.position = Position::Bottom;
-        } else if let Some(b) =
-            frame.blocks[..frame.blocks.partition_point(|b| b.row <= top)].last()
-        {
+        } else if let Some(b) = blocks[..blocks.partition_point(|b| b.row <= top)].last() {
             self.position = Position::At {
                 entry: b.entry,
                 line: top - b.row,
@@ -139,6 +143,44 @@ impl ThreadView {
         theme: Theme,
         keys: &[String],
     ) -> ThreadFrame {
+        let body = (width > 0 && height > 0)
+            .then(|| Box::new(self.transcript(summary, entries, width - 2 * gutter(width), theme)));
+        self.viewport(summary, body, width, height, theme, keys)
+    }
+
+    /// Only pass a previous frame from the same conversation snapshot. The
+    /// composer and scrolling change the viewport without rewrapping history.
+    pub fn render_cached(
+        &self,
+        summary: &ThreadSummary,
+        entries: &[Entry],
+        (width, height): (usize, usize),
+        theme: Theme,
+        keys: &[String],
+        previous: Option<ThreadFrame>,
+    ) -> ThreadFrame {
+        if width > 0
+            && height > 0
+            && let Some(body) = previous.and_then(|frame| frame.transcript)
+            && body.width == width - 2 * gutter(width)
+            && body.theme == theme
+            && body.expanded == self.expanded
+            && body.question_position == self.question_position
+        {
+            return self.viewport(summary, Some(body), width, height, theme, keys);
+        }
+        self.render(summary, entries, width, height, theme, keys)
+    }
+
+    fn viewport(
+        &self,
+        summary: &ThreadSummary,
+        body: Option<Box<Transcript>>,
+        width: usize,
+        height: usize,
+        theme: Theme,
+        keys: &[String],
+    ) -> ThreadFrame {
         let mut frame = ThreadFrame {
             lines: Vec::new(),
             cursor: None,
@@ -146,11 +188,11 @@ impl ThreadView {
             top: 0,
             max_top: 0,
             page_rows: 0,
-            blocks: Vec::new(),
+            transcript: body,
         };
-        if width == 0 || height == 0 {
+        let Some(transcript) = frame.transcript.as_deref() else {
             return frame;
-        }
+        };
         let margin = gutter(width);
         let inner = width - 2 * margin;
         let mut name = inline(&summary.thread_name);
@@ -183,10 +225,9 @@ impl ThreadView {
         if height >= 17 {
             header.push(muted(&"─".repeat(width)));
         }
-        let transcript = self.transcript(summary, entries, inner, theme);
         let (footer, cursor) = self.footer(
             summary,
-            &transcript,
+            transcript,
             inner,
             height.saturating_sub(header.len()).max(1),
             theme,
@@ -209,16 +250,20 @@ impl ThreadView {
         }
         .min(frame.max_top);
         frame.anchor = if transcript.anchor_visible(frame.top, available) {
-            transcript.anchor
+            transcript.anchor.clone()
         } else {
             Anchor::Offscreen
         };
-        frame.blocks = transcript.blocks;
         let header_rows = header.len();
         frame.lines = header;
-        frame
-            .lines
-            .extend(transcript.lines.into_iter().skip(frame.top).take(available));
+        frame.lines.extend(
+            transcript
+                .lines
+                .iter()
+                .skip(frame.top)
+                .take(available)
+                .cloned(),
+        );
         let footer_row = height - footer.len();
         let outcome_visible = transcript
             .outcome_row
@@ -251,6 +296,10 @@ impl ThreadView {
         theme: Theme,
     ) -> Transcript {
         let mut body = Transcript {
+            width,
+            theme,
+            expanded: self.expanded.clone(),
+            question_position: self.question_position,
             lines: Vec::new(),
             blocks: Vec::new(),
             anchor: Anchor::Latest,
@@ -502,6 +551,10 @@ impl ThreadView {
 }
 
 struct Transcript {
+    width: usize,
+    theme: Theme,
+    expanded: HashSet<usize>,
+    question_position: Option<(usize, usize)>,
     lines: Vec<String>,
     blocks: Vec<Block>,
     anchor: Anchor,

@@ -359,7 +359,8 @@ async fn start_codex_turn(
         .map(text_input)
         .collect();
     input.extend(skill_input);
-    let mut start = json!({"threadId":thread, "input":input});
+    // A resumed session may have been opened in a different directory before /cd.
+    let mut start = json!({"threadId":thread, "input":input, "cwd":request.directory});
     // Keep teammate commands out of operator input, including on resume.
     let mut context = json!({});
     for report in &request.teammate_status {
@@ -382,9 +383,6 @@ async fn start_codex_turn(
         });
     }
     apply_service_tier(&mut start, request);
-    if request.test_run.is_some() || request.repair_attempt_id.is_some() {
-        start["cwd"] = json!(request.directory);
-    }
     turn_id(&peer.call("turn/start", start).await?)
 }
 

@@ -1,6 +1,7 @@
 mod command_line;
 mod panes;
 mod plug;
+mod refresh;
 use super::{
     autopilot::{Details as PilotDetails, Panel as PilotPanel},
     commands::{self, Picker as CommandPicker},
@@ -88,6 +89,7 @@ fn session_panel<'a>(row: &'a ThreadSummary, ancestors: &[String]) -> Panel<'a> 
 }
 
 struct Conversation {
+    revision: Option<Uuid>,
     autopilot: PilotDetails,
     summary: ThreadSummary,
     active_turn_id: Option<String>,
@@ -100,6 +102,11 @@ struct Conversation {
     command_context: agent_commands::CommandContext,
     location: String,
     working_directory: Option<PathBuf>,
+}
+
+enum ReaderUpdate {
+    Full(Box<Conversation>, Option<agent_commands::Menu>),
+    Checkout(Option<Checkout>, Option<String>),
 }
 
 impl Conversation {
@@ -130,71 +137,83 @@ impl Conversation {
         !self.saved_draft && !self.autopilot.has_goal() && self.summary.status == Status::Parked
     }
 
+    fn set_location(&mut self, checkout: Option<Checkout>, error: Option<String>) {
+        let directory = &self.command_context.directory;
+        self.working_directory = error.is_none().then(|| directory.clone());
+        self.location = match (checkout, error) {
+            (Some(tree), _) => format!(
+                "{} · {}",
+                tree.branch.as_deref().unwrap_or("detached HEAD"),
+                directory.display()
+            ),
+            (_, Some(error)) => format!("{} · {error}", directory.display()),
+            _ => directory.display().to_string(),
+        };
+    }
+
     async fn load(
         api: &Api<'_>,
         key: &str,
         with_menu: bool,
-    ) -> Result<(Self, Option<agent_commands::Menu>)> {
+        since: Option<Uuid>,
+    ) -> Result<ReaderUpdate> {
         #[derive(serde::Deserialize)]
         struct Snapshot {
-            #[serde(flatten)]
-            state: State,
+            reader_revision: Option<Uuid>,
             summary: ThreadSummary,
             default_provider: Option<Provider>,
             command_menu: Option<agent_commands::Menu>,
             checkout: Option<Checkout>,
             checkout_error: Option<String>,
         }
-        let mut request = api.get("/status").query(&[("thread", key)]);
+        let mut request = api
+            .get("/status")
+            .query(&[("thread", key), ("reader", "true")]);
         if with_menu {
             request = request.query(&[("command_menu", true)]);
+        } else if let Some(revision) = since {
+            request = request.query(&[("since", revision)]);
         }
+        // Read metadata without buffering the flattened event log in serde.
+        // Older daemons omit the revision and always return the full state.
+        let body = api::body(request).await?;
         let Snapshot {
-            state,
+            reader_revision,
             summary,
             default_provider,
             command_menu,
             checkout,
             checkout_error,
-        } = api::json(request).await?;
-        ensure!(
-            state.thread == key && address(&summary) == key,
-            "orb returned a different thread"
-        );
-        let working_directory = checkout_error
-            .is_none()
-            .then(|| state.context.directory.clone());
-        let location = match (checkout, checkout_error) {
-            (Some(tree), _) => format!(
-                "{} · {}",
-                tree.branch.as_deref().unwrap_or("detached HEAD"),
-                tree.root.display()
+        } = serde_json::from_str(&body)?;
+        ensure!(address(&summary) == key, "orb returned a different thread");
+        if !with_menu && since.is_some() && since == reader_revision {
+            return Ok(ReaderUpdate::Checkout(checkout, checkout_error));
+        }
+        let state: State = serde_json::from_str(&body)?;
+        drop(body);
+        ensure!(state.thread == key, "orb returned a different thread");
+        let mut data = Self {
+            revision: reader_revision,
+            command_context: agent_commands::CommandContext::new(
+                &state,
+                default_provider.unwrap_or_default(),
             ),
-            (_, Some(error)) => format!("{} · {error}", state.context.directory.display()),
-            _ => state.context.directory.display().to_string(),
+            autopilot: PilotDetails::from_thread(&state, &summary),
+            summary,
+            questions: crate::catalog::optional_questions(&state)
+                .cloned()
+                .collect(),
+            can_configure: state.can_configure_provider(),
+            active_turn_id: state.active.as_ref().map(|turn| turn.id.clone()),
+            provider_settings: state.provider_settings.clone(),
+            default_provider,
+            saved_draft: state.draft.is_some(),
+            location: String::new(),
+            working_directory: None,
+            entries: live::transcript(state),
         };
-        Ok((
-            Self {
-                command_context: agent_commands::CommandContext::new(
-                    &state,
-                    default_provider.unwrap_or_default(),
-                ),
-                autopilot: PilotDetails::from_thread(&state, &summary),
-                summary,
-                entries: live::transcript(&state),
-                questions: crate::catalog::optional_questions(&state)
-                    .cloned()
-                    .collect(),
-                can_configure: state.can_configure_provider(),
-                active_turn_id: state.active.map(|turn| turn.id),
-                provider_settings: state.provider_settings,
-                default_provider,
-                saved_draft: state.draft.is_some(),
-                location,
-                working_directory,
-            },
-            command_menu,
-        ))
+        data.set_location(checkout, checkout_error);
+        Ok(ReaderUpdate::Full(Box::new(data), command_menu))
     }
 }
 
@@ -204,6 +223,7 @@ struct Reader {
     command_output: Option<commands::Output>,
     key: String,
     data: Conversation,
+    loaded_at: Instant,
     view: ThreadView,
     shown: Option<ThreadFrame>,
     // Capture the request when composing begins, even if a new snapshot arrives.
@@ -213,7 +233,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn supports_commands(&self) -> bool {
+    fn has_agent_commands(&self) -> bool {
         matches!(
             self.data
                 .provider_settings
@@ -238,17 +258,21 @@ impl Reader {
         let visible = self.command_output.is_none()
             && matches!(self.pilot_panel, PilotPanel::Closed)
             && self.answer_to.is_none()
-            && self.view.draft.as_deref().is_some_and(|text| {
-                commands::command_text(text)
-                    && (self.supports_commands() || matches!(text, "/" | "/commands"))
-            });
+            && self
+                .view
+                .draft
+                .as_deref()
+                .is_some_and(|text| commands::command_text(text, self.has_agent_commands()));
         if visible {
             self.commands
                 .update(self.view.draft.as_deref().unwrap(), false)
                 .await;
             if !self.view.selecting_command {
                 self.commands.reset();
-                if !self.commands.reusable() {
+                if self.has_agent_commands()
+                    && self.data.working_directory.is_some()
+                    && !self.commands.reusable()
+                {
                     self.load_commands(api, false);
                 }
             }
@@ -309,7 +333,8 @@ impl Reader {
                     if self.native
                         && self.view.first_prompt
                         && self.data.can_configure
-                        && command.provider == Provider::Codex
+                        && (command.provider == Provider::Codex
+                            || agent_commands::directory_command(&command.name))
                     {
                         self.view.draft = Some(String::new());
                     }
@@ -326,29 +351,44 @@ impl Reader {
 
     async fn refresh(&mut self, api: &Api<'_>, with_menu: bool) -> Result<()> {
         let started = Instant::now();
-        let (mut next, menu) = Conversation::load(api, &self.key, with_menu).await?;
-        next.focus_question(self.answer_to.as_ref().or(self.selected_question.as_ref()));
-        if self.data.command_context != next.command_context
-            || self.data.working_directory != next.working_directory
-        {
-            let menu = menu.or_else(|| {
-                if !with_menu && next.working_directory.is_some() {
-                    next.command_context.codex_builtins()
-                } else {
-                    None
+        let next = Conversation::load(api, &self.key, with_menu, None).await?;
+        self.apply_snapshot(started, next, with_menu);
+        Ok(())
+    }
+
+    fn apply_snapshot(&mut self, started: Instant, update: ReaderUpdate, with_menu: bool) {
+        self.loaded_at = started;
+        let was_available = self.data.working_directory.is_some();
+        let (context_changed, menu) = match update {
+            ReaderUpdate::Checkout(checkout, error) => {
+                self.data.set_location(checkout, error);
+                (false, None)
+            }
+            ReaderUpdate::Full(mut next, menu) => {
+                next.focus_question(self.answer_to.as_ref().or(self.selected_question.as_ref()));
+                if next.summary.pending_request.is_some()
+                    && next.summary.pending_request != self.data.summary.pending_request
+                {
+                    self.view.request_arrived();
                 }
+                let changed = self.data.command_context != next.command_context;
+                self.shown = None;
+                self.data = *next;
+                self.view.first_prompt &= self.data.needs_first_prompt();
+                (changed, menu)
+            }
+        };
+        if context_changed || was_available != self.data.working_directory.is_some() {
+            let menu = menu.or_else(|| {
+                (!with_menu).then(|| {
+                    self.data
+                        .command_context
+                        .builtins(self.data.working_directory.is_some())
+                })
             });
             self.commands = CommandPicker::new(menu, started);
             self.view.selecting_command = false;
         }
-        if next.summary.pending_request.is_some()
-            && next.summary.pending_request != self.data.summary.pending_request
-        {
-            self.view.request_arrived();
-        }
-        self.data = next;
-        self.view.first_prompt &= self.data.needs_first_prompt();
-        Ok(())
     }
 
     fn pilot_key(&self, key: char) -> char {
@@ -368,7 +408,7 @@ impl Reader {
         if active && (self.view.draft.is_none() || self.view.reply_parked) {
             hints.push("Esc interrupt".into());
         }
-        if self.supports_commands() && self.answer_to.is_none() && !self.view.selecting_command {
+        if self.answer_to.is_none() && !self.view.selecting_command {
             hints.push("/ commands".into());
         }
         if self.data.can_configure {
@@ -427,13 +467,13 @@ impl Reader {
                     .rows(text, w - 2 * margin, h.saturating_sub(5).min(5), theme)
             })
             .unwrap_or_default();
-        let mut frame = self.view.render(
+        let mut frame = self.view.render_cached(
             &self.data.summary,
             &self.data.entries,
-            w,
-            h - suggestions.len(),
+            (w, h - suggestions.len()),
             theme,
             &keys,
+            self.shown.take(),
         );
         let mut lines = std::mem::take(&mut frame.lines);
         let cursor = frame.cursor;
@@ -697,6 +737,7 @@ impl ReaderPrefix {
 
 struct Dashboard {
     plug: plug::Pane,
+    pending: Option<refresh::Pending>,
     screen: Screen,
     reader_views: HashMap<String, (ThreadView, Option<PendingRequest>)>,
     starting_directory: PathBuf,
@@ -731,6 +772,7 @@ impl Dashboard {
     ) -> Self {
         Self {
             plug: plug::Pane::new(),
+            pending: None,
             has_tmux_target: attached,
             can_quit: !attached,
             own_status_line: attached || std::env::var_os("TMUX").is_none(),
@@ -847,6 +889,7 @@ impl Dashboard {
     }
 
     async fn refresh(&mut self, api: &Api<'_>, config: &Config) -> Result<()> {
+        self.pending = None;
         match &mut self.screen {
             Screen::List
             | Screen::New {
@@ -870,8 +913,16 @@ impl Dashboard {
     }
 
     async fn refresh_list(&mut self, api: &Api<'_>, config: &Config, mode: ListMode) -> Result<()> {
-        let panels: Vec<HostPanel> = api::json(api.get("/hosts")).await?;
-        let local: Vec<Session> = api::json(api.get("/sessions")).await?;
+        self.pending = None;
+        self.apply_list(config, mode, refresh::List::load(api).await?)
+    }
+
+    fn apply_list(
+        &mut self,
+        config: &Config,
+        mode: ListMode,
+        refresh::List { panels, local }: refresh::List,
+    ) -> Result<()> {
         let mut rows = Vec::new();
         self.hosts.clear();
         self.sessions.records.clear();
@@ -1016,8 +1067,12 @@ impl Dashboard {
         if matches!(&self.screen, Screen::Thread(reader) if reader.key == key) {
             return Ok(());
         }
+        self.pending = None;
         let started = Instant::now();
-        let (mut data, menu) = Conversation::load(api, &key, true).await?;
+        let ReaderUpdate::Full(mut data, menu) = Conversation::load(api, &key, true, None).await?
+        else {
+            anyhow::bail!("missing initial reader snapshot");
+        };
         self.remember_reader();
         self.selected.clone_from(&key);
         self.current_thread.clone_from(&key);
@@ -1034,7 +1089,8 @@ impl Dashboard {
         }
         self.screen = Screen::Thread(Box::new(Reader {
             key,
-            data,
+            data: *data,
+            loaded_at: started,
             view,
             shown: None,
             pilot_panel: PilotPanel::Closed,
@@ -1113,14 +1169,8 @@ impl Dashboard {
         };
         if self.list_mode == ListMode::Sessions {
             return (
-                self.sessions.frame(
-                    host,
-                    &self.rows,
-                    self.settings.base_index,
-                    (w, h),
-                    theme,
-                    offline,
-                ),
+                self.sessions
+                    .frame(host, &self.rows, &self.settings, (w, h), theme, offline),
                 None,
             );
         }
@@ -1190,14 +1240,11 @@ impl Dashboard {
         let mut hints = Vec::new();
         if !self.rows.is_empty() {
             hints.push("digit / Enter open".into());
-            hints.push(
-                if self.archived_threads {
-                    "r restore"
-                } else {
-                    "a archive"
-                }
-                .into(),
-            );
+            hints.push(if self.archived_threads {
+                "r restore".into()
+            } else {
+                terminal::archive_hint(&self.settings).unwrap_or_else(|| "a archive".into())
+            });
         }
         hints.push(
             if self.archived_threads {
@@ -1439,11 +1486,22 @@ impl Dashboard {
                 "{} open numbered row or switch threads",
                 b.sequence("digit")
             ));
-            if self.focused_thread().is_some() {
+            if let Some(thread) = self.focused_thread() {
                 keys.push(format!("{} rename thread", b.sequence(",")));
+                if !thread.archived
+                    && let Some(hint) = terminal::archive_hint(b)
+                {
+                    keys.push(format!("{hint} thread"));
+                }
                 if matches!(self.screen, Screen::Thread(_)) {
                     keys.push(b.sequence("show threads in this session"));
                 }
+            } else if matches!(self.screen, Screen::List)
+                && self.list_mode == ListMode::Sessions
+                && !self.sessions.archived
+                && let Some(hint) = terminal::archive_hint(b)
+            {
+                keys.push(format!("{hint} session"));
             }
         }
         if let Screen::Thread(r) = &self.screen {
@@ -1464,9 +1522,7 @@ impl Dashboard {
             if r.data.questions.len() > 1 {
                 keys.push("Tab next question".into());
             }
-            if r.supports_commands() {
-                keys.push("/ agent commands".into());
-            }
+            keys.push("/ commands · /cd <path> change directory".into());
             if r.data.can_configure {
                 keys.push("F2 choose provider and model".into());
             }
@@ -1610,20 +1666,40 @@ impl Dashboard {
         };
         check_text(text)?;
         let host = picker.as_ref().map_or(config.host(), |p| p.host.as_str());
-        let title = clip(text.trim().lines().next().unwrap_or(""), 60);
+        // /cd opens an empty reader just like a new tmux thread. Resolve remote
+        // paths and home directories on the selected execution host.
+        let cd = text
+            .strip_prefix("/cd")
+            .filter(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+            .map(agent_commands::directory_argument)
+            .transpose()?;
+        let local = host == config.host();
+        let directory = match cd {
+            Some(path) if local && !path.starts_with("~") && !path.starts_with("$HOME") => {
+                Some(directory.join(path))
+            }
+            Some(path) => Some(path.to_owned()),
+            None => local.then(|| directory.clone()),
+        };
+        let empty = cd.is_some();
+        let title = if empty {
+            "New thread".into()
+        } else {
+            clip(text.trim().lines().next().unwrap_or(""), 60)
+        };
         let draft = ParkDraft {
             session: session.clone(),
             session_name: Some(name.clone()),
             name: title,
-            directory: (host == config.host()).then(|| directory.clone()),
+            directory,
             provider_settings: provider_settings.clone(),
             private_checkout: None,
-            text: text.clone(),
+            text: if empty { String::new() } else { text.clone() },
         };
         let placement = Placement {
             host: Some(host.into()),
-            request_id: Some(*request_id),
-            empty_thread_id: None,
+            request_id: (!empty).then_some(*request_id),
+            empty_thread_id: empty.then_some(*request_id),
         };
         let saved: ThreadSummary =
             api::json(api.post("/threads").query(&placement).json(&draft)).await?;
@@ -1631,10 +1707,15 @@ impl Dashboard {
         self.selected = address(&saved);
         // Once parked, a failed send or refresh must never create a second thread.
         self.screen = Screen::List;
-        if send {
+        if send || empty {
             self.open(api, self.selected.clone()).await?;
-            if let Screen::Thread(reader) = &self.screen {
-                reader.command(api, Control::Send).await?;
+            if let Screen::Thread(reader) = &mut self.screen {
+                if empty {
+                    self.notice = format!("Working directory · {}", reader.data.location);
+                    reader.begin_reply();
+                } else {
+                    reader.command(api, Control::Send).await?;
+                }
             }
         }
         self.refresh(api, config).await
@@ -1952,11 +2033,14 @@ impl Dashboard {
             self.help = true;
             return Ok(false);
         }
-        if matches!(self.screen, Screen::List)
-            && let Some(index) = terminal::list_index(key, self.settings.base_index)
-        {
-            self.open_index(api, config, index).await?;
-            return Ok(false);
+        if matches!(self.screen, Screen::List) {
+            if let Some(index) = terminal::list_index(key, self.settings.base_index) {
+                self.open_index(api, config, index).await?;
+                return Ok(false);
+            }
+            if let Key::Char(c @ ('a' | 'r')) = key.code {
+                return self.change_archive(api, config, c == 'a').await;
+            }
         }
         if matches!(self.screen, Screen::List) && self.list_mode == ListMode::Sessions {
             match key.code {
@@ -1966,12 +2050,6 @@ impl Dashboard {
                 Key::Tab => {
                     self.sessions.archived = !self.sessions.archived;
                     self.sessions.reconcile();
-                }
-                Key::Char('a') if !self.sessions.archived => {
-                    self.change_archive(api, config, true).await?
-                }
-                Key::Char('r') if self.sessions.archived => {
-                    self.change_archive(api, config, false).await?
                 }
                 Key::Char('d') if self.sessions.current().is_some() => {
                     self.screen = Screen::Delete(
@@ -2017,21 +2095,6 @@ impl Dashboard {
                     self.archived_threads = !self.archived_threads;
                     self.scroll = 0;
                     self.refresh(api, config).await?;
-                }
-                Key::Char('a' | 'r') => {
-                    if let Some(i) = self.selected_index() {
-                        let row = &self.rows[i];
-                        let archived = key.code == Key::Char('a');
-                        if archived != row.archived {
-                            api::body(
-                                api.control(Control::ArchiveThread { archived })
-                                    .query(&thread_target(row)),
-                            )
-                            .await?;
-                            self.archived_threads = false;
-                            self.refresh(api, config).await?;
-                        }
-                    }
                 }
                 Key::Char('p') if self.selected_index().is_some() => {
                     self.screen = Screen::Pairs(
@@ -2096,19 +2159,7 @@ impl Dashboard {
                     }
                     Key::F(6) if reader.view.draft.is_none() => {
                         let archived = !s.archived;
-                        reader
-                            .command(api, Control::ArchiveThread { archived })
-                            .await?;
-                        if self.native_reader.is_some() {
-                            if archived {
-                                return Ok(true);
-                            }
-                        } else {
-                            self.remember_reader();
-                            self.screen = Screen::List;
-                            self.archived_threads = false;
-                        }
-                        self.refresh(api, config).await?;
+                        return self.change_archive(api, config, archived).await;
                     }
                     Key::Esc | Key::Backspace => {
                         if key.code == Key::Esc
@@ -2209,8 +2260,16 @@ impl Dashboard {
         api: &Api<'_>,
         config: &Config,
         archived: bool,
-    ) -> Result<()> {
-        if let Some(session) = self.sessions.current() {
+    ) -> Result<bool> {
+        if self.help || self.plug.overlay() {
+            return Ok(false);
+        }
+        self.notice.clear();
+        self.sessions.feedback = None;
+        if matches!(self.screen, Screen::List) && self.list_mode == ListMode::Sessions {
+            let Some(session) = self.sessions.current().filter(|s| s.archived != archived) else {
+                return Ok(false);
+            };
             let updated: Session = api::json(api.set_archived(session.key(), archived)).await?;
             let verb = if archived { "Archived" } else { "Restored" };
             self.sessions.archived = false;
@@ -2218,9 +2277,26 @@ impl Dashboard {
                 "{verb} {} / {}.",
                 updated.session_host, updated.session_name
             ));
-            self.refresh(api, config).await?;
+        } else if let Some(thread) = self.focused_thread().filter(|t| t.archived != archived) {
+            api::body(
+                api.control(Control::ArchiveThread { archived })
+                    .query(&thread_target(thread)),
+            )
+            .await?;
+            if self.native_reader.is_some() {
+                if archived {
+                    return Ok(true);
+                }
+            } else {
+                self.remember_reader();
+                self.screen = Screen::List;
+                self.archived_threads = false;
+            }
+        } else {
+            return Ok(false);
         }
-        Ok(())
+        self.refresh(api, config).await?;
+        Ok(false)
     }
 }
 
@@ -2248,6 +2324,7 @@ fn compose_frame(
         [
             "Enter send".into(),
             "F5 draft".into(),
+            "/cd <path> directory".into(),
             "F2 provider".into(),
             "Ctrl+G editor".into(),
             "Esc cancel".into(),
@@ -2377,14 +2454,13 @@ pub async fn run_view(
             reader_prefix.show_list(panes.active(), api, config).await;
             next = Instant::now() + REFRESH;
         }
-        if Instant::now() >= next {
-            for pane in &mut panes.items {
-                let app = &mut pane.app;
-                app.connection_error = match app.refresh(api, config).await {
-                    Ok(()) => String::new(),
-                    Err(e) => format!("Disconnected · {e}"),
-                };
-            }
+        let due = Instant::now() >= next;
+        let mut refreshing = false;
+        for pane in &mut panes.items {
+            pane.app.poll_refresh(api, config, due).await;
+            refreshing |= pane.app.pending.is_some();
+        }
+        if due {
             next = Instant::now() + REFRESH;
         }
         plugins.poll(&mut panes);
@@ -2403,7 +2479,8 @@ pub async fn run_view(
         let mut poll_for = next
             .saturating_duration_since(Instant::now())
             .min(plug_poll);
-        if matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
+        if refreshing
+            || matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
         {
             poll_for = poll_for.min(Duration::from_millis(40));
         }
@@ -2511,6 +2588,11 @@ pub async fn run_view(
                             }
                         }
                         Shortcut::RenameThread => app.rename_thread(),
+                        Shortcut::Archive => {
+                            if let Err(e) = app.change_archive(api, config, true).await {
+                                app.notice = e.to_string();
+                            }
+                        }
                         Shortcut::Sessions => {
                             app.show_sessions();
                             next = Instant::now();

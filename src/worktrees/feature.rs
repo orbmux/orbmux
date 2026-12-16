@@ -17,20 +17,77 @@ pub struct ThreadCheckout {
 pub enum Binding {
     Directory(PathBuf),
     Git(ThreadCheckout),
+    Explicit(ThreadDirectory),
 }
 
-impl Binding {
-    pub fn from_start(path: &Path) -> Result<Self> {
+/// An explicit /cd keeps the requested subdirectory, even inside a worktree.
+pub struct ThreadDirectory {
+    pub path: PathBuf,
+    checkout: Option<ThreadCheckout>,
+}
+
+impl ThreadDirectory {
+    pub fn resolve(base: &Path, path: &Path) -> Result<Self> {
+        let path = if let Ok(relative) = path
+            .strip_prefix("~")
+            .or_else(|_| path.strip_prefix("$HOME"))
+        {
+            let home = std::env::var_os("HOME")
+                .filter(|h| Path::new(h).is_absolute())
+                .context("HOME is unavailable on the execution host")?;
+            PathBuf::from(home).join(relative)
+        } else {
+            base.join(path)
+        };
+        Self::open(&path)
+    }
+
+    fn open(path: &Path) -> Result<Self> {
         let directory = path
             .canonicalize()
             .map_err(|e| anyhow::anyhow!("cannot open thread directory {}: {e}", path.display()))?;
         ensure!(directory.is_dir(), "thread directory must be a directory");
-        Ok(match git::discover(&directory)? {
-            Some(checkout) => Self::Git(ThreadCheckout {
-                root: checkout.root,
-                private: false,
-            }),
-            None => Self::Directory(directory),
+        let checkout = git::discover(&directory)?.map(|checkout| ThreadCheckout {
+            root: checkout.root,
+            private: false,
+        });
+        Ok(Self {
+            path: directory,
+            checkout,
+        })
+    }
+
+    /// Keep a private reservation while moving within the same checkout.
+    pub fn bind(
+        self,
+        threads: &mut BTreeMap<String, ThreadCheckout>,
+        key: &str,
+    ) -> Result<PathBuf> {
+        if let Some(mut checkout) = self.checkout {
+            ensure!(
+                !threads.iter().any(|(owner, tree)| {
+                    owner != key && tree.private && tree.root == checkout.root
+                }),
+                "checkout {} is private to another thread",
+                checkout.root.display()
+            );
+            checkout.private = threads
+                .get(key)
+                .is_some_and(|old| old.private && old.root == checkout.root);
+            threads.insert(key.into(), checkout);
+        } else {
+            threads.remove(key);
+        }
+        Ok(self.path)
+    }
+}
+
+impl Binding {
+    pub fn from_start(path: &Path) -> Result<Self> {
+        let directory = ThreadDirectory::open(path)?;
+        Ok(match directory.checkout {
+            Some(checkout) => Self::Git(checkout),
+            None => Self::Directory(directory.path),
         })
     }
 
@@ -40,6 +97,16 @@ impl Binding {
                 root: git::reuse(&workspace.join(private))?.root,
                 private: true,
             }));
+        }
+        // An empty composer with an explicit path was opened by /cd. Standard
+        // drafts still use their starting path only to find the session checkout.
+        if draft.text.is_empty()
+            && let Some(path) = &draft.directory
+        {
+            return Ok(Self::Explicit(ThreadDirectory::resolve(
+                shared.unwrap_or(workspace),
+                path,
+            )?));
         }
         if let Some(root) = shared {
             return Ok(Self::Git(ThreadCheckout {
@@ -63,6 +130,7 @@ impl Binding {
         key: &str,
     ) -> Result<PathBuf> {
         let checkout = match (self, session.checkouts.get(host)) {
+            (Self::Explicit(directory), _) => return directory.bind(threads, key),
             (Self::Git(tree), _) if tree.private => {
                 ensure!(
                     !threads.values().any(|t| t.root == tree.root),

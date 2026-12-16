@@ -66,17 +66,12 @@ struct Selection {
     thread: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct StatusQuery {
-    thread: Option<String>,
-    #[serde(default)]
-    command_menu: bool,
-}
-
 #[derive(Serialize)]
 struct ThreadView {
     #[serde(flatten)]
-    thread: ThreadState,
+    thread: Option<ThreadState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reader_revision: Option<uuid::Uuid>,
     peers: Vec<String>,
     summary: ThreadSummary,
     default_provider: crate::model::Provider,
@@ -123,34 +118,66 @@ pub(crate) async fn checkout_context(
 
 async fn status(
     State(host): State<Arc<Runtime>>,
-    Query(selection): Query<StatusQuery>,
+    Query(selection): Query<hosts::ThreadTarget>,
 ) -> std::result::Result<Json<ThreadView>, HttpError> {
     let key = selection.thread.as_ref().unwrap_or(&host.config.thread);
-    let (mut thread, root) = {
-        let threads = host.lock();
-        let catalog = &threads.store.data;
+    let (mut thread, reader_revision, summary, peers, directory, root) = {
+        let mut threads = host.lock();
+        let store = &mut threads.store;
+        let revision = selection
+            .reader
+            .then(|| store.reader_revision(key))
+            .transpose()
+            .map_err(http_error)?;
+        let changed = selection.command_menu || revision.is_none() || revision != selection.since;
+        let current = store.data.thread(key).map_err(http_error)?;
         (
-            catalog.thread(key).map_err(http_error)?.clone(),
-            catalog.checkout_root(key).cloned(),
+            changed.then(|| current.clone()),
+            revision,
+            crate::catalog::operator_summary(current),
+            current.peers(),
+            current.context.directory.clone(),
+            store.data.checkout_root(key).cloned(),
         )
     };
-    let summary = crate::catalog::operator_summary(&thread);
-    let peers = thread.peers();
-    thread.pair_grants.clear(); // Credentials stay in the execution orb's private store.
-    thread.clear_replay_journal();
+    if let Some(thread) = &mut thread {
+        thread.pair_grants.clear(); // Credentials stay in the execution orb's private store.
+        thread.clear_replay_journal();
+        if selection.reader {
+            // Background teammate reports do not change the reader's transcript.
+            thread.teammate_status.clear();
+            // The reader displays each run as one message. Keep activity and
+            // request boundaries, and leave the durable log and CLI untouched.
+            thread.history.dedup_by(|next, previous| {
+                if next.kind == "agent_delta"
+                    && previous.kind == "agent_delta"
+                    && next.turn_id == previous.turn_id
+                    // A leading double newline on a single chunk separates
+                    // Codex text items. Don't create one across a chunk boundary.
+                    && !matches!(previous.text.as_str(), "" | "\n")
+                {
+                    previous.text.push_str(&next.text);
+                    return true;
+                }
+                false
+            });
+        }
+    }
     let status_label = summary.status.label();
-    let location = checkout_context(thread.context.directory.clone(), root).await?;
-    let command_menu = if selection.command_menu && location.checkout_error.is_none() {
-        host.command_cache
-            .codex_snapshot(&commands::CommandContext::new(
-                &thread,
+    // The branch can change outside the daemon, even on an idle thread.
+    let location = checkout_context(directory, root).await?;
+    let command_menu = selection.command_menu.then(|| {
+        host.command_cache.snapshot(
+            &commands::CommandContext::new(
+                thread.as_ref().expect("menu snapshot"),
                 host.config.provider,
-            ))
-    } else {
-        None
-    };
+            ),
+            location.checkout_error.is_none(),
+        )
+    });
     Ok(Json(ThreadView {
         thread,
+        reader_revision,
         peers,
         summary,
         default_provider: host.config.provider,
@@ -262,7 +289,7 @@ async fn list(
 ) -> std::result::Result<Json<Vec<ThreadSummary>>, HttpError> {
     authenticate(&headers, &host.config.control_token)?;
     Ok(Json(
-        host.host_panels(hosts::DISCOVERY_TIME)
+        host.host_summaries(hosts::DISCOVERY_TIME)
             .await?
             .into_iter()
             .flat_map(|p| p.threads)
@@ -357,7 +384,7 @@ async fn list_sessions(
 ) -> std::result::Result<Json<Vec<Session>>, HttpError> {
     authenticate(&headers, &host.config.control_token)?;
     if !host.lock().store.data.pending_tmux_imports.is_empty() {
-        host.host_panels(hosts::DISCOVERY_TIME).await?;
+        host.host_summaries(hosts::DISCOVERY_TIME).await?;
     }
     let mut sessions: Vec<_> = host.lock().store.data.sessions().cloned().collect();
     host.hosts.apply_archive_flags(&mut sessions)?;

@@ -3,13 +3,15 @@ use clap::builder::styling::Style;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct Theme {
     /// Effective current-window style of the viewing client.
     pub active_label: Style,
     /// Effective active-pane border style of the viewing client.
     pub prompt: Style,
     pub surface: Style,
+    /// Use the terminal's color palette for thread states.
+    pub status_colors: bool,
 }
 
 impl Theme {

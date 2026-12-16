@@ -93,8 +93,12 @@ pub(super) fn current_local(
         grant.permits(thread, recipient),
         "sender's teammate grant has expired"
     );
-    Ok(thread.turns.last().map(|turn| TeammateReport {
-        sender: sender.into(),
+    Ok(latest_report(thread))
+}
+
+pub(super) fn latest_report(thread: &Thread) -> Option<TeammateReport> {
+    thread.turns.last().map(|turn| TeammateReport {
+        sender: thread.thread.clone(),
         sender_session: format!(
             "{}/{}",
             thread.context.session_host, thread.context.session_id
@@ -105,7 +109,7 @@ pub(super) fn current_local(
         state: turn.task_state().into(),
         activity: turn.teammate_activity().into(),
         reported_at: turn.activity_at,
-    }))
+    })
 }
 
 pub async fn current_report(

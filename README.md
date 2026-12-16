@@ -24,6 +24,12 @@ In the new thread composer or a parked draft, press **F2** to choose a provider.
 
 The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbmux -c /path/to/orb.json` for another orb, `orbmux start` to start the daemon in the background, or `orbmux serve` to run it in the foreground. Background startup writes to `orb.log` beside the config. [Orb configuration](#run-a-thread-with-codex)
 
+### Back up or upgrade an orb
+
+Let active turns finish and stop the daemon before copying its configuration directory. Keep `state.json` and `state.wal` (when present) together. The snapshot contains the catalog. The journal holds recent streamed output, provider readings and teammate reports until the next snapshot. The daemon replays it on startup before recovering interrupted turns.
+
+The first startup upgrades older catalogs to version 10. Keep a private backup from before the upgrade if you need to roll back. Earlier binaries cannot read version 10. To see the latest state of a running orb, use `orbmux status`.
+
 ## Split the Orbmux view
 
 Press the prefix (standalone default `Ctrl+b`), release it, then press a key below. From a reader, the new pane opens the current session’s thread list. Choose another thread there or use `prefix c` to compose one. You can split any pane again.
@@ -217,7 +223,9 @@ Use the returned execution host and thread ID with `--thread devbox/ID` to open,
 
 ## Archive and restore a thread
 
-In a thread list, press `a` to archive the selected thread. Press `A` (Shift+a) to switch between active and archived threads in that view. In the archive, press `Enter` to read a thread or `r` to restore it. To find a thread inside an archived session, open that session first, then press `A`.
+In Orbmux, press `prefix d` to archive the open thread or the selected thread in a list. The default `prefix a` switches back to tmux. In a thread list, plain `a` also archives the selection.
+
+Press `A` (Shift+a) to switch between active and archived threads in the list. In the archive, press `Enter` to read a thread or `r` to restore it. To find a thread inside an archived session, open that session first, then press `A`.
 
 In a reader, press `F6` outside the composer to archive or restore the current thread. Archiving from a dedicated tmux tab closes that reader. Archiving preserves the thread’s history and saved prompt, leaves the session and other threads alone, and lets running work continue.
 
@@ -230,7 +238,7 @@ orbmux -c orb.json --thread buildbox/t1 restore-thread
 
 ## Archive and restore a session
 
-Press `s` in the dashboard to open **Sessions**. Select a session by name and owning orb, then press `a` to archive it. Press `Tab` to switch between **Active** and **Archived**. In either list, `Enter` opens the member threads and their current statuses. Press `r` in Archived to restore the session. The Active list opens with that session selected.
+Press `s` in the dashboard to open **Sessions**. Select a session by name and owning orb, then press `prefix d` or plain `a` to archive it. Plain `d` opens the deletion prompt. Press `Tab` to switch between **Active** and **Archived**. In either list, `Enter` opens the member threads and their current statuses. Press `r` in Archived to restore the session. The Active list opens with that session selected.
 
 The session owner saves the change. Parent dashboards pick it up on refresh, and execution-host panels keep showing their running threads. The same tmux windows and providers stay open throughout. From the CLI, use the stable session address for either action.
 
@@ -337,6 +345,10 @@ Orbmux runs standalone ZCode in `build` mode with its configured login and model
 
 Press `/` in a thread, or type `/commands` in its reply field. Type to filter the menu and use the arrow keys to select a row. `Tab` completes a name so you can add arguments. `Enter` chooses a setting or runs a command. `Esc` closes the menu. To choose effort before sending a new draft, park it with `F5`, reopen it, set the effort and press `Enter` to send.
 
+With any provider, type `/cd ~/projects/my app` in an idle thread and press `Enter`. Use `/pwd` or `/cwd` to check the saved directory. The execution host resolves relative paths such as `../api` from the thread’s current directory and expands `~` or `$HOME`. Spaces are fine without quotes. The directory must exist.
+
+The next turn starts in that exact directory, including a subdirectory of a Git checkout. The change survives restarts and leaves other threads and the session’s default checkout alone. You can also enter `/cd <path>` in the new-thread composer to open an empty thread there before writing your first prompt.
+
 Codex shows its built-in commands as soon as you press `/`. A newly opened reader gets any cached model and effort choices with the thread. On the first lookup those choices fill in as Codex responds. During a refresh the last choices stay visible.
 
 Each execution orb shares command catalogs across threads in the same working directory and treats them as fresh for five minutes. Pi catalogs also follow the selected model. Press `Ctrl+R` in the menu to refresh immediately, for example after installing a Pi extension.
@@ -344,7 +356,7 @@ Each execution orb shares command catalogs across threads in the same working di
 - **Codex** supports these actions in the reader. Its native terminal also has commands for its own interface, including `/keymap` and `/theme`. After the first turn, `/native` shows how to reopen this same Codex session on the execution host. [Codex CLI commands](https://developers.openai.com/codex/cli/slash-commands/) · [Codex App Server](https://developers.openai.com/codex/app-server/)
   - Set `/model`, `/effort high`, or `/fast on` for subsequent turns. Available effort levels and Fast support come from the selected model. Use `/plan` to enable plan mode, `/plan <task>` to start planning, and `/plan off` to return to the default mode. These settings survive an orb restart.
   - Run `/review` on uncommitted changes, `/review base main`, `/review commit <sha>`, or `/review <instructions>`. Use `/compact` to free context in the current conversation and `/init` to have Codex prepare project instructions in `AGENTS.md`.
-  - Inspect the thread with `/status`, the checkout with `/diff`, and the working directory with `/pwd` or `/cwd`. Use `/rename <name>` to change the title shown in Orbmux.
+  - Inspect the thread with `/status` and the checkout with `/diff`. Use `/rename <name>` to change the title shown in Orbmux.
   - Browse `/skills`, `/mcp`, `/plugins`, and `/apps` from the execution host. Use `/skills <name> <task>` to invoke a skill and `/mcp verbose` to see tool names. Scroll long output with the arrow or page keys and press `Esc` to return.
 - **Pi** offers `/compact` and the extensions, prompt templates and skills that Pi discovers in the thread’s workspace on its execution host. Commands run in order with the thread’s other turns. When an extension asks a question or requests confirmation, answer it in the reader. Interactive-only screens such as `/settings` require Pi’s own terminal. [Pi RPC commands](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md#discoverable-commands)
 

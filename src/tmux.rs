@@ -115,7 +115,7 @@ impl Viewer {
             "-t",
             &self.pane,
             "-T",
-            "Orbmux",
+            crate::CLIENT_LABEL,
             "-w",
             "70%",
             "-h",

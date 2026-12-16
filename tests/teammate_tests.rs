@@ -335,8 +335,8 @@ async fn missing_fixture_is_clarified_on_the_original_attempt_then_the_pinned_co
     assert!(result["result_id"].is_null());
 }
 
-#[test]
-fn shared_tests_see_dirty_files_and_outsiders_cannot_deliver_the_same_check() {
+#[tokio::test]
+async fn shared_tests_see_dirty_files_and_outsiders_cannot_deliver_the_same_check() {
     let mut host = worker_host("buildbox", &[]);
     let work = host.dir.join("work");
     let commit = repository(&work);
@@ -344,6 +344,25 @@ fn shared_tests_see_dirty_files_and_outsiders_cannot_deliver_the_same_check() {
     fs::write(work.join("expired"), "live edit").unwrap();
     host.start();
     let tester = park(&host, "buildbox", FEATURE);
+    // Shared checks run at the checkout root even when the thread works below it.
+    fs::create_dir(work.join("src")).unwrap();
+    let cfg = config(&host);
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!(
+            "http://{}/commands",
+            cfg["listen"].as_str().unwrap()
+        ))
+        .bearer_auth(cfg["control_token"].as_str().unwrap())
+        .query(&[("thread", &tester)])
+        .json(&json!({"provider":"command","name":"cd","arguments":"src"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
     let outsider = park(&host, "buildbox", "buildbox/other");
     let attempt = Uuid::new_v4().to_string();
     let test = json!({"action":"request","request_id":Uuid::new_v4(),"attempt_id":attempt,
@@ -371,6 +390,7 @@ fn shared_tests_see_dirty_files_and_outsiders_cannot_deliver_the_same_check() {
     assert!(done["accepted_result_id"].is_null());
     assert_eq!(checks(&host), [json!(["live edit", "live edit", work])]);
     let recipient = state(&host, &tester);
+    assert_eq!(recipient["context"]["directory"], json!(work.join("src")));
     assert_eq!(recipient["turns"].as_array().unwrap().len(), 1);
     assert_eq!(recipient["turns"][0]["input"]["from"], FEATURE);
 }

@@ -70,6 +70,80 @@ fn scripted_orb() -> Orb {
     orb
 }
 
+#[tokio::test]
+async fn reader_combines_adjacent_deltas_only_within_the_same_turn() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.stop();
+    let path = orb.dir.join("state.json");
+    let mut catalog: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let events = json!([
+        {"at":1, "turn_id":"a", "kind":"agent_delta", "text":"one "},
+        {"at":2, "turn_id":"a", "kind":"agent_delta", "text":"two"},
+        {"at":3, "turn_id":"a", "kind":"activity", "text":"Ran tests"},
+        {"at":4, "turn_id":"a", "kind":"command_detail", "text":"4 passed"},
+        {"at":5, "turn_id":"a", "kind":"agent_delta", "text":"three"},
+        {"at":6, "turn_id":"b", "kind":"agent_delta", "text":"four"}
+    ]);
+    catalog["threads"]["devbox/default"]["history"] = events.clone();
+    fs::write(&path, catalog.to_string()).unwrap();
+    orb.start();
+    let config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    let snapshot = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!(
+            "http://{}/status?reader=true",
+            config["listen"].as_str().unwrap()
+        ))
+        .bearer_auth(config["control_token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let compact = snapshot["history"].as_array().unwrap();
+    assert_eq!(compact[0]["text"], "one two");
+    assert_eq!(&compact[1..], &events.as_array().unwrap()[2..]);
+    assert_eq!(orb.run(&["status"])["history"], events);
+}
+
+#[test]
+fn typing_stays_responsive_while_the_periodic_reader_refresh_is_stalled() {
+    let mut orb = Orb::new();
+    orb.start();
+    let config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i"]);
+    tm.type_text(&pane, "before");
+    tm.shows(&pane, "› before");
+
+    // Hold the next refresh open until after we see the keystrokes on screen.
+    orb.stop();
+    let listener = std::net::TcpListener::bind(config["listen"].as_str().unwrap()).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let until = Instant::now() + Duration::from_secs(3);
+    let (_stall, _) = loop {
+        if let Ok(connection) = listener.accept() {
+            break connection;
+        }
+        assert!(Instant::now() < until, "no periodic refresh");
+        sleep(Duration::from_millis(10));
+    };
+    tm.type_text(&pane, " and during");
+    let until = Instant::now() + Duration::from_secs(1);
+    while !tm.capture(&pane).contains("› before and during") {
+        assert!(Instant::now() < until, "refresh blocked the prompt editor");
+        sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn a_direct_reader_can_jump_to_nine_and_reach_the_next_thread_with_arrows() {
     let mut orb = Orb::new();
@@ -160,7 +234,10 @@ fn wait_status(orb: &Orb, key: &str, status: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
         let state = orb.run(&["--thread", key, "status"]);
-        if state["summary"]["status"] == status {
+        // A final provider event can arrive before the orb releases its active turn.
+        if state["summary"]["status"] == status
+            && (status != "turn_finished" || state["active"].is_null())
+        {
             return state;
         }
         assert!(
@@ -169,6 +246,99 @@ fn wait_status(orb: &Orb, key: &str, status: &str) -> Value {
         );
         sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn cd_in_the_new_thread_composer_opens_an_empty_thread_before_the_first_prompt() {
+    let mut orb = Orb::new();
+    let project = orb.dir.join("work/project");
+    fs::create_dir(&project).unwrap();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["n"]);
+    tm.shows(&pane, "/cd <path>");
+    tm.type_text(&pane, "/cd missing");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "cannot open thread directory");
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
+    tm.keys(&pane, &["C-u"]);
+    tm.type_text(&pane, "/cd project");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, project.to_str().unwrap());
+    let key = thread_key(&orb, "New thread");
+    let saved = orb.run(&["--thread", &key, "status"]);
+    assert_eq!(saved["context"]["directory"], json!(project));
+    assert_eq!(saved["turns"], json!([]));
+    assert!(saved["draft"].is_null());
+    tm.type_text(&pane, "Open command session");
+    tm.keys(&pane, &["Enter"]);
+    wait_status(&orb, &key, "turn_finished");
+    let launch: Value =
+        serde_json::from_slice(&fs::read(orb.dir.join("launches")).unwrap()).unwrap();
+    assert_eq!(launch, json!([key, "Open command session", project]));
+}
+
+#[test]
+fn directory_commands_work_in_a_reader_without_provider_commands() {
+    let mut orb = Orb::new();
+    let home = orb.dir.join("home");
+    let project = home.join("my project");
+    fs::create_dir_all(&project).unwrap();
+    let mut server = orb.command();
+    server.env("HOME", &home);
+    orb.start_command(server);
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.type_text(&pane, "/cd");
+    tm.shows(&pane, "Change this thread");
+    tm.keys(&pane, &["Enter"]);
+    tm.type_text(&pane, "~/my project");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, project.to_str().unwrap());
+    tm.type_text(&pane, "/cd missing");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "cannot open thread directory");
+    tm.keys(&pane, &["C-u"]);
+    tm.type_text(&pane, "/pwd");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, project.to_str().unwrap());
+    let state = orb.run(&["status"]);
+    assert_eq!(state["context"]["directory"], json!(project));
+    assert_eq!(state["turns"], json!([]));
+    assert_eq!(state["inbox"], json!([]));
+}
+
+#[test]
+fn codex_cd_waits_for_an_idle_thread_and_can_recover_a_missing_directory() {
+    let orb = scripted_orb();
+    let work = orb.dir.join("work");
+    let project = orb.dir.join("other");
+    fs::create_dir(&project).unwrap();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    orb.run(&["say", "Inspect the callback"]);
+    tm.shows(&pane, "Tracing the callback");
+    tm.type_text(&pane, "/cd ../other");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "wait for the current turn");
+    assert_eq!(orb.run(&["status"])["context"]["directory"], json!(work));
+    fs::write(work.join("step-inspection"), "").unwrap();
+    wait_status(&orb, "devbox/default", "turn_finished");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, project.to_str().unwrap());
+    tm.close(&pane);
+    fs::rename(&project, orb.dir.join("moved")).unwrap();
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "/ commands");
+    tm.type_text(&pane, &format!("/cd \"{}\"", work.display()));
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Working directory");
+    let state = orb.run(&["status"]);
+    assert_eq!(state["context"]["directory"], json!(work));
+    assert_eq!(state["turns"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -404,6 +574,26 @@ fn pi_orb() -> Orb {
     fs::write(&orb.config, config.to_string()).unwrap();
     orb.start();
     orb
+}
+
+#[test]
+fn pi_cd_reloads_the_directory_catalog_without_submitting_a_prompt() {
+    let orb = pi_orb();
+    let project = orb.dir.join("work/project");
+    fs::create_dir(&project).unwrap();
+    fs::write(project.join("pi-extra-command"), "").unwrap();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "/ commands");
+    tm.type_text(&pane, "/extra");
+    tm.shows(&pane, "No matching commands");
+    tm.keys(&pane, &["C-u"]);
+    tm.type_text(&pane, "/cd project");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, project.to_str().unwrap());
+    tm.type_text(&pane, "/extra");
+    tm.shows(&pane, "New workspace extension");
+    assert_eq!(orb.run(&["status"])["turns"], json!([]));
 }
 
 #[test]

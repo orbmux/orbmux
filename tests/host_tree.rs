@@ -243,6 +243,89 @@ fn a_child_rejects_a_second_parent_and_its_ancestors_cannot_be_children() {
 }
 
 #[tokio::test]
+async fn reader_refresh_skips_unchanged_history_through_two_hops() {
+    let (laptop, _build, mut dev) = chain();
+    let cfg = config(&laptop);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let read = |key: &str, since: Option<&str>| {
+        let mut request = client
+            .get(format!("http://{}/status", cfg["listen"].as_str().unwrap()))
+            .bearer_auth(cfg["control_token"].as_str().unwrap())
+            .query(&[("thread", key), ("reader", "true")]);
+        if let Some(revision) = since {
+            request = request.query(&[("since", revision)]);
+        }
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let first = read("devbox/main", None).await;
+    assert!(first["history"].is_array());
+    let revision = first["reader_revision"].as_str().expect("reader revision");
+    let unchanged = read("devbox/main", Some(revision)).await;
+    assert_eq!(unchanged["reader_revision"], revision);
+    assert_eq!(unchanged["summary"], first["summary"]);
+    assert!(unchanged.get("history").is_none());
+    assert!(unchanged.get("turns").is_none());
+    assert!(read("buildbox/main", Some(revision)).await["history"].is_array());
+    let full = laptop.run(&["--thread", "devbox/main", "status"]);
+    assert!(full["history"].is_array());
+    assert!(full.get("reader_revision").is_none());
+
+    dev.run(&["rename-thread", "Changed"]);
+    let updated = read("devbox/main", Some(revision)).await;
+    assert_eq!(updated["summary"]["thread_name"], "Changed");
+    assert_ne!(updated["reader_revision"], revision);
+    assert!(updated["history"].is_array());
+    dev.stop();
+    dev.start();
+    let reopened = read("devbox/main", updated["reader_revision"].as_str()).await;
+    assert!(reopened["history"].is_array());
+    assert_ne!(reopened["reader_revision"], updated["reader_revision"]);
+}
+
+#[tokio::test]
+async fn dashboard_summaries_do_not_include_teammate_discovery_cursors() {
+    let (laptop, _build, _dev) = chain();
+    let cfg = config(&laptop);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let panels = |path: &str| {
+        let request = client
+            .get(format!("http://{}{path}", cfg["listen"].as_str().unwrap()))
+            .bearer_auth(cfg["control_token"].as_str().unwrap());
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap()
+        }
+    };
+    let small = panels("/hosts?summary_only=true").await;
+    let full = panels("/hosts").await;
+    assert_eq!(small.len(), 3);
+    assert_eq!(full.len(), 3);
+    for (panel, original) in small.iter().zip(full) {
+        assert_eq!(panel["threads"], original["threads"]);
+        assert_eq!(panel["sessions"], original["sessions"]);
+        assert!(original["task_refs"].is_object());
+        assert!(panel.get("task_refs").is_none());
+    }
+}
+
+#[tokio::test]
 async fn remote_command_menu_uses_the_execution_host_and_only_changes_the_addressed_thread() {
     let (laptop, _build, dev) = chain();
     let root = config(&laptop);
@@ -369,6 +452,25 @@ async fn remote_command_menu_uses_the_execution_host_and_only_changes_the_addres
     assert_eq!(discoveries(), 1, "thread settings should reuse the catalog");
     assert_eq!(effort(load(&other, true).await), "high");
     assert_eq!(discoveries(), 2, "refresh should reach the execution host");
+
+    let remote = dev.dir.join("work/remote only");
+    fs::create_dir(&remote).unwrap();
+    client
+        .post(&url)
+        .bearer_auth(token)
+        .query(&target)
+        .json(&json!({"provider":"codex","name":"cd","arguments":"remote only"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(dev.run(&["status"])["context"]["directory"], json!(remote));
+    assert_eq!(
+        dev.run(&["--thread", &other, "status"])["context"]["directory"],
+        json!(dev.dir.join("work"))
+    );
+    assert_eq!(preview("devbox/main").await["cache_for_ms"], 0);
 }
 
 #[tokio::test]

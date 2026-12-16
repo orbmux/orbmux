@@ -50,7 +50,9 @@ Use the viewing tmux client's effective styles for a few accents. The active pan
 
 Use the same visual vocabulary as a tmux chooser. Present threads as aligned text rows in the terminal's default foreground and background, with reverse video on the selected row. In a narrow split, keep the task name and status readable together. The reader shows plain conversation text with speaker labels. The composer places the cursor in the draft text. Show key hints as ordinary text. In linked tmux tabs, let tmux draw the pane boundaries and status line according to the user's configuration.
 
-The default dashboard lists each feature session on its owning orb. Opening the session shows all its thread tabs with their execution hosts. Each immediate child orb has a panel showing work running there, including threads started from a session on its parent. The session view and host panel refer to the same thread ID. Each thread shows its task, provider, and status. Use the same status text in its conversation and on every dashboard where the thread is visible.
+The default dashboard lists each feature session on its owning orb. Opening the session shows all its thread tabs with their execution hosts. Each immediate child orb has a panel showing work running there, including threads started from a session on its parent. The session view and host panel refer to the same thread ID. Lead each row with the thread title, status and time since the last reported activity. Use `—` when the thread has no activity yet. Show the provider next and include the model when it fits without displacing an update. Use the same status text in its conversation and on every dashboard where the thread is visible.
+
+Color only the status label. Use bold yellow for pending input, bold red for failures and bold magenta for results awaiting review. Use cyan for running turns, blue for finished turns, orange for interruptions and green for accepted results. Dim parked threads’ status labels. Keep reverse video across the selected row. With `NO_COLOR` set, keep the labels and emphasis without the colors.
 
 Dashboard rows are the only way Orbmux calls the user’s attention to background agent activity. Show questions, approvals, failures, exhausted turn limits, and results ready for review silently on the thread’s existing rows in its feature session and host panel. The bundled dashboard omits the cross-host `Needs attention` filter. Keep focus in the user’s current pane. When the user opens the dashboard again, show why a thread stopped and any decision still waiting for them.
 
@@ -65,7 +67,7 @@ Dashboard rows are the only way Orbmux calls the user’s attention to backgroun
 
 Once the agent resumes after a reply, the status returns to `working...`. A deliberately interrupted turn shows `Interrupted`. An unsent idea shows `Parked`. If a child orb goes offline, its parent marks the host offline and displays the last reported thread status with the host's last contact time until it reconnects.
 
-A test failure can be part of an active turn. For example, `OAuth callback | Pi | working... | Callback test failed | 12s ago` tells the user the latest check failed while the agent is still working. A quiet turn keeps its last reported activity and timestamp. Between Autopilot turns, show the pending peer, next check, or reported goal result as appropriate. Keep terminal previews out of the default dashboard.
+A test failure can be part of an active turn. For example, `OAuth callback | working... | 12s ago | Pi | Callback test failed` tells the user the latest check failed while the agent is still working. A quiet turn keeps its last reported activity and timestamp. Between Autopilot turns, show the pending peer, next check, or reported goal result as appropriate. Keep terminal previews out of the default dashboard.
 
 Selecting a feature session opens its member threads in Orbmux. Sessions on descendant hosts should be discoverable from the same dashboard.
 

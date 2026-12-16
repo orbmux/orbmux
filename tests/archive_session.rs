@@ -83,6 +83,35 @@ fn wait_hidden(tm: &Tmux, pane: &str, text: &str) {
 }
 
 #[test]
+fn session_menu_shows_the_running_client_version() {
+    let mut orb = Orb::new();
+    orb.start();
+    let output = orb.command().arg("--version").output().unwrap();
+    assert!(output.status.success());
+    let cli = String::from_utf8(output.stdout).unwrap();
+    let version = cli.trim().strip_prefix("orbmux ").unwrap();
+    assert!(version.starts_with(env!("CARGO_PKG_VERSION")));
+    let label = format!("Orbmux v{version}");
+
+    let tm = Tmux(orb.dir.join("version.sock"));
+    tm.run(&["-f", "/dev/null", "new-session", "-d", "/bin/sh"]);
+    let board = tm.dashboard(&orb, &[]);
+    tm.shows(&board, "s sessions");
+    tm.keys(&board, &["s"]);
+    tm.shows(&board, "Active sessions");
+    tm.shows(&board, &label);
+    tm.keys(&board, &["Tab"]);
+    tm.shows(&board, "Archived sessions");
+    tm.shows(&board, &label);
+    tm.run(&["resize-window", "-t", &board, "-x", "32"]);
+    tm.shows_row(
+        &board,
+        concat!("devbox Orbmux v", env!("CARGO_PKG_VERSION")),
+    );
+    tm.shows(&board, "No archived sessions");
+}
+
+#[test]
 fn reopening_sessions_from_an_empty_dashboard_shows_active_sessions() {
     let mut orb = Orb::new();
     orb.start();

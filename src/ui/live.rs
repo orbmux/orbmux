@@ -40,8 +40,8 @@ fn delivery(event: &Event, undelivered: &HashSet<&str>) -> Entry {
 
 /// Use the ordered event log for streaming text and activity, and the durable
 /// turn records for submitted versions, original request IDs and older replies.
-pub fn transcript(state: &State) -> Vec<Entry> {
-    let mut events: HashMap<&str, Vec<&Event>> = HashMap::new();
+pub fn transcript(mut state: State) -> Vec<Entry> {
+    let mut events: HashMap<String, Vec<Event>> = HashMap::new();
     let undelivered = state.outbox.iter().map(|m| m.id.as_str()).collect();
     let inputs: HashSet<_> = state
         .inbox
@@ -50,7 +50,9 @@ pub fn transcript(state: &State) -> Vec<Entry> {
         .filter_map(|i| i.message_id.as_deref())
         .collect();
     let mut unbound = Vec::new();
-    for event in &state.history {
+    let mut legacy_inputs = Vec::new();
+    // Consume the snapshot so large tool outputs move into the reader intact.
+    for mut event in std::mem::take(&mut state.history) {
         if event.kind == "peer_received"
             && event
                 .peer
@@ -59,49 +61,49 @@ pub fn transcript(state: &State) -> Vec<Entry> {
         {
             continue;
         }
-        if let Some(id) = event.turn_id.as_deref() {
+        if let Some(id) = event.turn_id.take() {
             events.entry(id).or_default().push(event);
         } else if event.kind == "peer_received" && event.peer.is_some() {
-            unbound.push(delivery(event, &undelivered));
+            unbound.push(delivery(&event, &undelivered));
+        } else if matches!(
+            event.kind.as_str(),
+            "user_turn" | "peer_turn" | "scheduled_turn"
+        ) {
+            legacy_inputs.push(event);
         }
     }
-    let mut legacy_inputs = state.history.iter().filter(|e| {
-        e.turn_id.is_none()
-            && matches!(
-                e.kind.as_str(),
-                "user_turn" | "peer_turn" | "scheduled_turn"
-            )
-    });
+    let mut legacy_inputs = legacy_inputs.into_iter();
     let mut entries = Vec::new();
     for turn in &state.turns {
+        let turn_events = events.remove(&turn.id).unwrap_or_default();
         if let Some(input) = &turn.input {
             entries.push(match input.source {
                 Source::User => Entry::User(input.text.clone()),
-                Source::Peer => peer_entry(state, input, false),
+                Source::Peer => peer_entry(&state, input, false),
                 Source::Autopilot => {
-                    let goal = events
-                        .get(turn.id.as_str())
-                        .and_then(|events| events.iter().find(|e| e.kind == "scheduled_turn"))
+                    let goal = turn_events
+                        .iter()
+                        .find(|e| e.kind == "scheduled_turn")
                         .map_or(&input.text, |e| &e.text);
                     Entry::Labeled("Autopilot · scheduled turn".into(), goal.clone())
                 }
             });
         } else if let Some(input) = legacy_inputs.next() {
             entries.push(match input.kind.as_str() {
-                "peer_turn" => Entry::Labeled("Peer".into(), input.text.clone()),
-                "scheduled_turn" => Entry::Labeled("Autopilot".into(), input.text.clone()),
-                _ => Entry::User(input.text.clone()),
+                "peer_turn" => Entry::Labeled("Peer".into(), input.text),
+                "scheduled_turn" => Entry::Labeled("Autopilot".into(), input.text),
+                _ => Entry::User(input.text),
             });
         }
         let mut requests = turn.requests();
         let mut last_request = None;
         let mut submissions = turn.submissions.iter();
         let mut streamed = false;
-        for event in events.get(turn.id.as_str()).into_iter().flatten() {
+        for event in turn_events {
             match event.kind.as_str() {
-                "peer_sent" | "peer_received" => entries.push(delivery(event, &undelivered)),
+                "peer_sent" | "peer_received" => entries.push(delivery(&event, &undelivered)),
                 "no_progress" | "turn_limit" | "waiting_for_peer" => {
-                    entries.push(Entry::Labeled("Autopilot".into(), event.text.clone()));
+                    entries.push(Entry::Labeled("Autopilot".into(), event.text));
                 }
                 "agent_delta" => {
                     if streamed && let Some(Entry::Agent(text)) = entries.last_mut() {
@@ -109,22 +111,21 @@ pub fn transcript(state: &State) -> Vec<Entry> {
                     } else {
                         // Codex separates text items in the flat turn reply. An intervening
                         // activity or request already separates them in the reader.
-                        let text = if streamed {
-                            event.text.strip_prefix("\n\n").unwrap_or(&event.text)
-                        } else {
-                            &event.text
-                        };
-                        entries.push(Entry::Agent(text.to_owned()));
+                        let mut text = event.text;
+                        if streamed && text.starts_with("\n\n") {
+                            text.drain(..2);
+                        }
+                        entries.push(Entry::Agent(text));
                     }
                     streamed = true;
                 }
                 "activity" => entries.push(Entry::Tool {
-                    summary: event.text.clone(),
+                    summary: event.text,
                     output: String::new(),
                 }),
                 "command_detail" => {
                     if let Some(Entry::Tool { output, .. }) = entries.last_mut() {
-                        output.clone_from(&event.text);
+                        *output = event.text;
                     }
                 }
                 "request" | "async_question" => {
@@ -156,9 +157,9 @@ pub fn transcript(state: &State) -> Vec<Entry> {
                         entries.push(Entry::Labeled("In reply to".into(), request.text.clone()));
                     }
                     if event.kind == "question_answered" {
-                        entries.push(Entry::User(event.text.clone()));
+                        entries.push(Entry::User(event.text));
                     } else {
-                        entries.push(Entry::Notice(event.text.clone()));
+                        entries.push(Entry::Notice(event.text));
                     }
                 }
                 "result_submitted" => {
@@ -194,11 +195,11 @@ pub fn transcript(state: &State) -> Vec<Entry> {
     }
     entries.extend(unbound);
     entries.extend(state.inbox.iter().map(|input| match input.source {
-        Source::Peer => peer_entry(state, input, true),
+        Source::Peer => peer_entry(&state, input, true),
         _ => Entry::Labeled("Queued".into(), input.text.clone()),
     }));
-    if let Some(draft) = &state.draft {
-        entries.push(Entry::Draft(draft.clone()));
+    if let Some(draft) = state.draft {
+        entries.push(Entry::Draft(draft));
     }
     entries
 }

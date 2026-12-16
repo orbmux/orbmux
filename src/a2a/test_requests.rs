@@ -367,7 +367,7 @@ fn fixture(root: &Path, relative: &Path) -> Result<PathBuf> {
 fn prepare(
     scratch: Scratch,
     directory: &Path,
-    shared: bool,
+    shared_root: Option<&Path>,
     message: &TestMessage,
     attempt: &TestAttempt,
 ) -> Result<Prepared> {
@@ -383,16 +383,14 @@ fn prepare(
     let revision = spec
         .revision
         .as_ref()
-        .or(shared.then_some(&TestRevision::Shared))
+        .or(shared_root.map(|_| &TestRevision::Shared))
         .context("supply a fetchable repository, ref and exact commit, or a versioned build")?;
     let (directory, tested) = match revision {
         TestRevision::Git(revision) => (checkout(&scratch, revision)?, revision.commit.clone()),
         TestRevision::Shared => {
-            ensure!(
-                shared,
-                "supply a published revision: the threads do not share a worktree"
-            );
-            let tree = saved_checkout(directory, directory)?;
+            let root = shared_root
+                .context("supply a published revision: the threads do not share a worktree")?;
+            let tree = saved_checkout(directory, root)?;
             let tested = git::shared_revision(&tree.root)?;
             (tree.root, tested)
         }
@@ -471,7 +469,7 @@ impl Runtime {
         else {
             return Ok(PreparedTurn::Run(None));
         };
-        let (attempt, shared) = {
+        let (attempt, shared_root) = {
             let threads = self.lock();
             let catalog = &threads.store.data;
             let tester = catalog.thread(&request.thread)?;
@@ -483,7 +481,7 @@ impl Runtime {
                 attempt.tester == tester.thread && attempt.session == tester.feature_key(),
                 "test has left the feature"
             );
-            let shared = catalog.checkout_root(&tester.thread).is_some_and(|root| {
+            let shared_root = catalog.checkout_root(&tester.thread).filter(|&root| {
                 catalog
                     .thread(&attempt.requester)
                     .is_ok_and(|s| s.feature_key() == attempt.session)
@@ -494,7 +492,7 @@ impl Runtime {
                         .and_then(|s| s.checkouts.get(self.config.host()))
                         == Some(root)
             });
-            (attempt.clone(), shared)
+            (attempt.clone(), shared_root.cloned())
         };
         let build = matches!(attempt.spec.revision, Some(TestRevision::Build { .. }));
         let requester = attempt.requester.clone();
@@ -503,7 +501,13 @@ impl Runtime {
         let attempt_id = message.attempt_id;
         let request_id = message.request_id;
         let prepared = tokio::task::spawn_blocking(move || {
-            prepare(scratch, &directory, shared, &message, &attempt)
+            prepare(
+                scratch,
+                &directory,
+                shared_root.as_deref(),
+                &message,
+                &attempt,
+            )
         })
         .await?;
         let prepared = match prepared {

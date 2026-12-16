@@ -223,6 +223,107 @@ fn concurrent_codex_threads_start_and_resume_in_their_bound_checkouts() {
     shared_and_private("codex");
 }
 
+#[tokio::test]
+async fn cd_moves_only_the_selected_thread_and_resumes_in_the_exact_directory() {
+    let mut orb = orb("devbox", "codex");
+    let original = repository(&orb.dir, "original");
+    let other = repository(&orb.dir, "other project");
+    let nested = other.join("src");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("code"), "nested").unwrap();
+    let private = repository(&orb.dir, "private");
+    let plain = orb.dir.join("work");
+    fs::write(plain.join("code"), "plain").unwrap();
+    orb.start();
+    let key = park(
+        &orb,
+        SESSION,
+        "read",
+        &["--directory", original.to_str().unwrap()],
+    );
+    let sibling = park(&orb, SESSION, "second", &[]);
+    let owner = park(
+        &orb,
+        SESSION,
+        "private",
+        &["--private-checkout", private.to_str().unwrap()],
+    );
+    assert_run(&orb, &key, 1, &original, "original");
+    let id = status(&orb, &key)["provider_thread_id"].clone();
+    assert!(id.is_string());
+
+    let config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let cd = |thread: &str, path: &str| {
+        client
+            .post(format!(
+                "http://{}/commands",
+                config["listen"].as_str().unwrap()
+            ))
+            .bearer_auth(config["control_token"].as_str().unwrap())
+            .query(&[("thread", thread)])
+            .json(&json!({"provider":"codex","name":"cd","arguments":path}))
+            .send()
+    };
+    cd(&key, "../other project/src")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(status(&orb, &key)["checkout"]["root"], json!(other));
+    assert_eq!(
+        status(&orb, &sibling)["context"]["directory"],
+        json!(original)
+    );
+    assert_eq!(
+        orb.run(&["session", SESSION])["checkouts"]["devbox"],
+        json!(original)
+    );
+    cd(&owner, ".").await.unwrap().error_for_status().unwrap();
+    for bad in ["", "code", "missing", private.to_str().unwrap()] {
+        assert_eq!(cd(&key, bad).await.unwrap().status(), 400, "{bad}");
+        assert_eq!(status(&orb, &key)["context"]["directory"], json!(nested));
+    }
+    // The session still owns its default even after its last user moves away.
+    cd(&sibling, "../work")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    rejected(
+        &orb,
+        &[
+            "park",
+            "private",
+            "--session",
+            SESSION,
+            "--name",
+            "collision",
+            "--private-checkout",
+            original.to_str().unwrap(),
+        ],
+    );
+    let next = park(&orb, SESSION, "next", &[]);
+    assert_eq!(status(&orb, &next)["context"]["directory"], json!(original));
+    orb.stop();
+    orb.start();
+    assert_run(&orb, &key, 2, &nested, "nested");
+    assert_eq!(status(&orb, &key)["provider_thread_id"], id);
+    fs::rename(&other, orb.dir.join("moved")).unwrap();
+    assert!(status(&orb, &key)["checkout_error"].is_string());
+    cd(&key, plain.to_str().unwrap())
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(status(&orb, &key)["checkout"].is_null());
+    assert_run(&orb, &key, 3, &plain, "plain");
+}
+
 #[test]
 fn plain_directories_and_private_threads_do_not_claim_a_feature_default() {
     let mut orb = orb("devbox", "command");
