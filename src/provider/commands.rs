@@ -6,16 +6,45 @@ use super::{codex::Connection, pi};
 use crate::{
     model::{Provider, State, UserCommand},
     runtime::Runtime,
-    worktrees::feature::saved_checkout,
+    worktrees::feature::{ThreadDirectory, saved_checkout},
 };
 use anyhow::{Context, Result, bail, ensure};
 pub(crate) use cache::CommandCache;
 pub(super) use codex::skills;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 pub const PATH: &str = "/commands";
 pub const TIMEOUT: Duration = Duration::from_secs(20);
+
+const DIRECTORY_COMMANDS: &[(&str, &str)] = &[
+    ("cd", "Change this thread’s working directory · /cd <path>"),
+    ("pwd", "Show the working directory on the execution host"),
+    ("cwd", "Show the working directory (alias for /pwd)"),
+];
+
+pub fn directory_command(name: &str) -> bool {
+    DIRECTORY_COMMANDS
+        .iter()
+        .any(|&(command, _)| command == name)
+}
+
+pub fn directory_argument(args: &str) -> Result<&Path> {
+    let path = args.trim();
+    let path = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| path.strip_prefix(quote)?.strip_suffix(quote))
+        .unwrap_or(path);
+    ensure!(!path.is_empty(), "enter /cd followed by a directory");
+    ensure!(
+        !path.chars().any(char::is_control),
+        "enter a single directory path"
+    );
+    Ok(Path::new(path))
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct Menu {
@@ -26,6 +55,32 @@ pub struct Menu {
     pub cache_for_ms: u64,
     #[serde(skip)]
     fast_tier: Option<String>,
+}
+
+impl Menu {
+    fn new(provider: Provider, mut commands: Vec<Command>, fast_tier: Option<String>) -> Self {
+        commands.retain(|c| !directory_command(&c.name));
+        commands.extend(
+            DIRECTORY_COMMANDS
+                .iter()
+                .map(|&(name, description)| Command {
+                    name: name.into(),
+                    description: description.into(),
+                    choices: None,
+                    current: None,
+                }),
+        );
+        Self {
+            provider,
+            commands,
+            cache_for_ms: 0,
+            fast_tier,
+        }
+    }
+
+    pub(crate) fn directory_only(provider: Provider) -> Self {
+        Self::new(provider, vec![], None)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -67,7 +122,7 @@ pub fn valid_name(name: &str) -> bool {
 #[derive(PartialEq)]
 pub(crate) struct CommandContext {
     provider: Provider,
-    directory: PathBuf,
+    pub(crate) directory: PathBuf,
     model: Option<String>,
     effort: Option<String>,
     plan_mode: Option<bool>,
@@ -103,6 +158,56 @@ impl CommandContext {
 }
 
 impl Runtime {
+    // Resolve against the execution host even when the previous checkout is gone.
+    async fn invoke_directory(&self, key: &str, invocation: &Invocation) -> Result<String> {
+        let validate = |state: &State| -> Result<()> {
+            ensure!(
+                state
+                    .provider_settings
+                    .provider
+                    .unwrap_or(self.config.provider)
+                    == invocation.provider,
+                "reopen /commands to use the thread’s new provider"
+            );
+            ensure!(
+                invocation.name != "cd" || state.active.is_none(),
+                "wait for the current turn to finish before using /cd"
+            );
+            Ok(())
+        };
+        let base = {
+            let threads = self.lock();
+            let state = threads.store.data.thread(key)?;
+            validate(state)?;
+            state.context.directory.clone()
+        };
+        if invocation.name != "cd" {
+            ensure!(
+                invocation.arguments.trim().is_empty(),
+                "/{} takes no arguments",
+                invocation.name
+            );
+            return Ok(base.display().to_string());
+        }
+        let path = directory_argument(&invocation.arguments)?.to_owned();
+        let start = base.clone();
+        let directory =
+            tokio::task::spawn_blocking(move || ThreadDirectory::resolve(&start, &path))
+                .await?
+                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        let notice = format!("Working directory · {}", directory.path.display());
+        self.lock().store.edit(|catalog| {
+            let state = catalog.thread(key)?;
+            validate(state)?;
+            ensure!(
+                state.context.directory == base,
+                "thread directory changed, retry /cd"
+            );
+            catalog.change_directory(key, directory)
+        })?;
+        Ok(notice)
+    }
+
     async fn command_context(&self, key: &str) -> Result<CommandContext> {
         let (context, root) = {
             let threads = self.lock();
@@ -139,6 +244,9 @@ impl Runtime {
 
     pub async fn invoke_command(&self, key: &str, invocation: Invocation) -> Result<String> {
         ensure!(valid_name(&invocation.name), "enter a command name");
+        if directory_command(&invocation.name) {
+            return self.invoke_directory(key, &invocation).await;
+        }
         if invocation.provider == Provider::Pi {
             let text = invocation.text();
             // The supervised Pi process validates the name against its own live registry

@@ -140,15 +140,12 @@ async fn status(
     thread.clear_replay_journal();
     let status_label = summary.status.label();
     let location = checkout_context(thread.context.directory.clone(), root).await?;
-    let command_menu = if selection.command_menu && location.checkout_error.is_none() {
-        host.command_cache
-            .codex_snapshot(&commands::CommandContext::new(
-                &thread,
-                host.config.provider,
-            ))
-    } else {
-        None
-    };
+    let command_menu = selection.command_menu.then(|| {
+        host.command_cache.snapshot(
+            &commands::CommandContext::new(&thread, host.config.provider),
+            location.checkout_error.is_none(),
+        )
+    });
     Ok(Json(ThreadView {
         thread,
         peers,

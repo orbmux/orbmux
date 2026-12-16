@@ -114,9 +114,9 @@ impl CommandCache {
 
     /// A reader's opening snapshot can use the last catalog, even after expiry.
     /// Reading it must never start a provider or wait for another reader's lookup.
-    pub(crate) fn codex_snapshot(&self, context: &CommandContext) -> Option<Menu> {
-        if context.provider != Provider::Codex {
-            return None;
+    pub(crate) fn snapshot(&self, context: &CommandContext, available: bool) -> Menu {
+        if !available || context.provider != Provider::Codex {
+            return context.builtins(available);
         }
         let snapshot = self
             .slots
@@ -135,9 +135,9 @@ impl CommandCache {
             if models.has_defaults_for(context) {
                 menu.cache_for_ms = remaining;
             }
-            return Some(menu);
+            return menu;
         }
-        context.codex_builtins()
+        context.builtins(available)
     }
 
     pub(super) async fn menu(
@@ -149,14 +149,7 @@ impl CommandCache {
         let scope = match context.provider {
             Provider::Codex => Scope::Codex(context.directory.clone()),
             Provider::Pi => Scope::Pi(context.directory.clone(), context.model.clone()),
-            provider => {
-                return Ok(Menu {
-                    provider,
-                    commands: vec![],
-                    fast_tier: None,
-                    cache_for_ms: 0,
-                });
-            }
+            provider => return Ok(Menu::directory_only(provider)),
         };
         let slot = self.slot(&scope, refresh, Instant::now());
         let result = slot
@@ -179,12 +172,7 @@ impl CommandCache {
                 models.load_defaults(context, argv).await?;
                 models.menu(context)
             }
-            Catalog::Pi(commands) => Menu {
-                provider: Provider::Pi,
-                commands: commands.clone(),
-                fast_tier: None,
-                cache_for_ms: 0,
-            },
+            Catalog::Pi(commands) => Menu::new(Provider::Pi, commands.clone(), None),
         };
         menu.cache_for_ms = cached.remaining_ms();
         Ok(menu)

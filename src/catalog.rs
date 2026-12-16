@@ -5,7 +5,7 @@ use crate::{
         lifecycle::{PendingRequest, RequestKind},
     },
     worktrees::{
-        feature::{Binding, ThreadCheckout},
+        feature::{Binding, ThreadCheckout, ThreadDirectory},
         git,
     },
 };
@@ -484,6 +484,12 @@ impl Catalog {
         self.thread_checkouts.get(key).map(|t| &t.root)
     }
 
+    pub fn change_directory(&mut self, key: &str, directory: ThreadDirectory) -> Result<()> {
+        let path = directory.bind(&mut self.thread_checkouts, key)?;
+        self.thread_mut(key)?.context.directory = path;
+        Ok(())
+    }
+
     pub fn park(
         &mut self,
         config: &Config,
@@ -529,6 +535,20 @@ impl Catalog {
                 session: draft.session.clone(),
                 name,
             })?;
+        }
+        // The last thread using a shared checkout may have moved elsewhere.
+        // New threads in its session can still inherit that checkout.
+        if let Binding::Git(tree) = &candidate
+            && tree.private
+        {
+            ensure!(
+                !self
+                    .sessions
+                    .values()
+                    .any(|s| s.checkouts.get(execution_host) == Some(&tree.root)),
+                "checkout {} is reserved by a session",
+                tree.root.display()
+            );
         }
         let session = self
             .sessions

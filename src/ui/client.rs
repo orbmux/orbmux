@@ -213,7 +213,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn supports_commands(&self) -> bool {
+    fn has_agent_commands(&self) -> bool {
         matches!(
             self.data
                 .provider_settings
@@ -238,17 +238,21 @@ impl Reader {
         let visible = self.command_output.is_none()
             && matches!(self.pilot_panel, PilotPanel::Closed)
             && self.answer_to.is_none()
-            && self.view.draft.as_deref().is_some_and(|text| {
-                commands::command_text(text)
-                    && (self.supports_commands() || matches!(text, "/" | "/commands"))
-            });
+            && self
+                .view
+                .draft
+                .as_deref()
+                .is_some_and(|text| commands::command_text(text, self.has_agent_commands()));
         if visible {
             self.commands
                 .update(self.view.draft.as_deref().unwrap(), false)
                 .await;
             if !self.view.selecting_command {
                 self.commands.reset();
-                if !self.commands.reusable() {
+                if self.has_agent_commands()
+                    && self.data.working_directory.is_some()
+                    && !self.commands.reusable()
+                {
                     self.load_commands(api, false);
                 }
             }
@@ -309,7 +313,8 @@ impl Reader {
                     if self.native
                         && self.view.first_prompt
                         && self.data.can_configure
-                        && command.provider == Provider::Codex
+                        && (command.provider == Provider::Codex
+                            || agent_commands::directory_command(&command.name))
                     {
                         self.view.draft = Some(String::new());
                     }
@@ -332,11 +337,10 @@ impl Reader {
             || self.data.working_directory != next.working_directory
         {
             let menu = menu.or_else(|| {
-                if !with_menu && next.working_directory.is_some() {
-                    next.command_context.codex_builtins()
-                } else {
-                    None
-                }
+                (!with_menu).then(|| {
+                    next.command_context
+                        .builtins(next.working_directory.is_some())
+                })
             });
             self.commands = CommandPicker::new(menu, started);
             self.view.selecting_command = false;
@@ -368,7 +372,7 @@ impl Reader {
         if active && (self.view.draft.is_none() || self.view.reply_parked) {
             hints.push("Esc interrupt".into());
         }
-        if self.supports_commands() && self.answer_to.is_none() && !self.view.selecting_command {
+        if self.answer_to.is_none() && !self.view.selecting_command {
             hints.push("/ commands".into());
         }
         if self.data.can_configure {
@@ -1459,9 +1463,7 @@ impl Dashboard {
             if r.data.questions.len() > 1 {
                 keys.push("Tab next question".into());
             }
-            if r.supports_commands() {
-                keys.push("/ agent commands".into());
-            }
+            keys.push("/ commands · /cd <path> change directory".into());
             if r.data.can_configure {
                 keys.push("F2 choose provider and model".into());
             }
@@ -1605,20 +1607,40 @@ impl Dashboard {
         };
         check_text(text)?;
         let host = picker.as_ref().map_or(config.host(), |p| p.host.as_str());
-        let title = clip(text.trim().lines().next().unwrap_or(""), 60);
+        // /cd opens an empty reader just like a new tmux thread. Resolve remote
+        // paths and home directories on the selected execution host.
+        let cd = text
+            .strip_prefix("/cd")
+            .filter(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+            .map(agent_commands::directory_argument)
+            .transpose()?;
+        let local = host == config.host();
+        let directory = match cd {
+            Some(path) if local && !path.starts_with("~") && !path.starts_with("$HOME") => {
+                Some(directory.join(path))
+            }
+            Some(path) => Some(path.to_owned()),
+            None => local.then(|| directory.clone()),
+        };
+        let empty = cd.is_some();
+        let title = if empty {
+            "New thread".into()
+        } else {
+            clip(text.trim().lines().next().unwrap_or(""), 60)
+        };
         let draft = ParkDraft {
             session: session.clone(),
             session_name: Some(name.clone()),
             name: title,
-            directory: (host == config.host()).then(|| directory.clone()),
+            directory,
             provider_settings: provider_settings.clone(),
             private_checkout: None,
-            text: text.clone(),
+            text: if empty { String::new() } else { text.clone() },
         };
         let placement = Placement {
             host: Some(host.into()),
-            request_id: Some(*request_id),
-            empty_thread_id: None,
+            request_id: (!empty).then_some(*request_id),
+            empty_thread_id: empty.then_some(*request_id),
         };
         let saved: ThreadSummary =
             api::json(api.post("/threads").query(&placement).json(&draft)).await?;
@@ -1626,10 +1648,15 @@ impl Dashboard {
         self.selected = address(&saved);
         // Once parked, a failed send or refresh must never create a second thread.
         self.screen = Screen::List;
-        if send {
+        if send || empty {
             self.open(api, self.selected.clone()).await?;
-            if let Screen::Thread(reader) = &self.screen {
-                reader.command(api, Control::Send).await?;
+            if let Screen::Thread(reader) = &mut self.screen {
+                if empty {
+                    self.notice = format!("Working directory · {}", reader.data.location);
+                    reader.begin_reply();
+                } else {
+                    reader.command(api, Control::Send).await?;
+                }
             }
         }
         self.refresh(api, config).await
@@ -2238,6 +2265,7 @@ fn compose_frame(
         [
             "Enter send".into(),
             "F5 draft".into(),
+            "/cd <path> directory".into(),
             "F2 provider".into(),
             "Ctrl+G editor".into(),
             "Esc cancel".into(),

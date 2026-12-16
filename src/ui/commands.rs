@@ -1,7 +1,7 @@
 use super::layout::{self, Theme};
 use crate::{
     api,
-    provider::commands::{Command, Invocation, Menu, valid_name},
+    provider::commands::{Command, Invocation, Menu, directory_command, valid_name},
 };
 use anyhow::{Context, Result, bail};
 use crossterm::event::KeyCode;
@@ -9,13 +9,16 @@ use reqwest::RequestBuilder;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-pub(super) fn command_text(text: &str) -> bool {
+pub(super) fn command_text(text: &str, agent_commands: bool) -> bool {
     let Some(tail) = text.strip_prefix('/') else {
         return false;
     };
-    tail.is_empty()
-        || tail.split_whitespace().next().is_some_and(valid_name)
-            && !tail.starts_with(char::is_whitespace)
+    if tail.is_empty() || tail == "commands" {
+        return true;
+    }
+    let name = tail.split(char::is_whitespace).next().unwrap_or_default();
+    // Workers without a command catalog can still receive ordinary slash-prefixed prompts.
+    directory_command(name) || (agent_commands && valid_name(name))
 }
 
 enum Lookup {
@@ -116,12 +119,10 @@ impl Picker {
         if let Lookup::Loading(job) = &self.lookup {
             job.abort();
         }
-        if self
-            .menu
-            .as_ref()
-            .is_some_and(|m| m.provider != crate::model::Provider::Codex)
+        if let Some(menu) = &mut self.menu
+            && menu.provider != crate::model::Provider::Codex
         {
-            self.menu = None;
+            menu.commands.retain(|c| directory_command(&c.name));
         }
         self.requested_at = Instant::now();
         self.lookup = Lookup::Loading(tokio::spawn(api::json(request)));
@@ -310,6 +311,7 @@ impl Picker {
             })?;
         if (arg.is_none()
             && (cmd.choices.is_some()
+                || cmd.name == "cd"
                 || (menu.provider == crate::model::Provider::Codex && cmd.name == "rename")))
             || complete
         {
