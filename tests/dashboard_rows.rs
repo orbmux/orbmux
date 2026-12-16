@@ -7,7 +7,7 @@ mod layout;
 #[path = "../src/ui/thread.rs"]
 mod thread;
 
-use clap::builder::styling::AnsiColor;
+use clap::builder::styling::{Ansi256Color, AnsiColor, Style};
 use dashboard::Panel;
 use layout::Theme;
 use model::lifecycle::{PendingRequest, Readings, RequestId, RequestKind, Status, ThreadSummary};
@@ -98,6 +98,7 @@ fn color_theme() -> Theme {
     Theme {
         active_label: AnsiColor::Yellow.on_default(),
         prompt: AnsiColor::Cyan.on_default(),
+        status_colors: true,
         ..Theme::default()
     }
 }
@@ -122,6 +123,58 @@ fn plain(frame: &str) -> String {
         }
     }
     out
+}
+
+#[test]
+fn only_the_status_cell_changes_color_even_in_selected_and_wrapped_rows() {
+    let styles = [
+        Style::new().dimmed(),
+        AnsiColor::Cyan.on_default(),
+        AnsiColor::Yellow.on_default().bold(),
+        AnsiColor::BrightBlue.on_default(),
+        AnsiColor::Red.on_default().bold(),
+        Ansi256Color(208).on_default(),
+        AnsiColor::Magenta.on_default().bold(),
+        AnsiColor::Green.on_default(),
+    ];
+    for ((status, label), style) in STATUSES.into_iter().zip(styles) {
+        let mut thread = callback(status);
+        thread.thread_name = format!("修復 {label}");
+        thread.activity = Some(format!("Reported {label}"));
+        for (panel, width) in [(SESSION, 120), (HOST, 24), (SESSION, 10)] {
+            for selection in [None, Some(("devbox", "t1"))] {
+                let render = |theme| {
+                    dashboard::render(
+                        std::slice::from_ref(&thread),
+                        panel,
+                        selection,
+                        width,
+                        54,
+                        theme,
+                    )
+                };
+                let color = render(color_theme());
+                let mono = render(Theme::default());
+                assert_eq!(plain(&color), plain(&mono));
+                let selected = selection.is_some();
+                let accent = if selected { style.invert() } else { style };
+                for part in layout::wrap(label, width) {
+                    let painted = layout::paint(&part, accent);
+                    assert_eq!(color.matches(&painted).count(), 1, "{color:?}");
+                    if style.get_fg_color().is_some() {
+                        assert!(!mono.contains(&painted), "{mono:?}");
+                    }
+                }
+                if width == 120 {
+                    let row = color.lines().nth(1).unwrap();
+                    assert!(row.contains(&format!("修復 {label}")), "{row:?}");
+                    let (_, tail) = row.split_once(&layout::paint(label, accent)).unwrap();
+                    assert_eq!(tail.starts_with("\x1b[7m"), selected, "{row:?}");
+                    assert!(plain(tail).contains("12s ago"));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -959,17 +1012,23 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
     first.execution_host = first.session_host.clone();
     first.thread_name = "Session indexing".into();
     first.activity = None;
-    first.activity_at = None;
     let mut second = first.clone();
     second.session_host = "devbox".into();
     second.execution_host = "devbox".into();
     second.session_name = "oauth".into();
     second.thread_name = "Retry token expiry".into();
     second.status = Status::WaitingForYou;
-    let rows = [first, second];
-    for width in [48, 94] {
+    second.activity_at = Some(52);
+    let mut parked = first.clone();
+    parked.session_host = "laptop".into();
+    parked.execution_host = parked.session_host.clone();
+    parked.thread_name = "Plan".into();
+    parked.status = Status::Parked;
+    parked.activity_at = None;
+    let rows = [first, second, parked];
+    for width in [60, 80, 94] {
         let mut tabs = Vec::new();
-        for s in &rows {
+        for (s, elapsed) in rows.iter().zip(["12s ago", "2s ago", "—"]) {
             let scope = Panel::Session {
                 host: &s.session_host,
                 id: &s.session_id,
@@ -982,7 +1041,7 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
                     current: None,
                 },
                 width,
-                0,
+                54,
                 Theme::default(),
                 |_| None,
             );
@@ -997,13 +1056,88 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
                 row.trim_start()
                     .starts_with(&format!("[0] {}", s.thread_name))
             );
-            let provider = row.find("Codex").unwrap();
-            let status = row.find(s.status.label()).unwrap();
-            assert!(provider < status);
-            tabs.push((provider, status));
+            let column = |label: &str| row.split_once(label).unwrap().0.width();
+            let status = column(s.status.label());
+            let time = column(elapsed);
+            let provider = column("Codex");
+            assert!(status < time && time < provider, "{row}");
+            tabs.push((status, time, provider));
         }
-        assert_eq!(tabs[0], tabs[1]);
+        assert!(tabs.iter().all(|tab| tab == &tabs[0]), "{tabs:?}");
     }
+}
+
+#[test]
+fn narrow_panels_move_provider_and_details_after_the_last_activity_time() {
+    let mut thread = callback(Status::WaitingForYou);
+    thread.thread_name = "修復 callback retries for all sessions".into();
+    thread.pending_request = Some(approval("turn2", RequestId::Number(7.into())));
+    for panel in [SESSION, HOST] {
+        for width in [24, 36, 48, 80] {
+            let frame = plain(&dashboard::render(
+                std::slice::from_ref(&thread),
+                panel,
+                None,
+                width,
+                86_442,
+                Theme::default(),
+            ));
+            let mut rest = frame.as_str();
+            for label in [
+                "修復",
+                "* Waiting for you",
+                "1d ago",
+                "Codex",
+                "Approval",
+                "Callback test failed",
+            ] {
+                rest = rest
+                    .split_once(label)
+                    .unwrap_or_else(|| panic!("missing {label} in {frame}"))
+                    .1;
+            }
+            assert_eq!(frame.matches("1d ago").count(), 1);
+            if width >= 48 {
+                assert!(frame.lines().nth(1).unwrap().contains("1d ago"), "{frame}");
+            }
+        }
+    }
+}
+
+#[test]
+fn model_uses_spare_space_without_displacing_activity_or_repeating_status() {
+    let mut thread = callback(Status::TurnFinished);
+    thread.activity = Some("Turn finished".into());
+    thread.execution_host = thread.session_host.clone();
+    thread.readings.model = Some("gpt-5.4\x1b[2J".into());
+    for width in [60, 96] {
+        let frame = plain(&dashboard::render(
+            std::slice::from_ref(&thread),
+            SESSION,
+            None,
+            width,
+            54,
+            Theme::default(),
+        ));
+        assert_eq!(frame.matches("Turn finished").count(), 1, "{frame}");
+        assert_eq!(frame.lines().count(), 3, "{frame}");
+        assert_eq!(frame.contains("gpt-5.4"), width == 96, "{frame}");
+    }
+    thread.status = Status::Working;
+    thread.activity = Some("Running tests".into());
+    let frame = plain(&dashboard::render(
+        &[thread],
+        SESSION,
+        None,
+        88,
+        54,
+        Theme::default(),
+    ));
+    assert!(
+        frame.lines().nth(1).unwrap().contains("Running tests"),
+        "{frame}"
+    );
+    assert!(!frame.contains("gpt-5.4"), "{frame}");
 }
 
 #[test]

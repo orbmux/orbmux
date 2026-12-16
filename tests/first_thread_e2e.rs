@@ -58,12 +58,9 @@ impl<'a> Dashboards<'a> {
                         .take_while(|line| !line.trim().is_empty())
                         .any(|line| {
                             let row = tmux::table_text(line);
-                            row.split_once("] ")
-                                .and_then(|(_, cells)| cells.strip_prefix(TITLE))
-                                .and_then(|rest| rest.trim_start().split_once(' '))
-                                .is_some_and(|(_, fields)| {
-                                    fields == status || fields.starts_with(&format!("{status} "))
-                                })
+                            row.split_once("] ").is_some_and(|(_, cells)| {
+                                cells.starts_with(&format!("{TITLE} {status} "))
+                            })
                         })
                 },
             );
