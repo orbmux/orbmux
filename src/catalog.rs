@@ -18,8 +18,8 @@ use std::{
 };
 use uuid::Uuid;
 
-// Older writers must not discard a draft's provider selection.
-const VERSION: u32 = 9;
+// Older writers must not open a checkpoint without replaying its journal.
+const VERSION: u32 = 10;
 
 /// A blocking request puts the task in INPUT_REQUIRED. Leave that decision
 /// to the core and only offer a choice while the provider can keep working.
@@ -57,6 +57,8 @@ pub struct Catalog {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_tmux_imports: BTreeSet<String>,
     version: u32,
+    #[serde(default)]
+    pub(crate) checkpoint: Uuid,
     default_thread: String,
     #[serde(default)] // The version 1 catalog stored sessions only in thread contexts.
     sessions: BTreeMap<String, Session>,
@@ -150,6 +152,7 @@ impl Catalog {
         let session = Session::from_context(&state.context);
         Self {
             version: VERSION,
+            checkpoint: Uuid::new_v4(),
             managed_pairs: vec![],
             deletions: BTreeMap::new(),
             deleted_members: BTreeMap::new(),
@@ -181,42 +184,64 @@ impl Catalog {
         Ok(catalog)
     }
 
+    #[cfg(test)]
     pub fn load(bytes: &[u8], config: &Config) -> Result<(Self, bool)> {
-        let mut saved: Value = serde_json::from_slice(bytes)?;
-        let legacy = saved.get("version").is_none();
-        let mut catalog = if legacy {
-            let object = saved.as_object_mut().context("expected a saved thread")?;
-            if !object.contains_key("context") {
-                object.insert(
-                    "context".into(),
-                    serde_json::to_value(default_context(config)?)?,
+        Self::load_with(bytes, config, |_| Ok(false))
+    }
+
+    fn decode(bytes: &[u8], config: &Config) -> Result<(Self, bool)> {
+        // Avoid building a second, untyped copy of every event at startup.
+        // Only pre-catalog saves need their JSON edited before decoding.
+        let error = match serde_json::from_slice::<Self>(bytes) {
+            Ok(mut catalog) => {
+                ensure!(
+                    (1..=VERSION).contains(&catalog.version),
+                    "unsupported catalog version"
                 );
+                if catalog.version < 7 {
+                    #[derive(Deserialize)]
+                    struct Registrations {
+                        #[serde(default)]
+                        native_sessions: Value,
+                    }
+                    let old: Registrations = serde_json::from_slice(bytes)?;
+                    catalog.pending_tmux_imports = old
+                        .native_sessions
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|records| records.keys().cloned())
+                        .collect();
+                }
+                return Ok((catalog, false));
             }
-            let mut thread: State = serde_json::from_value(saved)?;
-            // Older writers may have serialized the default empty turns array.
-            // Preserve any structured history and submission IDs already on disk.
-            if thread.turns.is_empty() && thread.result_id.is_none() {
-                thread.import_turn_history();
-            }
-            Self::single(thread)
-        } else {
-            let version = saved["version"].as_u64();
-            ensure!(
-                version.is_some_and(|n| (1..=u64::from(VERSION)).contains(&n)),
-                "unsupported catalog version"
-            );
-            let registrations: BTreeSet<String> = saved
-                .get("native_sessions")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|records| records.keys().cloned())
-                .collect();
-            let mut catalog: Self = serde_json::from_value(saved)?;
-            if catalog.version < 7 {
-                catalog.pending_tmux_imports = registrations;
-            }
-            catalog
+            Err(error) => error,
         };
+        let mut saved: Value = serde_json::from_slice(bytes)?;
+        if saved.get("version").is_some() {
+            return Err(error.into());
+        }
+        let object = saved.as_object_mut().context("expected a saved thread")?;
+        if !object.contains_key("context") {
+            object.insert(
+                "context".into(),
+                serde_json::to_value(default_context(config)?)?,
+            );
+        }
+        let mut thread: State = serde_json::from_value(saved)?;
+        // Older writers may have serialized the default empty turns array.
+        // Preserve any structured history and submission IDs already on disk.
+        if thread.turns.is_empty() && thread.result_id.is_none() {
+            thread.import_turn_history();
+        }
+        Ok((Self::single(thread), true))
+    }
+
+    pub fn load_with(
+        bytes: &[u8],
+        config: &Config,
+        replay: impl FnOnce(&mut Catalog) -> Result<bool>,
+    ) -> Result<(Self, bool)> {
+        let (mut catalog, legacy) = Self::decode(bytes, config)?;
         ensure!(
             catalog.default_thread == config.thread,
             "saved state belongs to a different default thread"
@@ -239,6 +264,17 @@ impl Catalog {
         let upgrade_sessions = catalog.version == 1;
         let upgrade_checkouts = legacy || catalog.version < 3;
         let mut changed = legacy || catalog.version < VERSION;
+        if changed {
+            catalog.checkpoint = Uuid::new_v4();
+        } else {
+            ensure!(
+                !catalog.checkpoint.is_nil(),
+                "missing catalog checkpoint ID"
+            );
+            // A live turn must see its committed output before crash recovery
+            // records the interruption and closes its requests.
+            changed = replay(&mut catalog)?;
+        }
         for (key, thread) in &mut catalog.threads {
             ensure!(
                 *key == thread.thread && address_parts(key)?.0 == host,

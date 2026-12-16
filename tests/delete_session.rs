@@ -578,7 +578,7 @@ fn deleting_the_configured_thread_survives_restart_and_an_old_delivery() {
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     start_private(&mut orb);
     let upgraded: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(upgraded["version"], 9);
+    assert_eq!(upgraded["version"], 10);
     let default = "devbox/default";
     let old = preview(&orb, default);
     assert_eq!(old["members"]["devbox"], json!([default]));

@@ -192,7 +192,12 @@ impl Threads {
         if let ProviderEvent::PeerMessage { message, .. } = &event {
             crate::a2a::test_requests::check_target(&self.store.data, &request.thread, message)?;
         }
-        self.store.edit_thread(&request.thread, |s| {
+        if matches!(
+            event,
+            ProviderEvent::TextDelta { .. }
+                | ProviderEvent::Activity { .. }
+                | ProviderEvent::Readings(_)
+        ) {
             // Keep the command in local history. Only the label belongs in
             // the composer and the activity broadcast to other threads.
             if request.provider == Provider::Codex
@@ -200,15 +205,20 @@ impl Threads {
                 && text.starts_with("Shell command (")
                 && let Some((label, command)) = text.split_once('\n')
             {
-                let result = s.apply(
+                self.store.progress(
+                    &request.thread,
                     &request.turn_id,
                     ProviderEvent::Activity { text: label.into() },
+                    Some(command),
                 )?;
-                s.event("command_detail", command);
-                return Ok(result);
+            } else {
+                self.store
+                    .progress(&request.thread, &request.turn_id, event, None)?;
             }
-            s.apply(&request.turn_id, event)
-        })
+            return Ok(None);
+        }
+        self.store
+            .edit_thread(&request.thread, |s| s.apply(&request.turn_id, event))
     }
 
     fn finish(&mut self, request: &Request, result: &Result<Option<Report>>) -> Result<()> {
@@ -494,6 +504,170 @@ mod tests {
     use super::*;
     use crate::model::ThreadContext;
     use std::fs;
+
+    fn test_runtime(root: &std::path::Path) -> Result<Runtime> {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "thread": "host/a", "listen": "127.0.0.1:7700", "control_token": "unused",
+            "workspace": root, "worker": ["true"]
+        }))?;
+        config.directory = root.into();
+        Runtime::open(config)
+    }
+
+    #[test]
+    fn streamed_output_survives_a_crash_without_rewriting_the_catalog() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = test_runtime(root.path())?;
+        let key = "host/a";
+        let path = root.path().join("state.json");
+        let mut threads = runtime.lock();
+        threads.control(key, Control::Say { text: "go".into() })?;
+        let launch = threads.claim(key, Provider::Codex)?.unwrap();
+        let checkpoint = fs::read(&path)?;
+        for event in [
+            ProviderEvent::TextDelta {
+                text: "part 1".into(),
+            },
+            ProviderEvent::Activity {
+                text: "Shell command (started)\npwd".into(),
+            },
+            ProviderEvent::TextDelta {
+                text: " + part 2".into(),
+            },
+            serde_json::from_str(r#"{"event":"readings","context_used":123}"#)?,
+        ] {
+            threads.observe(&launch.request, event)?;
+        }
+        let thread = threads.store.data.thread(key)?;
+        let history = serde_json::to_value(&thread.history)?;
+        let reports = thread.teammate_replay((0, 0), (1, u64::MAX), key);
+        assert!(
+            fs::read(&path)? == checkpoint,
+            "streaming rewrote state.json"
+        );
+        drop(threads);
+        drop(runtime);
+        let reopened = test_runtime(root.path())?;
+        let threads = reopened.lock();
+        let thread = threads.store.data.thread(key)?;
+        assert_eq!(thread.turns[0].reply, "part 1 + part 2");
+        assert_eq!(serde_json::to_value(thread.summary())?["context_used"], 123);
+        assert_eq!(
+            serde_json::to_value(&thread.history[..history.as_array().unwrap().len()])?,
+            history
+        );
+        assert_eq!(
+            &thread.teammate_replay((0, 0), (1, u64::MAX), key)[..reports.len()],
+            reports
+        );
+        assert!(thread.active.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_feature_delivers_one_activity_to_all_members_without_resaving_history()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Arc::new(test_runtime(root.path())?);
+        let path = root.path().join("state.json");
+        runtime.lock().store.edit(|catalog| {
+            for key in ["host/b", "host/c", "host/d"] {
+                let context = catalog.thread("host/a")?.context.clone();
+                catalog
+                    .threads
+                    .insert(key.into(), State::new(key.into(), None, context));
+            }
+            Ok(())
+        })?;
+        runtime.lock().store.edit_thread("host/a", |thread| {
+            thread.apply(
+                "task",
+                ProviderEvent::Started {
+                    provider: None,
+                    provider_thread_id: None,
+                },
+            )
+        })?;
+        let checkpoint = fs::read(&path)?;
+        let host = runtime.clone();
+        let relay = tokio::spawn(async move { host.run_teammate_status().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if runtime
+                    .lock()
+                    .store
+                    .data
+                    .threads
+                    .values()
+                    .filter(|s| s.teammate_status.contains_key("host/a"))
+                    .count()
+                    == 3
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        relay.abort();
+        let _ = relay.await;
+        assert!(
+            fs::read(&path)? == checkpoint,
+            "teammate delivery rewrote state.json"
+        );
+        // All recipients must be part of the same durable record.
+        let wal = fs::read_to_string(root.path().join("state.wal"))?;
+        let batches: Vec<_> = wal.lines().filter(|line| line.contains("host/b")).collect();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].contains("host/c") && batches[0].contains("host/d"));
+        drop(runtime);
+        let reopened = test_runtime(root.path())?;
+        for key in ["host/b", "host/c", "host/d"] {
+            assert_eq!(
+                reopened.lock().store.data.thread(key)?.teammate_status["host/a"].task_id,
+                "task"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_reconnect_finishes_the_previous_task_before_the_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Arc::new(test_runtime(root.path())?);
+        let mut reader = {
+            let mut threads = runtime.lock();
+            threads.store.edit(|catalog| {
+                let sender = catalog.thread_mut("host/a")?;
+                let start = || ProviderEvent::Started {
+                    provider: None,
+                    provider_thread_id: None,
+                };
+                sender.apply("first", start())?;
+                sender.journal_teammate_activity();
+                let mut reader = State::new("host/b".into(), None, sender.context.clone());
+                let report = sender.teammate_replay((0, 0), (1, 0), "host/a").remove(0);
+                reader.teammate_status.insert("host/a".into(), report);
+                sender.apply("first", ProviderEvent::Completed)?;
+                sender.journal_teammate_activity();
+                sender.apply("second", start())?;
+                sender.journal_teammate_activity();
+                catalog.threads.insert("host/b".into(), reader);
+                Ok(())
+            })?;
+            threads.control("host/b", Control::Say { text: "go".into() })?;
+            threads.claim("host/b", Provider::Command)?.unwrap()
+        };
+        let host = runtime.clone();
+        let relay = tokio::spawn(async move { host.run_teammate_status().await });
+        let old = tokio::time::timeout(Duration::from_secs(2), reader.status.recv()).await??;
+        assert_eq!(old.task_id, "first");
+        assert!(old.terminal());
+        let new = tokio::time::timeout(Duration::from_secs(2), reader.status.recv()).await??;
+        assert_eq!(new.task_id, "second");
+        relay.abort();
+        Ok(())
+    }
 
     #[test]
     fn a_resume_identity_belongs_to_its_adapter_even_with_a_shared_display_name() {

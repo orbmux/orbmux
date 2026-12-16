@@ -2,18 +2,17 @@
 //! Their grants can overlap. The execution orb commits each new observation once.
 use super::{
     pairs::ManagedPair,
-    status_remote::{Grant, current_report, deliver, follow, retire},
+    status_remote::{Grant, current_report, deliver, follow, latest_report, retire},
 };
 pub use crate::model::TeammateReport;
 use crate::{
-    catalog::Catalog,
     hosts::HostPanel,
-    model::{StatusReferences, ThreadSummary, lifecycle::Status},
+    model::{State, StatusReferences, ThreadSummary, lifecycle::Status},
     runtime::{Runtime, Threads},
 };
 use anyhow::{Result, ensure};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -29,40 +28,71 @@ pub(super) fn record(
     recipient: &str,
     report: &TeammateReport,
 ) -> Result<()> {
-    let mut notify = true;
-    if let Some(previous) = threads
-        .store
-        .data
-        .thread(recipient)?
-        .teammate_status
-        .get(&report.sender)
-    {
-        if previous.turn_number == report.turn_number {
-            ensure!(
-                previous.task_id == report.task_id,
-                "conflicting task identity"
-            );
-        }
-        match (report.turn_number, report.revision).cmp(&(previous.turn_number, previous.revision))
-        {
-            std::cmp::Ordering::Less => return Ok(()),
-            std::cmp::Ordering::Equal if previous.sender_session == report.sender_session => {
-                return Ok(());
+    record_batch(threads, &[recipient.to_owned()], report)
+}
+
+fn record_batch(
+    threads: &mut Threads,
+    recipients: &[String],
+    report: &TeammateReport,
+) -> Result<()> {
+    let mut save = Vec::new();
+    let mut notify = Vec::new();
+    for recipient in recipients {
+        let state = threads.store.data.thread(recipient)?;
+        if let Some(previous) = state.teammate_status.get(&report.sender) {
+            if previous.turn_number == report.turn_number {
+                ensure!(
+                    previous.task_id == report.task_id,
+                    "conflicting task identity"
+                );
             }
-            // A pair can survive a change of feature without a new activity.
-            std::cmp::Ordering::Equal => notify = false,
-            std::cmp::Ordering::Greater => {}
+            match position(report).cmp(&position(previous)) {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => {
+                    // A pair can survive a feature change without new activity.
+                    if previous.sender_session != report.sender_session {
+                        save.push(recipient.clone());
+                    }
+                    continue;
+                }
+                std::cmp::Ordering::Greater => {}
+            }
         }
+        save.push(recipient.clone());
+        notify.push(recipient);
     }
-    threads.store.edit_thread(recipient, |s| {
-        s.teammate_status
-            .insert(report.sender.clone(), report.clone());
-        Ok(())
-    })?;
-    if notify {
-        threads.notify_teammate(recipient, report);
+    if !save.is_empty() {
+        threads.store.record_teammates(&save, report)?;
+        for recipient in notify {
+            threads.notify_teammate(recipient, report);
+        }
     }
     Ok(())
+}
+
+fn position(report: &TeammateReport) -> Position {
+    (report.turn_number, report.revision)
+}
+
+// On reconnect, a recipient that last saw an open task still needs its
+// outcome. Read only the terminal revision under the current feature grant.
+fn missed_terminal(source: &State, seen: &TeammateReport) -> Option<TeammateReport> {
+    let number = seen.turn_number;
+    let turn = source
+        .turns
+        .get(usize::try_from(number.checked_sub(1)?).ok()?)?;
+    if seen.terminal() || seen.task_id != turn.id || turn.outcome.is_none() {
+        return None;
+    }
+    let revision = turn.activity_revision;
+    source
+        .teammate_replay(
+            (number, revision.checked_sub(1)?),
+            (number, revision),
+            &seen.sender_session,
+        )
+        .pop()
 }
 
 #[derive(Clone, Eq, PartialEq, Hash)]
@@ -247,7 +277,81 @@ impl Subscriptions {
         );
     }
 
-    fn refresh(&self, owner: &str, panels: &[HostPanel], catalog: &Catalog) -> Self {
+    // When the feature and both endpoints live here, read the same replay
+    // journal directly. Group recipients by revision so a busy thread costs
+    // one durable write per update, regardless of the number of observers.
+    fn local_sender(
+        &mut self,
+        previous: &Self,
+        threads: &mut Threads,
+        sender: &Member,
+        members: &[&Member],
+        grant: &Grant,
+    ) -> Result<()> {
+        let source = threads.store.data.thread(&sender.address)?;
+        let latest = latest_report(source);
+        let through = latest.as_ref().map(position).unwrap_or_default();
+        let mut batches = BTreeMap::<Position, (TeammateReport, Vec<String>)>::new();
+        for recipient in members {
+            let Some(target) = threads.store.data.threads.get(&recipient.address) else {
+                continue;
+            };
+            if !grant.permits(source, &recipient.address) || !grant.permits(target, &sender.address)
+            {
+                continue;
+            }
+            let sub = Subscription {
+                sender: sender.address.clone(),
+                recipient: recipient.address.clone(),
+                grant: grant.clone(),
+            };
+            let baseline = previous.joined.get(&sub).copied();
+            self.joined.insert(sub, baseline.unwrap_or(through));
+            let Some(latest) = &latest else { continue };
+            let observed = target
+                .teammate_status
+                .get(&sender.address)
+                .filter(|r| r.sender_session == sender.session);
+            if observed.is_some_and(|r| position(r) >= through) {
+                continue;
+            }
+            // A new grant starts at the current snapshot. Only replay missed
+            // transitions for an uninterrupted subscription, one page per tick.
+            let reports = if let Some(start) = baseline {
+                let after = observed.map_or(start, |r| start.max(position(r)));
+                let page = source.teammate_replay(after, through, &sender.session);
+                if page.is_empty() {
+                    vec![latest.clone()]
+                } else {
+                    page
+                }
+            } else {
+                let mut initial = Vec::new();
+                if let Some(old) = observed
+                    && old.turn_number < latest.turn_number
+                    && let Some(outcome) = missed_terminal(source, old)
+                {
+                    initial.push(outcome);
+                }
+                initial.push(latest.clone());
+                initial
+            };
+            for report in reports {
+                batches
+                    .entry(position(&report))
+                    .or_insert_with(|| (report, vec![]))
+                    .1
+                    .push(recipient.address.clone());
+            }
+        }
+        for (report, recipients) in batches.into_values() {
+            record_batch(threads, &recipients, &report)?;
+        }
+        Ok(())
+    }
+
+    fn refresh(&self, owner: &str, panels: &[HostPanel], threads: &mut Threads) -> Self {
+        let catalog = &threads.store.data;
         let owned: HashSet<_> = catalog
             .sessions()
             .filter(|s| s.session_host == owner && catalog.allow_placement(&s.key()).is_ok())
@@ -279,12 +383,23 @@ impl Subscriptions {
         for (feature, members) in features {
             let grant = Grant::Feature(feature.into());
             for sender in &members {
+                let local = threads.store.data.threads.contains_key(&sender.address);
+                if local
+                    && let Err(error) = next.local_sender(self, threads, sender, &members, &grant)
+                {
+                    eprintln!("saving local teammate status: {error:#}");
+                }
                 for recipient in &members {
+                    if local && threads.store.data.threads.contains_key(&recipient.address) {
+                        continue;
+                    }
                     next.follow(self, sender, recipient, grant.clone());
                 }
             }
         }
-        for (members, revision) in catalog
+        for (members, revision) in threads
+            .store
+            .data
             .managed_pairs
             .iter()
             .filter_map(ManagedPair::active_members)
@@ -378,9 +493,7 @@ impl Runtime {
                 subscriptions.joined.entry(sub).or_insert(position);
             }
             subscriptions = panels
-                .map(|panels| {
-                    subscriptions.refresh(self.config.host(), &panels, &self.lock().store.data)
-                })
+                .map(|panels| subscriptions.refresh(self.config.host(), &panels, &mut self.lock()))
                 .unwrap_or_default();
             active.retain(|sub, job| {
                 if !subscriptions.jobs.contains_key(sub) {
