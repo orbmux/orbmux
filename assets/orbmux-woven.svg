@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Orbmux · Woven patch</title>
+  <defs>
+    <pattern id="twill" width="4" height="4" patternUnits="userSpaceOnUse">
+      <path fill="#183f42" d="M0 0H4V4H0Z"/>
+      <path stroke="#285255" stroke-width=".8" d="M-1 1L1-1M0 4L4 0M3 5L5 3"/>
+      <path stroke="#123739" stroke-width=".6" d="M0 2L2 0M2 4L4 2"/>
+    </pattern>
+    <pattern id="satin" width="2" height="2" patternUnits="userSpaceOnUse">
+      <path fill="#d2e7c9" d="M0 0H2V2H0Z"/>
+      <path stroke="#a9c8b3" stroke-width=".45" d="M0 1H2"/>
+    </pattern>
+    <g id="mark" fill-rule="evenodd">
+      <path
+        transform="translate(56 37) scale(9)"
+        d="M0 3H1V5H3V6H5V5H4V3H3V0H4V2H5V4H6V3H7V2H9V3H10V4H11V2H12V0H13V3H12V5H11V6H13V5H15V3H16V6H14V7H12V8H15V9H16V11H15V10H14V9H12V10H13V12H14V15H13V13H12V11H11V12H10V13H6V12H5V11H4V13H3V15H2V12H3V10H4V9H2V10H1V11H0V9H1V8H4V7H2V6H0V3Z
+           M7 5V7H9V5H7Z
+           M5 8V9H6V8H5Z
+           M8 9V11H10V9H8Z" />
+
+      <!-- Six hand-lettered glyphs on a five-by-seven grid. -->
+      <path transform="translate(58 186) scale(4)" d="
+        M0 3H1V2H4V3H5V6H4V7H1V6H0Z M1 3V6H4V3Z
+        M6 2H7V3H8V2H11V3H8V4H7V7H6Z
+        M12 0H13V2H16V3H17V6H16V7H12Z M13 3V6H16V3Z
+        M18 2H22V3H23V7H22V3H21V7H20V3H19V7H18Z
+        M24 2H25V6H28V2H29V7H25V6H24Z
+        M30 2H31V3H32V4H33V3H34V2H35V3H34V4H33V5H34V6H35V7H34V6H33V5H32V6H31V7H30V6H31V5H32V4H31V3H30Z"/>
+    </g>
+  </defs>
+  <rect x="7" y="10" width="242" height="242" rx="33" fill="#091e22"/>
+  <rect x="9" y="8" width="238" height="238" rx="31" fill="url(#twill)" stroke="#112e32" stroke-width="9"/>
+  <rect x="9" y="8" width="238" height="238" rx="31" fill="none" stroke="#39615f" stroke-width="7" stroke-dasharray="1 1.4"/>
+  <rect x="20" y="19" width="216" height="216" rx="21" fill="none" stroke="#84aa98" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 5"/>
+  <path d="M195 68Q214 67 224 53T251 36" stroke="#ffbc70" stroke-width="2.5" fill="none"/>
+  <path d="M219 48H229V58H219Z" fill="#ffc177"/>
+  <use href="#mark" y="2" fill="#0b2629"/>
+  <use href="#mark" fill="url(#satin)"/>
+</svg>
