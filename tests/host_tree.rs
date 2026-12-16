@@ -369,6 +369,25 @@ async fn remote_command_menu_uses_the_execution_host_and_only_changes_the_addres
     assert_eq!(discoveries(), 1, "thread settings should reuse the catalog");
     assert_eq!(effort(load(&other, true).await), "high");
     assert_eq!(discoveries(), 2, "refresh should reach the execution host");
+
+    let remote = dev.dir.join("work/remote only");
+    fs::create_dir(&remote).unwrap();
+    client
+        .post(&url)
+        .bearer_auth(token)
+        .query(&target)
+        .json(&json!({"provider":"codex","name":"cd","arguments":"remote only"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(dev.run(&["status"])["context"]["directory"], json!(remote));
+    assert_eq!(
+        dev.run(&["--thread", &other, "status"])["context"]["directory"],
+        json!(dev.dir.join("work"))
+    );
+    assert_eq!(preview("devbox/main").await["cache_for_ms"], 0);
 }
 
 #[tokio::test]
