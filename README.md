@@ -79,7 +79,11 @@ The plugin builds the client with Cargo. It requires Rust 1.89+ and tmux with `d
 
 1. In tmux, press **`prefix a`**. The terminal switches to the standalone Orbmux client. Tmux keeps its sessions, windows and panes.
 2. In Orbmux, select a thread and press `Enter` to read it. Press `i` to reply, `prefix c` to compose a new thread, `prefix s` to browse sessions, or `prefix w` to choose a workspace.
-3. Use **`prefix a`** to return to the tmux pane you left. Switching back to Orbmux restores that terminal’s reader, scroll position and unsent text. In a thread, press `Esc` to interrupt the active turn and keep its partial reply. If an editor or menu is open, `Esc` closes it first. In the dashboard reader, press `Backspace` to return to the list while work continues, or `Esc` once the turn ends.
+3. Use **`prefix a`** to return to the tmux pane you left. Switching back to Orbmux restores that terminal’s reader, scroll position and unsent text.
+
+Use ↑/↓ or `Page Up`/`Page Down` to scroll a thread. While scrolled up, press `Esc` to jump to the bottom and follow new output. At the bottom, `Esc` interrupts a running turn and keeps its partial reply. If an editor or menu is open, `Esc` closes it first.
+
+In the dashboard reader, `Backspace` returns to the list from any scroll position. Once the turn ends, `Esc` at the bottom also returns to the list.
 
 Press `F5` to keep a follow-up draft in the current client until you close it. Press `i` to resume editing or `Enter` to send it.
 
