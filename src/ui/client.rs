@@ -399,14 +399,18 @@ impl Reader {
         }
     }
 
-    fn navigation(&self, width: usize, switch: Option<&str>) -> Vec<String> {
+    fn navigation(&self, width: usize, switch: Option<&str>, at_bottom: bool) -> Vec<String> {
         let mut hints = Vec::new();
         if self.data.questions.len() > 1 && self.view.draft.is_none() {
             hints.push("Tab next question".into());
         }
         let active = self.data.active_turn_id.is_some();
-        if active && (self.view.draft.is_none() || self.view.reply_parked) {
-            hints.push("Esc interrupt".into());
+        if self.view.draft.is_none() || self.view.reply_parked {
+            if !at_bottom {
+                hints.push("Esc to bottom".into());
+            } else if active {
+                hints.push("Esc interrupt".into());
+            }
         }
         if self.answer_to.is_none() && !self.view.selecting_command {
             hints.push("/ commands".into());
@@ -422,7 +426,7 @@ impl Reader {
             hints.push(
                 if self.native {
                     "q close tab"
-                } else if active {
+                } else if active || !at_bottom {
                     "Backspace dashboard"
                 } else {
                     "Esc dashboard"
@@ -451,7 +455,6 @@ impl Reader {
     }
 
     fn frame(&mut self, w: usize, h: usize, theme: Theme, switch: Option<&str>) -> Frame {
-        let keys = self.navigation(w, switch);
         self.view.question_position = self
             .data
             .question_index()
@@ -467,14 +470,24 @@ impl Reader {
                     .rows(text, w - 2 * margin, h.saturating_sub(5).min(5), theme)
             })
             .unwrap_or_default();
-        let mut frame = self.view.render_cached(
-            &self.data.summary,
-            &self.data.entries,
-            (w, h - suggestions.len()),
-            theme,
-            &keys,
-            self.shown.take(),
-        );
+        // The footer takes up transcript rows. If scrolling or reflow changes
+        // the Esc action, update its hint using the already wrapped transcript.
+        let previous = self.shown.take();
+        let at_bottom = previous.as_ref().is_none_or(ThreadFrame::at_bottom);
+        let render = |at_bottom, previous| {
+            self.view.render_cached(
+                &self.data.summary,
+                &self.data.entries,
+                (w, h - suggestions.len()),
+                theme,
+                &self.navigation(w, switch, at_bottom),
+                previous,
+            )
+        };
+        let mut frame = render(at_bottom, previous);
+        if frame.at_bottom() != at_bottom {
+            frame = render(frame.at_bottom(), Some(frame));
+        }
         let mut lines = std::mem::take(&mut frame.lines);
         let cursor = frame.cursor;
         let insert = cursor.map_or(lines.len(), |(row, _)| row + 1);
@@ -1513,11 +1526,12 @@ impl Dashboard {
                 }
                 .into(),
             );
+            keys.push("Esc to bottom when scrolled up".into());
             if r.data.active_turn_id.is_some() {
-                keys.push("Esc interrupt turn".into());
-                if !r.native {
-                    keys.push("Backspace dashboard".into());
-                }
+                keys.push("Esc interrupt turn at bottom".into());
+            }
+            if !r.native {
+                keys.push("Backspace dashboard".into());
             }
             if r.data.questions.len() > 1 {
                 keys.push("Tab next question".into());
@@ -2160,6 +2174,9 @@ impl Dashboard {
                     Key::F(6) if reader.view.draft.is_none() => {
                         let archived = !s.archived;
                         return self.change_archive(api, config, archived).await;
+                    }
+                    Key::Esc if !reader.shown.as_ref().is_some_and(ThreadFrame::at_bottom) => {
+                        reader.view.scroll_to_bottom();
                     }
                     Key::Esc | Key::Backspace => {
                         if key.code == Key::Esc

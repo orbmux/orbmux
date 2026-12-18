@@ -53,6 +53,10 @@ pub struct ThreadFrame {
 }
 
 impl ThreadFrame {
+    pub fn at_bottom(&self) -> bool {
+        self.top == self.max_top
+    }
+
     fn blocks(&self) -> &[Block] {
         self.transcript.as_ref().map_or(&[], |body| &body.blocks)
     }
@@ -121,11 +125,15 @@ impl ThreadView {
         }
     }
 
+    pub fn scroll_to_bottom(&mut self) {
+        self.position = Position::Bottom;
+    }
+
     pub fn scroll_by(&mut self, frame: &ThreadFrame, delta: isize) {
         let top = frame.top.saturating_add_signed(delta);
         let blocks = frame.blocks();
         if top >= frame.max_top {
-            self.position = Position::Bottom;
+            self.scroll_to_bottom();
         } else if let Some(b) = blocks[..blocks.partition_point(|b| b.row <= top)].last() {
             self.position = Position::At {
                 entry: b.entry,
