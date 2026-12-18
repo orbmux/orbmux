@@ -1121,19 +1121,38 @@ fn scrolling_a_live_stream_and_reopening_at_the_request_result_and_latest_update
 }
 
 #[test]
-fn escape_interrupts_the_displayed_turn_and_keeps_partial_output() {
+fn escape_follows_the_stream_before_it_can_interrupt_or_leave_the_thread() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
     let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
-    orb.run(&["say", "Async question"]);
-    tm.shows(&pane, "Before question 59");
+    orb.run(&["say", "Stream and review"]);
+    tm.shows(&pane, "Stream line 59");
+    let turn = orb.run(&["status"])["active"]["id"].clone();
+    tm.keys(&pane, &["Up"]);
+    tm.shows(&pane, "Esc to bottom");
+    assert!(!tm.capture(&pane).contains("Esc interrupt"));
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Stream line 59");
+    assert_eq!(orb.run(&["status"])["active"]["id"], turn);
+    fs::write(orb.dir.join("work/step-stream"), "").unwrap();
+    tm.shows(&pane, "More output 59");
     tm.shows(&pane, "Esc interrupt");
     tm.keys(&pane, &["Escape"]);
     tm.shows(&pane, "You interrupted this turn.");
-    tm.shows(&pane, "Before question 59");
+    tm.shows(&pane, "More output 59");
     let state = orb.run(&["status"]);
     assert!(state["active"].is_null());
     assert_eq!(state["turns"][0]["outcome"]["kind"], "interrupted");
+
+    tm.keys(&pane, &["PPage"; 6]);
+    tm.shows(&pane, "Stream line 00");
+    tm.shows(&pane, "Esc to bottom");
+    assert!(!tm.capture(&pane).contains("Esc dashboard"));
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "More output 59");
+    tm.shows(&pane, "Esc dashboard");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "n new thread");
 }
 
 #[test]
@@ -1156,7 +1175,8 @@ fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     tm.shows(&pane, "Enter send");
     tm.keys(&pane, &["Escape"]);
     tm.shows(&pane, "i or Enter to answer");
-    tm.keys(&pane, &["NPage"; 5]);
+    tm.shows(&pane, "Esc to bottom");
+    tm.keys(&pane, &["Escape"]);
     tm.shows(&pane, "More work 59");
     tm.close(&pane);
     let dashboard = tm.dashboard(&orb, &[]);

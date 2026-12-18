@@ -726,6 +726,7 @@ fn scrolled_transcript_stays_put_while_a_stream_grows_then_resumes_following() {
     let render =
         |v: &ThreadView, log: &[Entry]| v.render(&summary, log, 40, 12, Theme::default(), &[]);
     let live = render(&view, &entries);
+    assert!(live.at_bottom());
     assert!(live.lines.join("\n").contains("line 39"));
     view.scroll_by(&live, -12);
     let earlier = render(&view, &entries).lines;
@@ -735,9 +736,15 @@ fn scrolled_transcript_stays_put_while_a_stream_grows_then_resumes_following() {
     }
     entries.push(agent("A later turn"));
     let frozen = render(&view, &entries);
+    assert!(!frozen.at_bottom());
     assert_eq!(frozen.lines, earlier);
-    view.scroll_by(&frozen, isize::MAX);
-    let tail = render(&view, &entries).lines.join("\n");
+    // A taller pane can show the last line even with a saved scroll position.
+    let taller = view.render(&summary, &entries, 40, 48, Theme::default(), &[]);
+    assert!(taller.at_bottom());
+    view.scroll_to_bottom();
+    let resumed = render(&view, &entries);
+    assert!(resumed.at_bottom());
+    let tail = resumed.lines.join("\n");
     assert!(
         tail.contains("Streamed continuation") && tail.contains("A later turn"),
         "{tail}"
