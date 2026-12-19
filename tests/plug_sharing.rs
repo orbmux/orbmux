@@ -175,7 +175,8 @@ impl tmux::Tmux {
     fn answer(&self, pane: &str, answer: &str, success: bool) -> String {
         self.keys(pane, &[answer, "Enter"]);
         self.shows(pane, if success { "exit=0" } else { "exit=1" });
-        self.capture(pane)
+        // A path in the CLI error can push a word across a soft wrap.
+        self.run(&["capture-pane", "-p", "-J", "-t", pane])
     }
 
     fn approve(&self, args: &str) {
