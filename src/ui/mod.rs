@@ -5,6 +5,7 @@ pub(crate) mod dashboard;
 pub(crate) mod layout;
 mod live;
 mod pairs;
+mod parallax;
 mod prompt_editor;
 mod provider;
 mod sessions;
