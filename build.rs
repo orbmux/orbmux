@@ -1,5 +1,8 @@
 use std::{path::Path, process::Command};
 
+#[path = "build/parallax.rs"]
+mod parallax;
+
 fn revision() -> Option<String> {
     // A source archive may be unpacked inside an unrelated repository.
     if !Path::new(".git").exists() {
@@ -35,6 +38,9 @@ fn revision() -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build/parallax.rs");
+    println!("cargo:rerun-if-changed=assets/logo.svg");
+    parallax::generate();
     let version = env!("CARGO_PKG_VERSION");
     let suffix = revision().map_or_else(String::new, |hash| format!(" ({hash})"));
     println!("cargo:rustc-env=ORBMUX_VERSION={version}{suffix}");
