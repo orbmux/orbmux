@@ -42,7 +42,12 @@ local function render(canvas, counts)
   status(5, "Done", counts.done, "Success")
   status(6, "Interrupted", counts.interrupted, "Warning")
   status(7, "Parked", counts.parked, "Normal")
-  canvas:text(1, 18, total .. " online", "Title")
+
+  -- The title and total are ASCII, so their byte lengths match cell widths.
+  local online = total .. " online"
+  if #title + 1 + #online <= w then
+    canvas:text(1, #title + 2, online, "Title")
+  end
 end
 
 orb.command("AgentBoard", function()
