@@ -1,4 +1,4 @@
-use super::{Api, Config, Dashboard, Frame, Key, Theme, layout};
+use super::{Api, Config, Dashboard, Frame, Key, Theme, layout, plug};
 use crossterm::cursor::MoveToColumn;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +73,13 @@ pub(super) struct Panes {
     zoom: bool,
 }
 
+// Keep a stable identity because other panes may split or close before q.
+#[derive(Clone, Copy)]
+pub(super) struct SplitOrigin {
+    pane: u64,
+    zoom: bool,
+}
+
 impl Panes {
     pub fn new(app: Dashboard) -> Self {
         Self {
@@ -87,26 +94,45 @@ impl Panes {
         &mut self.items[self.focus].app
     }
 
-    pub async fn split(&mut self, axis: Axis, area: Rect, api: &Api<'_>, config: &Config) {
+    pub async fn split(
+        &mut self,
+        axis: Axis,
+        area: Rect,
+        api: &Api<'_>,
+        config: &Config,
+    ) -> Option<SplitOrigin> {
         let pane = &mut self.items[self.focus];
         if !pane.rect(area).half(axis, false).fits()
             || self.items.iter().any(|p| !p.rect(area).fits())
         {
             self.active().notice = "Pane too small to split".into();
-            return;
+            return None;
         }
         let pane = &mut self.items[self.focus];
         let mut app = pane.app.sibling(config);
         if let Err(e) = app.refresh(api, config).await {
             pane.app.notice = e.to_string();
-            return;
+            return None;
         }
+        let origin = SplitOrigin {
+            pane: pane.app.plug.id,
+            zoom: self.zoom,
+        };
         let mut path = pane.path.clone();
         pane.path.push((axis, false));
         path.push((axis, true));
         self.focus += 1;
         self.items.insert(self.focus, Pane { path, app });
         self.zoom = false;
+        Some(origin)
+    }
+
+    pub fn dismiss_split(&mut self, origin: SplitOrigin) {
+        self.close();
+        if let Some(index) = self.items.iter().position(|p| p.app.plug.id == origin.pane) {
+            self.focus = index;
+            self.zoom = origin.zoom && self.items.len() > 1;
+        }
     }
 
     pub fn close(&mut self) {
@@ -143,9 +169,19 @@ impl Panes {
         }
     }
 
-    pub fn frame(&mut self, config: &Config, area: Rect, theme: Theme) -> (Frame, usize) {
+    pub fn frame(
+        &mut self,
+        config: &Config,
+        area: Rect,
+        theme: Theme,
+        plugins: &plug::Client,
+    ) -> (Frame, usize) {
         if self.items.len() == 1 || area.h < 2 || area.w == 0 {
-            return (self.active().frame(config, area.w, area.h, theme), area.h);
+            return (
+                self.active()
+                    .frame(config, (area.w, area.h), theme, plugins, 0, false),
+                area.h,
+            );
         }
         let small = self.items.iter().any(|p| !p.rect(area).fits());
         let mut lines = vec![String::new(); area.h];
@@ -164,8 +200,11 @@ impl Panes {
             let border = usize::from(rect.x > 0);
             let w = rect.w - border;
             let h = rect.h - 1;
-            let (body, caret) = pane.app.frame(config, w, h, theme);
-            let label = if active && self.closing {
+            let closing = active && self.closing;
+            let (body, caret) =
+                pane.app
+                    .frame(config, (w, h), theme, plugins, rect.x + border, closing);
+            let label = if closing {
                 "Close pane? [y/N]".into()
             } else {
                 let mode = if self.zoom {

@@ -197,7 +197,7 @@ async fn main() -> Result<()> {
     let command = cli.command.unwrap_or(Action::Dashboard { directory: None });
     if let Action::Plug(args) = command {
         ensure!(cli.thread.is_none(), "--thread does not apply to plug");
-        return plugins::cli::run(args, plugins::paths::Roots::discover()?);
+        return plugins::cli::run(args);
     }
     let path = match cli.config {
         Some(path) => path,

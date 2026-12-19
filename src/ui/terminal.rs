@@ -106,7 +106,7 @@ pub fn theme(settings: &Settings) -> Theme {
     }
 }
 
-fn tmux_style(value: &str) -> Style {
+pub(super) fn tmux_style(value: &str) -> Style {
     let mut style = Style::new();
     for item in value.split(',') {
         style = match item {
@@ -228,6 +228,10 @@ impl Shortcuts {
     }
 }
 
+pub(super) fn has_prefix(settings: &Settings) -> bool {
+    tmux_key(&settings.prefix).is_some() || tmux_key(&settings.prefix2).is_some()
+}
+
 fn tmux_key(mut key: &str) -> Option<(KeyCode, KeyModifiers)> {
     let mut mods = KeyModifiers::NONE;
     while key.len() > 1 {
@@ -286,6 +290,19 @@ fn chord(settings: &Settings, c: char) -> Option<Shortcut> {
 
 pub(super) fn archive_hint(settings: &Settings) -> Option<String> {
     matches!(chord(settings, 'd'), Some(Shortcut::Archive)).then(|| settings.sequence("d archive"))
+}
+
+pub(super) fn new_thread_hint(settings: &Settings) -> Option<String> {
+    if settings.prefix == "None" && settings.prefix2 == "None" {
+        return None;
+    }
+    let (code, modifiers) = tmux_key(&settings.new_window)?;
+    let key = KeyEvent::new(code, modifiers);
+    matches!(
+        (Shortcuts { armed: true }).press(settings, key, true),
+        Some(Shortcut::NewThread)
+    )
+    .then(|| settings.sequence(&settings.new_window))
 }
 
 pub(crate) fn reserved(settings: &Settings, lhs: &str) -> Option<&'static str> {

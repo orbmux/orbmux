@@ -13,7 +13,7 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     pub lhs: String,
-    pub rhs: String,
+    pub command: String,
     pub desc: Option<String>,
 }
 

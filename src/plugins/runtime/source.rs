@@ -44,13 +44,9 @@ impl SourceRoot {
         let Some(path) = confined(&self.path, path)? else {
             return Ok(None);
         };
-        let info = path.metadata()?;
-        ensure!(
-            info.is_file() && info.len() <= 16 * 1024 * 1024,
-            "invalid Lua file {}",
-            path.display()
-        );
-        Ok(Some(Cow::Owned(fs::read(path)?)))
+        let bytes = store::read_bounded(&path, 16 * 1024 * 1024)
+            .with_context(|| format!("invalid Lua file {}", path.display()))?;
+        Ok(Some(Cow::Owned(bytes)))
     }
 
     pub fn scripts(&self, lua: &Lua, node: &Node, syntax_only: bool) -> Result<()> {
@@ -76,7 +72,18 @@ impl SourceRoot {
             let bytes = self
                 .read(&path)?
                 .with_context(|| format!("missing {}", path.display()))?;
-            let script = lua::load(lua, &bytes, &path).into_function()?;
+            // Lua 5.1 shortens long chunk names in tracebacks. Keep the path
+            // relative even when the config directory is a symlink.
+            let name = if syntax_only {
+                path
+            } else if matches!(node.source, Source::Personal(_))
+                && !path.parent().is_some_and(|p| p.ends_with("plugin"))
+            {
+                PathBuf::from(path.file_name().context("missing script name")?)
+            } else {
+                Path::new("plugin").join(path.file_name().context("missing script name")?)
+            };
+            let script = lua::load(lua, &bytes, &name).into_function()?;
             if !syntax_only {
                 script.call::<()>(())?;
                 lua::check_budget(lua)?;
@@ -132,10 +139,10 @@ fn compile_module(lua: &Lua, roots: &[SourceRoot], name: &str) -> Result<Functio
     let mut found = None;
     for root in roots {
         for candidate in [module.with_extension("lua"), module.join("init.lua")] {
-            let path = root.path.join(candidate);
+            let path = root.path.join(&candidate);
             if let Some(bytes) = root.read(&path)? {
                 ensure!(found.is_none(), "ambiguous module {name}");
-                found = Some((path, bytes));
+                found = Some((candidate, bytes));
             }
         }
     }

@@ -1,13 +1,21 @@
 //! Each pane owns its overlay and return path. The whole client shares one Lua worker.
+mod buffers;
+mod canvas;
+pub(super) mod help;
 mod manager_view;
+mod palette;
 mod picker;
+pub(super) mod popup;
 mod query;
+mod statusline;
+mod team;
 use super::{
     command_line::{self, Invocation},
     *,
 };
 use crate::model::lifecycle::Status;
 use crate::plugins::{
+    config::Builtin,
     events::{self, Tracker},
     graph::Source,
     manager::{self, Action, Plan},
@@ -16,6 +24,9 @@ use crate::plugins::{
     store,
 };
 use manager_view::{Choice, ManagerView};
+use palette::Palette;
+use query::Query;
+use statusline::Statusline;
 use std::{
     collections::HashSet,
     rc::Rc,
@@ -24,6 +35,7 @@ use std::{
         mpsc,
     },
 };
+use team::TeamPreview;
 
 pub(super) fn summary(row: &ThreadSummary, online: bool, workspace: &str) -> Summary {
     Summary {
@@ -78,8 +90,7 @@ struct Panel {
 #[derive(Default)]
 struct Picker {
     prompt: String,
-    query: String,
-    cursor: usize,
+    query: Query,
     rows: Vec<PickerRow>,
     in_flight: Option<Route>,
 }
@@ -156,12 +167,18 @@ impl Panel {
 
 #[derive(Default)]
 pub(super) struct Pane {
-    id: u64,
+    pub(super) id: u64,
     revision: u64,
     invoking: bool,
     registry: Rc<Registry>,
     line: Option<String>,
+    help: Option<help::Help>,
+    palette: Option<Palette>,
+    team: Option<TeamPreview>,
     manager: Option<ManagerView>,
+    statusline: Statusline,
+    buffer: Option<buffers::Window>,
+    browser: Option<buffers::Browser>,
     panel: Option<Panel>,
     visible: Vec<Summary>,
     last_screen: Option<String>,
@@ -188,12 +205,19 @@ impl Pane {
     pub fn reset(&mut self) {
         self.revision += 1;
         self.invoking = false;
+        self.help = None;
+        self.palette = None;
+        self.team = None;
         self.last_screen = None;
         self.panel = None;
+        self.buffer = None;
+        self.browser = None;
         self.visible.clear();
+        self.statusline.clear();
         self.changed = true;
     }
     pub fn observe(&mut self, visible: Vec<Summary>) {
+        self.statusline.observe(&visible);
         if visible != self.visible {
             self.visible = visible;
             self.changed = true;
@@ -212,7 +236,18 @@ impl Pane {
     }
 
     pub fn overlay(&self) -> bool {
-        self.manager.is_some() || self.line.is_some() || self.panel().is_some()
+        self.modal() || self.panel().is_some() || self.buffer_open()
+    }
+    pub fn buffer_open(&self) -> bool {
+        self.buffer.is_some()
+    }
+
+    pub fn popup(&self, w: usize, h: usize) -> Option<popup::Popup> {
+        if self.buffer.as_ref().is_some_and(|b| b.popup) && !self.dialog() {
+            popup::Popup::fit(w, h)
+        } else {
+            None
+        }
     }
     pub fn needs_list(&self) -> bool {
         self.panel.is_some() || !self.registry.graph.nodes.is_empty()
@@ -221,12 +256,21 @@ impl Pane {
         // The first list snapshot can arrive before plugin registration.
         self.registry.generation == 0 || self.needs_list()
     }
-    pub fn paste(&mut self, text: &str) {
+    pub fn paste(&mut self, text: &str) -> Result<()> {
         if let Some(line) = &mut self.line {
             line.extend(text.chars().filter(|c| !c.is_control()).take(1024));
-        } else if self.manager.is_none() {
-            self.edit_query(|picker| picker.insert(text));
+        } else if let Some(help) = &mut self.help {
+            help.paste(text);
+        } else if let Some(palette) = &mut self.palette {
+            palette.edit(|query| query.insert(text));
+        } else if !self.modal() {
+            if let Some(window) = &self.buffer {
+                window.paste(text)?;
+            } else {
+                self.edit_query(|picker| picker.query.insert(text));
+            }
         }
+        Ok(())
     }
 
     pub fn defer_input(&self, event: &Event) -> bool {
@@ -253,9 +297,40 @@ impl Pane {
         }
     }
 
-    pub fn frame(&self, notice: &str, w: usize, h: usize, theme: Theme) -> Option<Frame> {
+    pub fn frame(
+        &mut self,
+        client: &Client,
+        notice: &str,
+        hosts: &[HostInfo],
+        w: usize,
+        h: usize,
+        theme: Theme,
+    ) -> Option<Frame> {
+        if let Some(help) = &mut self.help {
+            return Some(help.frame(w, h, theme));
+        }
+        if let Some(team) = &mut self.team {
+            return Some(team.frame(hosts, w, h, theme));
+        }
+        if let Some(palette) = &self.palette {
+            return Some(palette.frame(w, h, theme));
+        }
         if let Some(view) = &self.manager {
             return Some(view.frame(w, h, theme));
+        }
+        if let Some(browser) = &self.browser {
+            return Some(browser.frame(&client.buffers, notice, w, h, theme));
+        }
+        let route = self.route();
+        if let Some(window) = &mut self.buffer {
+            if let Some(renderer) = &mut window.renderer
+                && let Some(id) = window.panel
+            {
+                let input =
+                    crate::plugins::runtime::canvas::Input::new(w, h, self.statusline.counts());
+                renderer.request(route, input, |r| client.send(Job::Canvas(r, id, input)));
+            }
+            return Some(window.frame(notice, w, h, theme));
         }
         self.panel()
             .map(|panel| panel.frame(&self.visible, notice, w, h, theme))
@@ -280,6 +355,7 @@ impl Dashboard {
 
     fn open_panel(&mut self, route: Route, panel: Panel) {
         if route == self.plug.route() && self.navigation() && self.plug.manager.is_none() {
+            self.plug.buffer = None;
             self.plug.panel = Some(panel);
             self.plug.changed = true;
             self.notice.clear();
@@ -292,8 +368,10 @@ impl Dashboard {
             Reply::PickerOpen(route, id, title, prompt, query) => {
                 let picker = Picker {
                     prompt,
-                    cursor: query.len(),
-                    query,
+                    query: Query {
+                        cursor: query.len(),
+                        text: query,
+                    },
                     ..Picker::default()
                 };
                 self.open_panel(route, Panel::new(id, title, Some(picker)));
@@ -382,7 +460,7 @@ impl Dashboard {
 
 enum Outcome {
     Review(Plan),
-    Report(Vec<String>),
+    Health(Vec<String>),
     Reload,
 }
 
@@ -393,6 +471,7 @@ struct Work {
 }
 
 pub(super) struct Client {
+    buffers: buffers::Store,
     roots: Result<Roots>,
     runtime: Option<Runtime>,
     clean: bool,
@@ -415,6 +494,7 @@ impl Client {
             .ok()
             .map(|roots| Runtime::start(roots.clone(), clean));
         Self {
+            buffers: buffers::Store::default(),
             roots,
             runtime,
             clean,
@@ -439,6 +519,7 @@ impl Client {
     pub fn leave_panel(&self, app: &mut Dashboard) {
         self.close(app);
         app.plug.panel = None;
+        app.plug.buffer = None;
         app.plug.revision += 1;
     }
     fn send(&self, job: Job) -> Result<()> {
@@ -449,6 +530,9 @@ impl Client {
     }
 
     pub fn close(&self, app: &Dashboard) {
+        if let Some(id) = app.plug.buffer.as_ref().and_then(|b| b.panel) {
+            let _ = self.send(Job::Close(id));
+        }
         if let Some(panel) = &app.plug.panel {
             let _ = self.send(Job::Close(panel.id));
         }
@@ -491,7 +575,7 @@ impl Client {
                     return Ok(Outcome::Reload);
                 }
                 if action == Action::Health {
-                    return Ok(Outcome::Report(manager::health(&roots)));
+                    return Ok(Outcome::Health(manager::health(&roots)));
                 }
                 let plan = manager::preview(&roots, action, name.as_deref())?;
                 if !plan.needs_confirmation()
@@ -538,9 +622,15 @@ impl Client {
                         view.review(plan)
                     }
                 }
-                Ok(Outcome::Report(lines)) => {
+                Ok(Outcome::Health(lines)) => {
                     if let Some(view) = view {
-                        view.report(lines)
+                        let mut report = self
+                            .runtime
+                            .as_ref()
+                            .map(Runtime::callback_errors)
+                            .unwrap_or_default();
+                        report.extend(lines);
+                        view.report(report)
                     }
                 }
                 Err(error) => {
@@ -563,10 +653,26 @@ impl Client {
         }
         for pane in &mut panes.items {
             let app = &mut pane.app;
+            if reload || app.plug.registry.statusline != self.registry.statusline {
+                app.plug.statusline.reload();
+                if matches!(app.screen, Screen::Thread(_)) && !app.plug.needs_list() && reload {
+                    app.plug.statusline.clear();
+                }
+            }
             app.plug.registry = self.registry.clone();
+            if let Some(palette) = &mut app.plug.palette {
+                palette.refresh(
+                    &self.registry,
+                    app.native_reader.is_none().then_some(&app.settings),
+                );
+            }
             if reload {
                 app.plug.invoking = false;
                 app.plug.panel = None;
+                if let Some(window) = &mut app.plug.buffer {
+                    window.detach();
+                }
+                app.plug.team = None;
                 app.plug.last_screen = None;
                 app.plug.changed = true;
                 app.plug.revision += 1;
@@ -594,16 +700,73 @@ impl Client {
         }
     }
 
-    pub fn poll(&mut self, panes: &mut Panes) {
+    fn take_navigation(panes: &mut Panes, route: Route) -> Option<&mut Dashboard> {
+        let app = panes
+            .items
+            .iter_mut()
+            .map(|p| &mut p.app)
+            .find(|app| app.plug.route() == route)?;
+        let pending = std::mem::take(&mut app.plug.invoking);
+        (pending && app.navigation() && !app.plug.modal()).then_some(app)
+    }
+
+    pub async fn poll(&mut self, panes: &mut Panes, api: &Api<'_>, config: &Config, area: Rect) {
         self.finish_work(panes);
         let Some(runtime) = &mut self.runtime else {
             return;
         };
         for reply in runtime.poll() {
-            let route = match &reply {
-                Reply::Registry(_) => {
-                    if let Reply::Registry(info) = reply {
-                        self.registration(panes, info);
+            let route = match reply {
+                Reply::Registry(info) => {
+                    self.registration(panes, info);
+                    continue;
+                }
+                Reply::Canvas(route, id, result) => {
+                    if let Some(pane) = panes.items.iter_mut().find(|p| p.app.plug.id == route.pane)
+                        && let Some(window) = &mut pane.app.plug.buffer
+                        && window.panel == Some(id)
+                        && let Some(renderer) = &mut window.renderer
+                    {
+                        renderer.finish(route, result);
+                    }
+                    continue;
+                }
+                Reply::Statusline(route, result) => {
+                    if let Some(pane) = panes.items.iter_mut().find(|p| p.app.plug.id == route.pane)
+                    {
+                        pane.app.plug.statusline.finish(route, result);
+                    }
+                    continue;
+                }
+                Reply::Navigate(route, action) => {
+                    if let Some(app) = Self::take_navigation(panes, route)
+                        && self.reloading.is_none()
+                        && let Err(error) = self.navigate(app, api, config, action).await
+                    {
+                        app.notice = format!("{error:#}");
+                    }
+                    continue;
+                }
+                Reply::BufferOpen(route, id, spec) => {
+                    if Self::take_navigation(panes, route).is_some()
+                        && self.reloading.is_none()
+                        && panes.active().plug.id == route.pane
+                    {
+                        self.open_buffer(panes, api, config, area, id, *spec).await;
+                    } else {
+                        let _ = self.send(Job::Close(id));
+                    }
+                    continue;
+                }
+                Reply::BufferEdit(route, id, revision, line) => {
+                    if let Some(app) = Self::take_navigation(panes, route)
+                        && self.reloading.is_none()
+                        && let Some(window) = &app.plug.buffer
+                        && window.panel == Some(id)
+                        && let Some(line) = line
+                        && let Err(error) = window.apply(revision, &line)
+                    {
+                        app.notice = error.to_string();
                     }
                     continue;
                 }
@@ -613,7 +776,7 @@ impl Client {
                 | Reply::PickerOpen(route, ..)
                 | Reply::PickerRows(route, ..)
                 | Reply::Open(route, ..)
-                | Reply::Filtered(route, ..) => *route,
+                | Reply::Filtered(route, ..) => route,
             };
             let mut app = panes
                 .items
@@ -725,7 +888,7 @@ impl Client {
                                 route,
                                 panel.id,
                                 state.visible.clone(),
-                                picker.query.clone(),
+                                picker.query.text.clone(),
                             ))
                             .is_ok()
                     {
@@ -779,16 +942,81 @@ impl Client {
         }
     }
 
-    fn invoke(&mut self, app: &mut Dashboard, input: &str) -> Result<()> {
-        let invocation = command_line::parse(input)?;
-        app.plug.revision += 1;
+    pub async fn navigate(
+        &self,
+        app: &mut Dashboard,
+        api: &Api<'_>,
+        config: &Config,
+        action: Navigation,
+    ) -> Result<()> {
         app.notice.clear();
-        if let Invocation::Command(name) = invocation {
-            ensure!(!self.clean, "Clean mode · user Lua disabled");
-            self.send(Job::Invoke(app.plug.route(), name))?;
-            app.plug.invoking = true;
-            return Ok(());
+        match action {
+            Navigation::Compose => app.new_thread(api, config).await?,
+            Navigation::PreviewTeam(team) => {
+                let Some((session, name)) = app.current_session() else {
+                    anyhow::bail!("Select a session to preview a team")
+                };
+                app.plug.team = Some(TeamPreview::new(team, config.host(), &session, name));
+                return Ok(());
+            }
+            Navigation::NextThread(status) if !app.next_thread(api, config, status).await? => {
+                let other = if matches!(app.screen, Screen::Thread(_)) {
+                    "other "
+                } else {
+                    ""
+                };
+                app.notice = match status {
+                    Status::WaitingForYou => format!("No {other}threads waiting for you"),
+                    _ => format!("No {other}matches · {}", status.label()),
+                };
+                return Ok(());
+            }
+            Navigation::NextThread(_) => {}
         }
+        self.leave_panel(app);
+        Ok(())
+    }
+
+    async fn invoke(
+        &mut self,
+        app: &mut Dashboard,
+        api: &Api<'_>,
+        config: &Config,
+        input: &str,
+    ) -> Result<()> {
+        let invocation = command_line::parse(input)?;
+        app.notice.clear();
+        let operation = match invocation {
+            Invocation::Buffers => {
+                app.plug.browser = Some(buffers::Browser::default());
+                return Ok(());
+            }
+            Invocation::Help(query) => {
+                app.plug.help = Some(help::Help::new(query));
+                return Ok(());
+            }
+            Invocation::Commands => {
+                // Browsing commands leaves the underlying panel's pending replies valid.
+                let mut palette = Palette::default();
+                palette.refresh(
+                    &self.registry,
+                    app.native_reader.is_none().then_some(&app.settings),
+                );
+                app.plug.palette = Some(palette);
+                return Ok(());
+            }
+            Invocation::Navigate(action) => return self.navigate(app, api, config, action).await,
+            Invocation::Command(name) => {
+                ensure!(!self.clean, "Clean mode · user Lua disabled");
+                app.plug.revision += 1;
+                self.send(Job::Invoke(app.plug.route(), name))?;
+                app.plug.invoking = true;
+                return Ok(());
+            }
+            Invocation::Plug => None,
+            Invocation::Manage(action, name) => Some((action, name)),
+        };
+        app.plug.revision += 1;
         let roots = self.roots.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
         app.plug.manager = Some(ManagerView::new(
             roots,
@@ -797,7 +1025,7 @@ impl Client {
             self.newer,
             self.clean,
         ));
-        if let Invocation::Manage(action, name) = invocation {
+        if let Some((action, name)) = operation {
             self.manage(app, action, name, None)?;
         } else if let Some(view) = app.plug.manager.as_mut() {
             view.stay_open = true;
@@ -807,21 +1035,45 @@ impl Client {
 
     pub async fn key(
         &mut self,
-        app: &mut Dashboard,
+        panes: &mut Panes,
         api: &Api<'_>,
         config: &Config,
         key: KeyEvent,
     ) -> Result<bool> {
+        let app = panes.active();
         if let Some(line) = &mut app.plug.line {
             match key.code {
                 Key::Esc => app.plug.line = None,
                 Key::Tab => command_line::complete(line, &self.registry),
                 Key::Enter => {
                     let input = app.plug.line.take().unwrap();
-                    self.invoke(app, &input)?;
+                    self.invoke(app, api, config, &input).await?;
                 }
                 _ if line.len() < 1024 || key.code == Key::Backspace => edit_text(line, key),
                 _ => {}
+            }
+            return Ok(true);
+        }
+        if let Some(help) = &mut app.plug.help {
+            if help.key(key) {
+                app.plug.help = None;
+            }
+            return Ok(true);
+        }
+        if let Some(palette) = &mut app.plug.palette {
+            if query::cancel(key) {
+                app.plug.palette = None;
+            } else if let Some(command) = palette.key(key) {
+                app.plug.palette = None;
+                self.invoke(app, api, config, &command).await?;
+            }
+            return Ok(true);
+        }
+        if let Some(team) = &mut app.plug.team {
+            if query::cancel(key) || key.code == Key::Char('q') {
+                app.plug.team = None;
+            } else {
+                team.key(key.code);
             }
             return Ok(true);
         }
@@ -835,17 +1087,23 @@ impl Client {
             return Ok(true);
         }
         if app.plug.panel().is_some_and(|p| p.picker.is_some()) {
-            if key.code == Key::Esc
-                || (key.code == Key::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
+            if query::cancel(key) {
                 self.leave_panel(app);
                 app.notice.clear();
             } else if let Some(key) = query::selection(key) {
                 app.panel_key(key, api, config).await?;
             } else {
                 app.notice.clear();
-                app.plug.edit_query(|picker| picker.edit(key));
+                app.plug.edit_query(|picker| picker.query.edit(key));
             }
+            return Ok(true);
+        }
+        if app.plug.browser.is_some() {
+            self.browse_buffers(app, key.code);
+            return Ok(true);
+        }
+        if app.plug.buffer_open() {
+            self.buffer_key(panes, key)?;
             return Ok(true);
         }
         if !app.navigation() {
@@ -894,24 +1152,32 @@ impl Client {
 }
 
 impl Pane {
-    pub fn help(&self, settings: &Settings) -> Vec<String> {
-        let mut keys = vec![":Plug manage client plugins".into()];
-        for (lhs, binding) in &self.registry.keys {
-            if terminal::reserved(settings, lhs).is_none() {
-                keys.push(format!(
-                    "{} {}",
-                    settings.sequence(lhs.trim_start_matches("<prefix>")),
-                    binding.desc
-                ));
-            }
-        }
-        for (command, binding) in &self.registry.commands {
-            keys.push(format!(":{command} {}", binding.desc));
+    pub fn help(&self, settings: Option<&Settings>) -> Vec<String> {
+        let mut keys: Vec<_> = command_line::commands(&self.registry)
+            .map(|cmd| format!(":{} {}", cmd.name, cmd.desc))
+            .collect();
+        for (key, binding) in command_line::shortcuts(&self.registry, settings) {
+            let desc = if binding.desc.is_empty()
+                && let Some(target) = &binding.target
+            {
+                format!(":{target}")
+            } else {
+                binding.desc.clone()
+            };
+            keys.push(format!("{key} {desc}"));
         }
         keys
     }
     pub fn modal(&self) -> bool {
-        self.line.is_some() || self.manager.is_some()
+        self.line.is_some() || self.dialog()
+    }
+
+    fn dialog(&self) -> bool {
+        self.browser.is_some()
+            || self.help.is_some()
+            || self.manager.is_some()
+            || self.palette.is_some()
+            || self.team.is_some()
     }
     pub fn newer(&self) -> bool {
         self.newer
@@ -993,7 +1259,7 @@ mod tests {
             "> ".into(),
             "".into(),
         ));
-        app.plug.paste("current");
+        app.plug.paste("current").unwrap();
         let edited = app.plug.route();
         app.plug.observe(vec![summary("current")]);
         let latest = app.plug.route();
@@ -1012,6 +1278,47 @@ mod tests {
         let panel = app.plug.panel().unwrap();
         assert_eq!(panel.rows, ["devbox/current"]);
         assert_eq!(panel.picker.as_ref().unwrap().rows[0].label, "current");
+    }
+
+    #[test]
+    fn navigation_requires_a_live_invocation_in_the_original_pane_and_scope() {
+        let config: Config = serde_json::from_str(
+            r#"{"thread":"devbox/default","listen":"127.0.0.1:1234","control_token":"fixture"}"#,
+        )
+        .unwrap();
+        let make = || Dashboard::new(&config, Settings::default(), None, None, false);
+        let mut panes = Panes::new(make());
+        let closed = panes.active().plug.route();
+        *panes.active() = make();
+        let old_workspace = panes.active().plug.route();
+        panes.active().plug.reset();
+        let before_reload = panes.active().plug.route();
+        panes.active().plug.registry = Rc::new(Registry {
+            generation: 2,
+            ..Registry::default()
+        });
+        let current = panes.active().plug.route();
+        panes.active().plug.invoking = true;
+        for stale in [
+            Route {
+                pane: closed.pane,
+                ..current
+            },
+            Route {
+                revision: old_workspace.revision,
+                ..current
+            },
+            before_reload,
+        ] {
+            assert!(Client::take_navigation(&mut panes, stale).is_none());
+            assert!(panes.active().plug.invoking);
+        }
+        assert!(Client::take_navigation(&mut panes, current).is_some());
+        assert!(Client::take_navigation(&mut panes, current).is_none());
+        panes.active().plug.invoking = true;
+        panes.active().help = true;
+        assert!(Client::take_navigation(&mut panes, current).is_none());
+        assert!(!panes.active().plug.invoking);
     }
 
     #[test]

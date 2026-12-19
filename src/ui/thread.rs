@@ -7,7 +7,7 @@ use crate::model::{
     lifecycle::{PendingRequest, RequestKind, Status},
     review::Finding,
 };
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
@@ -42,6 +42,8 @@ pub enum Anchor {
 
 pub struct ThreadFrame {
     pub lines: Vec<String>,
+    /// Unused rows after the visible transcript and status, before the footer.
+    padding: std::ops::Range<usize>,
     /// Zero-based terminal row and column, when composing.
     pub cursor: Option<(usize, usize)>,
     /// The action shown in this viewport, including its original request or result ID.
@@ -53,6 +55,13 @@ pub struct ThreadFrame {
 }
 
 impl ThreadFrame {
+    pub fn paint_padding(&mut self, width: usize, paint: impl FnOnce(&mut [String], usize)) {
+        let margin = gutter(width);
+        let lines = &mut self.lines[self.padding.clone()];
+        paint(lines, width - 2 * margin);
+        inset(lines, margin);
+    }
+
     pub fn at_bottom(&self) -> bool {
         self.top == self.max_top
     }
@@ -94,8 +103,8 @@ enum Position {
 
 /// Keep one view per thread and viewing client. New snapshots can reuse its draft and scroll.
 #[derive(Default)]
-pub struct ThreadView {
-    pub draft: Option<String>,
+pub struct ThreadView<D> {
+    pub draft: Option<D>,
     pub reply_parked: bool,
     pub selecting_command: bool,
     pub first_prompt: bool,
@@ -105,7 +114,7 @@ pub struct ThreadView {
     expanded: HashSet<usize>,
 }
 
-impl ThreadView {
+impl<D: std::ops::Deref<Target = str>> ThreadView<D> {
     /// Toggle the run of consecutive tools starting at this transcript entry.
     pub fn toggle_tools(&mut self, first_entry: usize) {
         if !self.expanded.insert(first_entry) {
@@ -191,6 +200,7 @@ impl ThreadView {
     ) -> ThreadFrame {
         let mut frame = ThreadFrame {
             lines: Vec::new(),
+            padding: 0..0,
             cursor: None,
             anchor: Anchor::Latest,
             top: 0,
@@ -289,6 +299,7 @@ impl ThreadView {
             };
             frame.lines.push(paint(&status, theme.prompt));
         }
+        frame.padding = frame.lines.len()..footer_row;
         frame.lines.resize(footer_row, String::new());
         frame.lines.extend(footer);
         inset(&mut frame.lines[header_rows..], margin);
@@ -476,15 +487,15 @@ impl ThreadView {
         keys: &[String],
     ) -> (Vec<String>, Option<(usize, usize)>) {
         let writing = self.draft.is_some() && !self.reply_parked;
-        let (prompt, hint) = match (&self.draft, &body.anchor) {
+        let (prompt, hint): (Cow<'_, str>, _) = match (self.draft.as_deref(), &body.anchor) {
             (Some(text), _) if self.selecting_command => (
-                text.clone(),
+                text.into(),
                 "↑/↓ choose | Tab complete | Enter select | Ctrl+R refresh | Esc cancel",
             ),
             (Some(text), _) if self.reply_parked => {
-                (text.clone(), "i edit | Local draft | Enter send")
+                (text.into(), "i edit | Local draft | Enter send")
             }
-            (Some(text), _) => (text.clone(), "Enter send | F5 draft | Esc cancel"),
+            (Some(text), _) => (text.into(), "Enter send | F5 draft | Esc cancel"),
             (_, Anchor::Request(r)) if r.kind == RequestKind::Approval => {
                 let hint = match (r.approval_choices.allow, r.approval_choices.decline) {
                     (true, true) => "1 allow once | 2 decline",
@@ -513,7 +524,7 @@ impl ThreadView {
                 } else {
                     "i reply"
                 };
-                (prompt, hint)
+                (prompt.into(), hint)
             }
         };
         let hint = match (self.reply_key, hint.strip_prefix("i ")) {
@@ -522,6 +533,7 @@ impl ThreadView {
         };
         let mut hints = vec![hint];
         if writing {
+            hints.push("F3 Vim".into());
             hints.push("Ctrl+G editor".into());
         }
         if matches!(body.anchor, Anchor::Review(_)) && self.draft.is_none() && !body.parked_draft {

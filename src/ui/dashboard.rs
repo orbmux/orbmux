@@ -33,7 +33,7 @@ pub struct ThreadFocus<'a> {
     pub current: Option<(&'a str, &'a str)>,
 }
 
-fn status_style(status: Status, theme: Theme) -> Style {
+pub(crate) fn status_style(status: Status, theme: Theme) -> Style {
     let style = match status {
         Status::Parked => Style::new().dimmed(),
         Status::Working => AnsiColor::Cyan.on_default(),

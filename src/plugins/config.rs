@@ -11,10 +11,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    #[default]
+    Current,
+    Split,
+    Vsplit,
+    Popup,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Declarations {
     pub(super) specs: Vec<Spec>,
     pub(super) diagnostics: Vec<String>,
+    pub(super) placements: BTreeMap<String, Placement>,
     files: BTreeMap<PathBuf, (PathBuf, Vec<u8>)>,
     listings: BTreeMap<PathBuf, Vec<PathBuf>>,
     local_paths: BTreeMap<PathBuf, Option<PathBuf>>,
@@ -131,6 +141,15 @@ impl Reader<'_> {
                 lua.set_named_registry_value("specs", specs)
             })?,
         )?;
+        plug.set(
+            "place",
+            lua.create_function(|lua, (rules, extra): (Table, mlua::MultiValue)| {
+                if !extra.is_empty() || !lua.named_registry_value::<Value>("placements")?.is_nil() {
+                    return Err(mlua::Error::runtime("expected one place(rules) call"));
+                }
+                lua.set_named_registry_value("placements", rules)
+            })?,
+        )?;
         lua.globals().set(
             "require",
             lua.create_function(move |_, name: String| {
@@ -145,6 +164,37 @@ impl Reader<'_> {
             Value::Nil => (),
             Value::String(module) => self.import(&module.to_str()?)?,
             specs => self.specs(specs, init)?,
+        }
+        if let Some(rules) = lua.named_registry_value::<Option<Table>>("placements")? {
+            for entry in rules.pairs::<Value, Value>() {
+                ensure!(
+                    self.input.placements.len() < 1024,
+                    "too many placement rules"
+                );
+                let (key, value) = entry?;
+                let name = text(&key).context("invalid placement key")?;
+                // Personal scripts use their exact filename, which can include
+                // spaces or non-ASCII characters.
+                let personal =
+                    name.len() <= 255 && name.ends_with(".lua") && !name.contains(['/', '\\']);
+                ensure!(
+                    personal || valid_plugin_name(&name),
+                    "invalid placement plugin name"
+                );
+                let placement = match text(&value)
+                    .with_context(|| format!("placement for {name}"))?
+                    .as_str()
+                {
+                    "current" => Placement::Current,
+                    "split" => Placement::Split,
+                    "vsplit" => Placement::Vsplit,
+                    "popup" => Placement::Popup,
+                    _ => bail!(
+                        "invalid placement for {name}, expected current, split, vsplit or popup"
+                    ),
+                };
+                self.input.placements.insert(name, placement);
+            }
         }
         lua::check_budget(&lua)
     }
@@ -241,15 +291,7 @@ impl Reader<'_> {
         }
         .trim_end_matches(".git");
         let name = field(&t, "name")?.unwrap_or_else(|| base.to_owned());
-        ensure!(
-            name.len() <= 128
-                && name
-                    .strip_prefix('.')
-                    .unwrap_or(&name)
-                    .split('.')
-                    .all(valid_component),
-            "invalid plugin name"
-        );
+        ensure!(valid_plugin_name(&name), "invalid plugin name");
         let mut node = Node::new(base.to_owned(), source, origin.to_owned());
         let mut dependencies = vec![];
         node.name.clone_from(&name);
@@ -313,18 +355,14 @@ impl Reader<'_> {
                 let lhs = text(&keymap.raw_get(1)?)?;
                 let target = text(&keymap.raw_get(2)?)?;
                 key(&lhs)?;
-                rhs(&target)?;
+                let command = rhs(&target)?.to_owned();
                 let desc = field(keymap, "desc")?;
                 let bytes = lhs.len() + target.len() + desc.as_ref().map_or(0, String::len);
                 self.remaining = self
                     .remaining
                     .checked_sub(bytes)
                     .context("oversized keys")?;
-                node.keys.push(Key {
-                    lhs,
-                    rhs: target,
-                    desc,
-                });
+                node.keys.push(Key { lhs, command, desc });
             }
             let opts = t.raw_get::<Value>("opts")?;
             if !opts.is_nil() {
@@ -343,6 +381,15 @@ impl Reader<'_> {
         self.input.specs.push(Spec { node, dependencies });
         Ok(index)
     }
+}
+
+fn valid_plugin_name(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .strip_prefix('.')
+            .unwrap_or(name)
+            .split('.')
+            .all(valid_component)
 }
 
 fn valid_component(s: &str) -> bool {
@@ -437,13 +484,53 @@ pub fn validate_ref(requested: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Commands,
+    Help,
+    NextWaiting,
+    Plug,
+    ThreadNew,
+}
+
+impl Builtin {
+    pub const ALL: [Self; 5] = [
+        Self::Commands,
+        Self::Help,
+        Self::NextWaiting,
+        Self::Plug,
+        Self::ThreadNew,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Commands => "Commands",
+            Self::Help => "help",
+            Self::NextWaiting => "NextWaiting",
+            Self::Plug => "Plug",
+            Self::ThreadNew => "ThreadNew",
+        }
+    }
+
+    pub fn find(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|cmd| cmd.name() == name)
+    }
+}
+
 pub fn command(name: &str) -> Result<()> {
     ensure!(
+        Builtin::find(name).is_none(),
+        ":{name} is a built-in command"
+    );
+    command_name(name)
+}
+
+pub(super) fn command_name(name: &str) -> Result<()> {
+    ensure!(
         name.len() <= 256
-            && name != "Plug"
             && name.starts_with(|c: char| c.is_ascii_alphabetic())
             && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
-        "invalid or reserved command name"
+        "invalid command name"
     );
     Ok(())
 }
@@ -505,7 +592,7 @@ fn flag(t: &Table, name: &str, default: bool) -> Result<bool> {
     }
 }
 
-fn fields(t: &Table, allowed: &[&str], positional: i64) -> Result<usize> {
+pub(super) fn fields(t: &Table, allowed: &[&str], positional: i64) -> Result<usize> {
     let mut count = 0;
     for pair in t.clone().pairs::<Value, Value>() {
         match pair?.0 {
@@ -596,6 +683,72 @@ mod tests {
     use crate::plugins::graph::{Source, resolve};
 
     #[test]
+    fn placement_is_independent_of_installation_and_accepts_each_position() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        let init = roots.config.join("init.lua");
+        fs::write(
+            &init,
+            r#"
+                local plug = require("plug")
+                plug.place({
+                    ["scratch.lua"] = "popup", ["notes.orbmux"] = "current",
+                    journal = "split", ["worklog.lua"] = "vsplit",
+                    ["My résumé.lua"] = "popup",
+                })
+                plug.setup({ { "alice/notes.orbmux", name = "journal" } })
+            "#,
+        )?;
+        let input = read(&roots)?;
+        assert_eq!(input.placements["scratch.lua"], Placement::Popup);
+        assert_eq!(input.placements["notes.orbmux"], Placement::Current);
+        assert_eq!(input.placements["journal"], Placement::Split);
+        assert_eq!(input.placements["worklog.lua"], Placement::Vsplit);
+        assert_eq!(input.placements["My résumé.lua"], Placement::Popup);
+        assert_eq!(input.specs.len(), 1);
+        assert_eq!(input.specs[0].node.name, "journal");
+        fs::write(&init, r#"require("plug").setup({"alice/notes.orbmux"})"#)?;
+        assert!(read(&roots)?.placements.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn placement_rejects_invalid_or_unbounded_rules() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        for invalid in [
+            "place()",
+            "place('split')",
+            "place({}, {})",
+            "place({}) place({})",
+            "place({'split'})",
+            "place({[''] = 'split'})",
+            "place({['../plugin'] = 'split'})",
+            "place({['../notes.lua'] = 'split'})",
+            "place({[string.rep('x', 252)..'.lua'] = 'popup'})",
+            "place({[string.rep('x', 129)] = 'popup'})",
+            "place({notes = 42})",
+            "place({notes = 'other'})",
+            "local t = {} for i=1,1025 do t['p'..i]='split' end place(t)",
+        ] {
+            fs::write(
+                roots.config.join("init.lua"),
+                format!("local place = require('plug').place\n{invalid}"),
+            )?;
+            assert!(read(&roots).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn checkout_basename_can_start_with_dot() -> Result<()> {
         let home = tempfile::tempdir()?;
         let roots = Roots {
@@ -613,7 +766,13 @@ mod tests {
     }
 
     #[test]
-    fn registrations_reject_oversized_names() {
+    fn registrations_reject_reserved_and_oversized_names() {
+        assert!(command("ThreadNew").is_err());
+        assert!(command("Commands").is_err());
+        assert!(command("help").is_err());
+        assert!(command("helpExtra").is_ok());
+        assert!(command("NextWaiting").is_err());
+        assert!(command("NextWaitingCustom").is_ok());
         assert!(command(&"W".repeat(257)).is_err());
     }
 

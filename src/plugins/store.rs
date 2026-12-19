@@ -64,6 +64,10 @@ fn bounded(file: File, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    bounded(regular(path)?.context("file not found")?, limit)
+}
+
 fn read_file(path: &Path) -> Result<Option<Lock>> {
     let Some(file) = regular(path)? else {
         return Ok(None);

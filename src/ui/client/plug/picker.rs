@@ -3,7 +3,13 @@
 use super::*;
 use clap::builder::styling::Style;
 
-fn input(prompt: &str, query: &str, cursor: usize, width: usize, theme: Theme) -> (String, usize) {
+pub(super) fn input(
+    prompt: &str,
+    query: &str,
+    cursor: usize,
+    width: usize,
+    theme: Theme,
+) -> (String, usize) {
     let prompt = clip(prompt, width / 3);
     let room = width - prompt.width();
     let (before, after) = query.split_at(cursor);
@@ -146,7 +152,13 @@ pub(super) fn frame(
         lines
             .push(layout::paint(&title, theme.active_label.bold()) + &gap + &layout::muted(&count));
     }
-    let (prompt, col) = input(&picker.prompt, &picker.query, picker.cursor, left, theme);
+    let (prompt, col) = input(
+        &picker.prompt,
+        &picker.query.text,
+        picker.query.cursor,
+        left,
+        theme,
+    );
     let cursor = (lines.len(), margin + col);
     lines.push(prompt);
 
@@ -258,8 +270,10 @@ mod tests {
         let query = "東京".repeat(20);
         let mut picker = Picker {
             prompt: "Find ".into(),
-            cursor: query.len(),
-            query,
+            query: Query {
+                cursor: query.len(),
+                text: query,
+            },
             rows: vec![row(); 40],
             ..Picker::default()
         };

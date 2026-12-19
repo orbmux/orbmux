@@ -1,23 +1,93 @@
 //! Fetch periodic data off the terminal loop. Only the pane owns the editor,
 //! selection and scroll state, including edits made while a fetch is pending.
-use super::{Api, Config, Conversation, Dashboard, HostPanel, ReaderUpdate, Screen, Session, api};
+use super::{
+    Api, Config, Conversation, Dashboard, HostInfo, HostPanel, Panel, Projects, ReaderUpdate,
+    Screen, Session, ThreadSummary, address, api, session_key, session_panel,
+};
 use crate::ui::pairs::Picker;
 use anyhow::Result;
-use std::time::Instant;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Instant,
+};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 pub(super) struct List {
-    pub panels: Vec<HostPanel>,
+    pub hosts: Vec<HostInfo>,
+    pub records: BTreeMap<String, Session>,
+    pub rows: Vec<ThreadSummary>,
     pub local: Vec<Session>,
 }
 
 impl List {
     pub async fn load(api: &Api<'_>) -> Result<Self> {
+        let panels: Vec<HostPanel> =
+            api::json(api.get("/hosts").query(&[("summary_only", true)])).await?;
+        let local = api::json(api.get("/sessions")).await?;
+        let mut hosts = Vec::new();
+        let mut records = BTreeMap::new();
+        let mut rows = Vec::new();
+        for mut panel in panels {
+            hosts.push(panel.info);
+            records.extend(panel.sessions.into_iter().map(|s| (s.key(), s)));
+            panel.threads.sort_by(|a, b| {
+                (&a.thread_name, &a.thread_id).cmp(&(&b.thread_name, &b.thread_id))
+            });
+            rows.extend(panel.threads);
+        }
+        for row in &mut rows {
+            if let Some(session) = records.get(&session_key(row)) {
+                row.session_name.clone_from(&session.session_name);
+            }
+        }
         Ok(Self {
-            panels: api::json(api.get("/hosts").query(&[("summary_only", true)])).await?,
-            local: api::json(api.get("/sessions")).await?,
+            hosts,
+            records,
+            rows,
+            local,
         })
+    }
+
+    /// Active threads across the pane's workspace, before narrowing to one session.
+    pub fn visible<'a>(
+        &'a self,
+        projects: &'a Projects,
+        workspace: Option<&'a str>,
+    ) -> impl Iterator<Item = (&'a ThreadSummary, bool, &'a str)> {
+        let mut seen = HashSet::new();
+        self.rows.iter().filter_map(move |row| {
+            let session = session_key(row);
+            let owner = projects.owner(&session);
+            if row.archived
+                || self.records.get(&session).is_some_and(|s| s.archived)
+                || workspace.is_some_and(|name| name != owner)
+                || !seen.insert(address(row))
+            {
+                return None;
+            }
+            let online = self
+                .hosts
+                .iter()
+                .any(|h| h.host == row.execution_host && h.online);
+            Some((row, online, owner))
+        })
+    }
+
+    pub fn sort_by_session(&mut self, ancestors: &[String]) {
+        fn key<'a>(
+            row: &'a ThreadSummary,
+            ancestors: &[String],
+        ) -> (Panel<'a>, &'a str, &'a str, &'a str) {
+            (
+                session_panel(row, ancestors),
+                &row.thread_name,
+                &row.execution_host,
+                &row.thread_id,
+            )
+        }
+        self.rows
+            .sort_by(|a, b| key(a, ancestors).cmp(&key(b, ancestors)));
     }
 }
 

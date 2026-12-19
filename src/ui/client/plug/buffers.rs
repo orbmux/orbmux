@@ -1,0 +1,420 @@
+//! Closing a pane drops its cursor and callback route. The client keeps
+//! the document until explicit discard or exit.
+use super::{
+    Api, Axis, Client, Config, Dashboard, Frame, Job, Key, KeyEvent, Panes, Rect, Source, Theme,
+    layout, native, panes::SplitOrigin, terminal,
+};
+use crate::{
+    editor::vim::{self, Document, Mode},
+    plugins::{
+        config::Placement,
+        runtime::{BufferKey, BufferSpec},
+    },
+};
+use anyhow::{Result, ensure};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    rc::{Rc, Weak},
+};
+
+#[derive(Default)]
+pub(super) struct Store(Vec<Entry>);
+
+struct Entry {
+    owner: String,
+    source: Source,
+    name: String,
+    editable: bool,
+    doc: Rc<RefCell<Document>>,
+}
+
+impl Entry {
+    fn title(&self) -> String {
+        format!("{} · {}", self.name, self.owner)
+    }
+
+    fn window(&self) -> Window {
+        Window {
+            title: self.title(),
+            doc: self.doc.clone(),
+            view: self.doc.borrow_mut().open(),
+            viewport: native::Viewport::default(),
+            editable: self.editable,
+            panel: None,
+            renderer: None,
+            popup: false,
+            return_to: None,
+            mappings: BTreeMap::new(),
+        }
+    }
+}
+
+impl Store {
+    fn open(&mut self, panel: u64, spec: BufferSpec) -> Result<Window> {
+        let entry = if let Some(entry) = self
+            .0
+            .iter_mut()
+            .find(|e| e.owner == spec.owner && e.source == spec.source && e.name == spec.name)
+        {
+            entry.editable = spec.editable;
+            entry
+        } else {
+            ensure!(
+                self.0.len() < 64,
+                "Buffer limit reached · discard closed notes in :Plug buffers"
+            );
+            self.0.push(Entry {
+                owner: spec.owner,
+                source: spec.source,
+                name: spec.name,
+                editable: spec.editable,
+                doc: Rc::new(RefCell::new(Document::new(spec.text))),
+            });
+            self.0.last().unwrap()
+        };
+        let mut window = entry.window();
+        window.panel = Some(panel);
+        window.renderer = spec.render.then(Box::default);
+        window.mappings = spec.mappings;
+        Ok(window)
+    }
+}
+
+pub(super) struct Window {
+    title: String,
+    doc: Rc<RefCell<Document>>,
+    view: u64,
+    viewport: native::Viewport,
+    editable: bool,
+    pub panel: Option<u64>,
+    pub(super) popup: bool,
+    return_to: Option<SplitOrigin>,
+    pub(super) renderer: Option<Box<super::canvas::Renderer>>,
+    mappings: BTreeMap<char, String>,
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.doc.borrow_mut().close(self.view);
+    }
+}
+
+impl Window {
+    pub fn detach(&mut self) {
+        self.panel = None;
+        self.renderer = None;
+        self.mappings.clear();
+    }
+
+    pub fn frame(&mut self, notice: &str, w: usize, h: usize, theme: Theme) -> Frame {
+        let doc = self.doc.borrow();
+        let view = doc.view(self.view);
+        let rendered = self.renderer.as_ref().and_then(|r| r.result.as_ref());
+        let hint = if !notice.is_empty() {
+            notice.to_owned()
+        } else if let Some(Err(error)) = rendered {
+            format!("Render error · {error}")
+        } else if view.mode() != Mode::Normal {
+            "Esc Normal".into()
+        } else {
+            let mut keys = String::from("q close");
+            if !self.editable {
+                keys.push_str(" · read only");
+            } else if self.panel.is_none() {
+                keys.push_str(" · detached");
+            }
+            for (key, desc) in &self.mappings {
+                if keys.len() >= w {
+                    break;
+                }
+                keys.push_str(&format!(" · {key} {desc}"));
+            }
+            keys
+        };
+        if let Some(Ok(canvas)) = rendered {
+            let rect = &canvas.buffer;
+            let editor = self
+                .viewport
+                .content(doc.buffer(), view, rect.width, rect.height, true);
+            let (mut lines, cursor) = super::canvas::compose(canvas, editor, theme);
+            if h > canvas.height {
+                lines.push(native::Viewport::footer(view, w, theme, Some(&hint)));
+            }
+            return (lines, cursor);
+        }
+        self.viewport
+            .draw(doc.buffer(), view, &self.title, (w, h), theme, Some(&hint))
+    }
+
+    pub fn paste(&self, text: &str) -> Result<()> {
+        ensure!(self.editable, "Read-only buffer");
+        self.doc
+            .borrow_mut()
+            .input(self.view, vim::Key::Paste(text))
+    }
+
+    fn key(&self, event: KeyEvent) -> Result<Action> {
+        let Some(key) = native::vim_key(event) else {
+            return Ok(Action::Stay);
+        };
+        let mut doc = self.doc.borrow_mut();
+        let view = doc.view(self.view);
+        if view.idle_normal()
+            && let vim::Key::Char(c) = key
+        {
+            match c {
+                'q' => return Ok(Action::Close),
+                ':' => return Ok(Action::Command),
+                _ => {}
+            }
+            if let Some(panel) = self.panel
+                && self.mappings.contains_key(&c)
+            {
+                let pos = view.caret().position;
+                let line = doc.current_line(self.view);
+                ensure!(line.len() <= BufferKey::MAX_LINE, "Line too large for Lua");
+                return Ok(Action::Map(
+                    panel,
+                    BufferKey {
+                        key: c,
+                        revision: doc.buffer().revision(),
+                        row: pos.line + 1,
+                        column: pos.grapheme + 1,
+                        line: line.to_string(),
+                    },
+                ));
+            }
+        }
+        if !self.editable && !key.allowed_read_only() {
+            doc.input(self.view, vim::Key::Escape)?;
+            anyhow::bail!("Read-only buffer");
+        }
+        doc.input(self.view, key)?;
+        Ok(Action::Stay)
+    }
+
+    pub fn apply(&self, revision: u64, replacement: &str) -> Result<()> {
+        ensure!(self.editable, "Read-only buffer");
+        self.doc
+            .borrow_mut()
+            .replace_line(self.view, revision, replacement)
+    }
+}
+
+enum Action {
+    Stay,
+    Close,
+    Command,
+    Map(u64, BufferKey),
+}
+
+impl Client {
+    pub(super) async fn open_buffer(
+        &mut self,
+        panes: &mut Panes,
+        api: &Api<'_>,
+        config: &Config,
+        area: Rect,
+        panel: u64,
+        spec: BufferSpec,
+    ) {
+        let placement = self
+            .registry
+            .placements
+            .get(&spec.owner)
+            .copied()
+            .unwrap_or_default();
+        let axis = match placement {
+            Placement::Split => Some(Axis::Rows),
+            Placement::Vsplit => Some(Axis::Columns),
+            _ => None,
+        };
+        let app = panes.active();
+        // The invocation advances the route revision. Reissue a thread
+        // filter if its panel stays open beside the new view.
+        app.plug.changed |= app.plug.panel.is_some();
+        let mut window = match self.buffers.open(panel, spec) {
+            Ok(window) => window,
+            Err(error) => {
+                let _ = self.send(Job::Close(panel));
+                app.notice = error.to_string();
+                return;
+            }
+        };
+        window.popup = placement == Placement::Popup;
+        let route = app.plug.route();
+        if let Some(axis) = axis
+            && app.native_reader.is_none()
+            && terminal::has_prefix(&app.settings)
+            && let Some(origin) = panes.split(axis, area, api, config).await
+        {
+            let destination = panes.active().plug.id;
+            if self
+                .send(Job::MoveBuffer(route, panel, destination))
+                .is_ok()
+            {
+                window.return_to = Some(origin);
+            } else {
+                // A full worker queue leaves the callbacks at the origin.
+                panes.dismiss_split(origin);
+            }
+        }
+        self.show_buffer(panes.active(), window);
+    }
+
+    fn show_buffer(&self, app: &mut Dashboard, mut window: Window) {
+        // Reopening notes in the same temporary pane keeps its return path.
+        if let Some(previous) = &app.plug.buffer {
+            window.return_to = previous.return_to;
+        }
+        self.leave_panel(app);
+        app.plug.buffer = Some(window);
+        app.notice.clear();
+    }
+
+    pub(super) fn buffer_key(&self, panes: &mut Panes, key: KeyEvent) -> Result<()> {
+        let app = panes.active();
+        app.notice.clear();
+        let state = &mut app.plug;
+        match state.buffer.as_ref().unwrap().key(key)? {
+            Action::Stay => {}
+            Action::Close => {
+                let origin = state.buffer.as_ref().unwrap().return_to;
+                self.leave_panel(app);
+                if let Some(origin) = origin {
+                    panes.dismiss_split(origin);
+                }
+            }
+            Action::Command => state.line = Some(String::new()),
+            Action::Map(panel, input) => {
+                state.revision += 1;
+                self.send(Job::BufferKey(state.route(), panel, input))?;
+                state.invoking = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Browser {
+    selected: usize,
+    discard: Option<Weak<RefCell<Document>>>,
+}
+
+impl Browser {
+    pub fn frame(&self, store: &Store, notice: &str, w: usize, h: usize, theme: Theme) -> Frame {
+        let labels: Vec<_> = store.0.iter().map(Entry::title).collect();
+        let mut details = Vec::new();
+        if labels.is_empty() {
+            details.push("No plugin buffers".into());
+        } else if let Some(target) = &self.discard {
+            if let Some(entry) = store
+                .0
+                .iter()
+                .find(|e| target.ptr_eq(&Rc::downgrade(&e.doc)))
+            {
+                details.push(format!("Discard {}? [y/N]", entry.title()));
+            }
+        } else if !notice.is_empty() {
+            details.push(notice.into());
+        }
+        // A replacement plugin may use the same command and buffer names.
+        if let Some(entry) = store.0.get(self.selected) {
+            details.push(match &entry.source {
+                Source::Git(url) => url.clone(),
+                Source::Local(path) | Source::Personal(path) => path.display().to_string(),
+            });
+        }
+        (
+            layout::chooser(
+                &["Plugin buffers".into()],
+                &labels,
+                self.selected,
+                &details,
+                &["j/k select", "Enter open", "D discard", "q close"],
+                (w, h),
+                theme,
+            ),
+            None,
+        )
+    }
+}
+
+impl Client {
+    pub(super) fn browse_buffers(&mut self, app: &mut Dashboard, key: Key) {
+        app.notice.clear();
+        let browser = app.plug.browser.as_mut().unwrap();
+        let entries = &mut self.buffers.0;
+        if let Some(target) = browser.discard.take() {
+            if matches!(key, Key::Char('y' | 'Y'))
+                && let Some(i) = entries
+                    .iter()
+                    .position(|e| target.ptr_eq(&Rc::downgrade(&e.doc)))
+            {
+                if !entries[i].doc.borrow().is_open() {
+                    entries.remove(i);
+                    browser.selected = i.min(entries.len().saturating_sub(1));
+                } else {
+                    app.notice = "Close all views before discarding".into();
+                }
+            }
+            return;
+        }
+        match key {
+            Key::Esc | Key::Char('q') => app.plug.browser = None,
+            Key::Up | Key::Char('k') => browser.selected = browser.selected.saturating_sub(1),
+            Key::Down | Key::Char('j') => {
+                browser.selected = (browser.selected + 1).min(entries.len().saturating_sub(1))
+            }
+            Key::Enter | Key::Char('D') => {
+                let Some(entry) = entries.get(browser.selected) else {
+                    return;
+                };
+                if key == Key::Enter {
+                    let window = entry.window();
+                    app.plug.browser = None;
+                    self.show_buffer(app, window);
+                } else if entry.doc.borrow().is_open() {
+                    app.notice = "Close all views before discarding".into();
+                } else {
+                    browser.discard = Some(Rc::downgrade(&entry.doc));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replacing_the_source_keeps_both_documents_distinct_and_recoverable() {
+        let mut store = Store::default();
+        let notes = |url: &str| BufferSpec {
+            owner: "scratch".into(),
+            source: Source::Git(url.into()),
+            name: "notes".into(),
+            editable: true,
+            render: false,
+            text: String::new(),
+            mappings: BTreeMap::new(),
+        };
+        let original = store.open(1, notes("first.git")).unwrap();
+        original.paste("private").unwrap();
+        drop(original);
+        let replacement = store.open(2, notes("second.git")).unwrap();
+        assert_eq!(replacement.doc.borrow().buffer().text(), "");
+        let reopened = store.open(3, notes("first.git")).unwrap();
+        assert_eq!(reopened.doc.borrow().buffer().text(), "private");
+        let mut browser = Browser::default();
+        for (index, source) in ["first.git", "second.git"].iter().enumerate() {
+            browser.selected = index;
+            let (lines, _) = browser.frame(&store, "", 50, 10, Theme::default());
+            assert!(lines.join("\n").contains(source));
+        }
+    }
+}

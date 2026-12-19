@@ -1,7 +1,7 @@
 //! Build complete replacement groups before dropping their old callbacks.
 use super::{
-    Binding, Graph, Identity, Leases, Node, Registry, Roots, Source, api::Plugin, lua, plain,
-    source::SourceRoot, store, trust,
+    Action, Binding, Graph, Identity, Leases, Node, Registry, Roots, Source, api::Plugin, config,
+    lua, plain, source::SourceRoot, store, trust,
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,6 +25,18 @@ impl Instance {
     fn eager(&self) -> bool {
         let n = &self.node;
         n.top_level && n.cmd.is_empty() && n.keys.is_empty() && n.event.is_empty()
+    }
+
+    // Keep notes across updates of the same repository. A local alias
+    // may point to a different checkout by the time plugins reload.
+    pub(super) fn buffer_source(&self) -> Source {
+        match &self.node.source {
+            Source::Local(_) => Source::Local(self.root.path.clone()),
+            Source::Personal(_) => {
+                Source::Personal(self.root.path.join("plugin").join(&self.node.name))
+            }
+            Source::Git(_) => self.node.source.clone(),
+        }
     }
 
     fn check_path(&self) -> Result<()> {
@@ -217,6 +229,7 @@ impl Instances {
         info.deferred.clear();
         info.commands.clear();
         info.keys.clear();
+        info.statusline = None;
         let mut active = vec![];
         // Reserve declarations before adding callbacks in first-loaded order.
         for n in &info.graph.nodes {
@@ -231,6 +244,7 @@ impl Instances {
                     command,
                     &node.name,
                     "",
+                    None,
                 );
             }
             for key in &node.keys {
@@ -239,7 +253,8 @@ impl Instances {
                     &mut info.diagnostics,
                     &key.lhs,
                     &node.name,
-                    key.desc.as_deref().unwrap_or(&key.rhs),
+                    key.desc.as_deref().unwrap_or_default(),
+                    Some(&key.command),
                 );
             }
             if let Some(plugin) = &entry.plugin {
@@ -251,6 +266,18 @@ impl Instances {
         }
         active.sort_by_key(|(_, p)| p.order);
         for (node, p) in active {
+            if p.registrations.statusline.is_some() {
+                if let Some(owner) = &info.statusline {
+                    conflict(
+                        &mut info.diagnostics,
+                        "orb.ui.statusline",
+                        owner,
+                        &node.name,
+                    );
+                } else {
+                    info.statusline = Some(node.name.clone());
+                }
+            }
             for (name, (_, desc)) in &p.registrations.commands {
                 bind(
                     &mut info.commands,
@@ -258,10 +285,22 @@ impl Instances {
                     name,
                     &node.name,
                     desc,
+                    None,
                 );
             }
-            for (key, (_, desc)) in &p.registrations.keys {
-                bind(&mut info.keys, &mut info.diagnostics, key, &node.name, desc);
+            for (key, (action, desc)) in &p.registrations.keys {
+                let target = match action {
+                    Action::Command(name) => Some(name.as_str()),
+                    Action::Call(_) => None,
+                };
+                bind(
+                    &mut info.keys,
+                    &mut info.diagnostics,
+                    key,
+                    &node.name,
+                    desc,
+                    target,
+                );
             }
         }
     }
@@ -273,21 +312,31 @@ fn bind(
     name: &str,
     owner: &str,
     desc: &str,
+    target: Option<&str>,
 ) {
-    let binding = bindings.entry(name.to_owned()).or_insert_with(|| Binding {
-        owner: owner.to_owned(),
-        desc: plain(desc),
-    });
-    if binding.owner != owner {
-        let conflict = plain(&format!(
-            "{name}: {} takes priority over {owner}",
-            binding.owner
-        ));
+    if config::Builtin::find(name).is_some() {
+        let conflict = plain(&format!(":{name}: built-in takes priority over {owner}"));
         if !diagnostics.contains(&conflict) {
             diagnostics.push(conflict);
         }
+        return;
+    }
+    let binding = bindings.entry(name.to_owned()).or_insert_with(|| Binding {
+        owner: owner.to_owned(),
+        desc: plain(desc),
+        target: target.map(str::to_owned),
+    });
+    if binding.owner != owner {
+        conflict(diagnostics, name, &binding.owner, owner);
     } else if binding.desc.is_empty() {
         binding.desc = plain(desc);
+    }
+}
+
+fn conflict(diagnostics: &mut Vec<String>, name: &str, winner: &str, owner: &str) {
+    let message = plain(&format!("{name}: {winner} takes priority over {owner}"));
+    if !diagnostics.contains(&message) {
+        diagnostics.push(message);
     }
 }
 

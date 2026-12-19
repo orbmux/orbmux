@@ -1,4 +1,5 @@
 mod command_line;
+mod native;
 mod panes;
 mod plug;
 mod refresh;
@@ -7,7 +8,9 @@ use super::{
     commands::{self, Picker as CommandPicker},
     dashboard::{self, Panel},
     layout::{self, Theme, clip, fields, wrap_lines},
-    live, prompt_editor,
+    live,
+    parallax::Parallax,
+    prompt_editor,
     sessions::{Deletion, Sessions},
     terminal::{self, Shortcut, Shortcuts, Terminal},
     thread::{Anchor, Entry, ThreadFrame, ThreadView},
@@ -22,6 +25,7 @@ use crate::{
         lifecycle::{PendingRequest, RequestKind, Status},
         now,
     },
+    plugins::runtime::Navigation,
     provider::{Decision, RequestReply, commands as agent_commands},
     tmux::handoff::{Origin, Settings},
     workspaces::{Browser as WorkspaceBrowser, Choice, Projects},
@@ -30,8 +34,9 @@ use crate::{
 use anyhow::{Result, ensure};
 use crossterm::{
     event::{self, Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers},
-    terminal::size,
+    terminal::{size, window_size},
 };
+use native::Draft;
 use panes::{Axis, Panes, Rect};
 use std::{
     collections::HashMap,
@@ -44,6 +49,49 @@ use uuid::Uuid;
 
 const REFRESH: Duration = Duration::from_millis(500);
 pub(super) type Frame = (Vec<String>, Option<(usize, usize)>);
+
+enum Input<'a> {
+    Field(&'a mut String),
+    Draft(&'a mut Draft),
+}
+
+impl Input<'_> {
+    fn edit(self, edit: impl FnOnce(&mut String)) {
+        match self {
+            Self::Field(text) => edit(text),
+            Self::Draft(draft) => draft.edit(edit),
+        }
+    }
+
+    fn paste(mut self, text: &str) -> Result<()> {
+        if let Self::Draft(draft) = &mut self
+            && draft.paste(text)?
+        {
+            return Ok(());
+        }
+        self.edit(|s| s.push_str(&text.replace("\r\n", "\n").replace('\r', "\n")));
+        Ok(())
+    }
+}
+
+struct ExternalPrompt<'a> {
+    draft: &'a mut Draft,
+    previous: Option<&'a str>,
+    question: Option<&'a str>,
+}
+
+impl ExternalPrompt<'_> {
+    fn edit(self, origin: Option<&Origin>) -> Result<()> {
+        self.draft.edit(|draft| {
+            prompt_editor::Prompt {
+                draft,
+                previous: self.previous,
+                question: self.question,
+            }
+            .edit(origin)
+        })
+    }
+}
 
 pub(super) fn edit_text(text: &mut String, key: KeyEvent) {
     match key.code {
@@ -137,6 +185,18 @@ impl Conversation {
         !self.saved_draft && !self.autopilot.has_goal() && self.summary.status == Status::Parked
     }
 
+    fn untouched(&self) -> bool {
+        self.needs_first_prompt()
+            && !self.summary.archived
+            && self.entries.is_empty()
+            && self.active_turn_id.is_none()
+            && self.questions.is_empty()
+            && self.summary.pending_request.is_none()
+            && self.summary.result_id.is_none()
+            && self.summary.activity.is_none()
+            && self.summary.activity_at.is_none()
+    }
+
     fn set_location(&mut self, checkout: Option<Checkout>, error: Option<String>) {
         let directory = &self.command_context.directory;
         self.working_directory = error.is_none().then(|| directory.clone());
@@ -224,7 +284,7 @@ struct Reader {
     key: String,
     data: Conversation,
     loaded_at: Instant,
-    view: ThreadView,
+    view: ThreadView<Draft>,
     shown: Option<ThreadFrame>,
     // Capture the request when composing begins, even if a new snapshot arrives.
     answer_to: Option<PendingRequest>,
@@ -258,11 +318,10 @@ impl Reader {
         let visible = self.command_output.is_none()
             && matches!(self.pilot_panel, PilotPanel::Closed)
             && self.answer_to.is_none()
-            && self
-                .view
-                .draft
-                .as_deref()
-                .is_some_and(|text| commands::command_text(text, self.has_agent_commands()));
+            && !self.view.reply_parked
+            && self.view.draft.as_ref().is_some_and(|text| {
+                !text.active() && commands::command_text(text, self.has_agent_commands())
+            });
         if visible {
             self.commands
                 .update(self.view.draft.as_deref().unwrap(), false)
@@ -296,7 +355,7 @@ impl Reader {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            self.view.draft = Some("/".into());
+            self.view.draft = Some(Draft::Plain("/".into()));
             return Ok(true);
         }
         if !self.view.selecting_command {
@@ -314,7 +373,7 @@ impl Reader {
             Key::Up => menu.move_by(text, -1),
             Key::Down => menu.move_by(text, 1),
             Key::Enter | Key::Tab => match menu.choose(text, key.code == Key::Tab).await? {
-                commands::Choice::Edit(next) => *text = next,
+                commands::Choice::Edit(next) => text.edit(|s| *s = next),
                 commands::Choice::Run(command) => {
                     let output: String = api::json(
                         api.post(agent_commands::PATH)
@@ -336,7 +395,7 @@ impl Reader {
                         && (command.provider == Provider::Codex
                             || agent_commands::directory_command(&command.name))
                     {
-                        self.view.draft = Some(String::new());
+                        self.view.draft = Some(Draft::default());
                     }
                 }
             },
@@ -454,7 +513,31 @@ impl Reader {
         hints
     }
 
-    fn frame(&mut self, w: usize, h: usize, theme: Theme, switch: Option<&str>) -> Frame {
+    fn frame(
+        &mut self,
+        w: usize,
+        h: usize,
+        theme: Theme,
+        switch: Option<&str>,
+        parallax: Option<&mut Parallax>,
+    ) -> Frame {
+        let title = || {
+            if let Some(request) = &self.answer_to {
+                format!("Answer / {}", request.text)
+            } else {
+                let action = if self.view.first_prompt {
+                    "Prompt"
+                } else {
+                    "Reply"
+                };
+                format!("{action} / {}", self.data.summary.thread_name)
+            }
+        };
+        if let Some(draft) = &mut self.view.draft
+            && let Some(frame) = draft.frame(title, (w, h), theme)
+        {
+            return frame;
+        }
         self.view.question_position = self
             .data
             .question_index()
@@ -487,6 +570,16 @@ impl Reader {
         let mut frame = render(at_bottom, previous);
         if frame.at_bottom() != at_bottom {
             frame = render(frame.at_bottom(), Some(frame));
+        }
+        if let Some(mark) = parallax
+            && self.view.first_prompt
+            && self.data.untouched()
+            && !self.view.selecting_command
+            && !self.view.reply_parked
+            && self.answer_to.is_none()
+            && self.view.draft.as_deref().is_none_or(str::is_empty)
+        {
+            frame.paint_padding(w, |lines, width| mark.paint(lines, width));
         }
         let mut lines = std::mem::take(&mut frame.lines);
         let cursor = frame.cursor;
@@ -523,7 +616,7 @@ impl Reader {
         if self.answer_to.is_some() {
             self.view.focus_attention();
         }
-        self.view.draft = Some(String::new());
+        self.view.draft = Some(Draft::default());
         true
     }
 
@@ -622,7 +715,12 @@ impl Reader {
     }
 
     async fn send_text(&mut self, api: &Api<'_>) -> Result<()> {
-        let text = self.view.draft.as_ref().expect("composer is open").clone();
+        let text = self
+            .view
+            .draft
+            .as_deref()
+            .expect("composer is open")
+            .to_owned();
         check_text(&text)?;
         if let Some(request) = &self.answer_to {
             let current = self.data.summary.pending_request.as_ref();
@@ -663,7 +761,8 @@ enum Screen {
     New {
         session: String,
         name: String,
-        text: String,
+        return_to: Option<String>,
+        text: Draft,
         directory: PathBuf,
         request_id: Uuid,
         provider_settings: ProviderSettings,
@@ -750,9 +849,10 @@ impl ReaderPrefix {
 
 struct Dashboard {
     plug: plug::Pane,
+    parallax: Parallax,
     pending: Option<refresh::Pending>,
     screen: Screen,
-    reader_views: HashMap<String, (ThreadView, Option<PendingRequest>)>,
+    reader_views: HashMap<String, (ThreadView<Draft>, Option<PendingRequest>)>,
     starting_directory: PathBuf,
     rows: Vec<ThreadSummary>,
     hosts: Vec<HostInfo>,
@@ -785,6 +885,7 @@ impl Dashboard {
     ) -> Self {
         Self {
             plug: plug::Pane::new(),
+            parallax: Parallax::new(terminal::tmux_style(&settings.window_style)),
             pending: None,
             has_tmux_target: attached,
             can_quit: !attached,
@@ -934,26 +1035,8 @@ impl Dashboard {
         &mut self,
         config: &Config,
         mode: ListMode,
-        refresh::List { panels, local }: refresh::List,
+        mut list: refresh::List,
     ) -> Result<()> {
-        let mut rows = Vec::new();
-        self.hosts.clear();
-        self.sessions.records.clear();
-        for mut panel in panels {
-            self.hosts.push(panel.info);
-            self.sessions
-                .records
-                .extend(panel.sessions.into_iter().map(|s| (s.key(), s)));
-            panel.threads.sort_by(|a, b| {
-                (&a.thread_name, &a.thread_id).cmp(&(&b.thread_name, &b.thread_id))
-            });
-            rows.extend(panel.threads);
-        }
-        for row in &mut rows {
-            if let Some(session) = self.sessions.records.get(&session_key(row)) {
-                row.session_name.clone_from(&session.session_name);
-            }
-        }
         // Project the same active workspace before narrowing the built-in list to
         // a particular session, tab or archive. No raw host panel crosses into Lua.
         // A missing workspace map must never broaden a scoped pane. In All
@@ -965,34 +1048,18 @@ impl Dashboard {
         } else {
             Projects::default()
         };
-        let mut seen = std::collections::HashSet::new();
-        let visible = rows
-            .iter()
-            .filter_map(|row| {
-                let session = session_key(row);
-                let workspace = projects.owner(&session);
-                if row.archived
-                    || self
-                        .sessions
-                        .records
-                        .get(&session)
-                        .is_some_and(|s| s.archived)
-                    || self
-                        .workspace
-                        .as_deref()
-                        .is_some_and(|name| name != workspace)
-                    || !seen.insert(address(row))
-                {
-                    return None;
-                }
-                let online = self
-                    .hosts
-                    .iter()
-                    .any(|h| h.host == row.execution_host && h.online);
-                Some(plug::summary(row, online, workspace))
-            })
+        let visible = list
+            .visible(&projects, self.workspace.as_deref())
+            .map(|(row, online, workspace)| plug::summary(row, online, workspace))
             .collect();
         self.plug.observe(visible);
+        if mode != ListMode::Hosts {
+            list.sort_by_session(&self.ancestors);
+        }
+        self.hosts = list.hosts;
+        self.sessions.records = list.records;
+        let mut rows = list.rows;
+        let local = list.local;
         match mode {
             ListMode::Active => rows.retain(|row| {
                 !self
@@ -1007,22 +1074,6 @@ impl Dashboard {
         }
         if mode != ListMode::Sessions {
             rows.retain(|row| row.archived == self.archived_threads);
-        }
-        if mode != ListMode::Hosts {
-            rows.sort_by(|a, b| {
-                (
-                    session_panel(a, &self.ancestors),
-                    &a.thread_name,
-                    &a.execution_host,
-                    &a.thread_id,
-                )
-                    .cmp(&(
-                        session_panel(b, &self.ancestors),
-                        &b.thread_name,
-                        &b.execution_host,
-                        &b.thread_id,
-                    ))
-            });
         }
         // Keep standalone catalog references visible, but use the owner's record
         // whenever it is in the tree (including its last offline observation).
@@ -1076,9 +1127,72 @@ impl Dashboard {
         Ok(())
     }
 
+    async fn next_thread(
+        &mut self,
+        api: &Api<'_>,
+        config: &Config,
+        status: Status,
+    ) -> Result<bool> {
+        // A direct reader may never have shown the dashboard. Search a fresh
+        // workspace snapshot without replacing the pane's list or selection.
+        let mut list = refresh::List::load(api).await?;
+        if self.list_mode != ListMode::Hosts {
+            list.sort_by_session(&self.ancestors);
+        }
+        let workspace = self.workspace.clone();
+        let projects = if workspace.is_some() {
+            Projects::load(config)?
+        } else {
+            Projects::default()
+        };
+        let rows: Vec<_> = list.visible(&projects, workspace.as_deref()).collect();
+        let current = match &self.screen {
+            Screen::Thread(reader) => rows.iter().position(|(row, ..)| address(row) == reader.key),
+            _ => None,
+        };
+        let (before, after) = match current {
+            Some(i) => (&rows[..i], &rows[i + 1..]),
+            None => (&rows[..0], &rows[..]),
+        };
+        for &(row, online, _) in after.iter().chain(before) {
+            if !online || row.status != status {
+                continue;
+            }
+            let opened = self
+                .open_if(api, address(row), |latest| {
+                    // The request may have closed while the reader was loading.
+                    if latest.status != status
+                        || latest.archived
+                        || session_key(latest) != session_key(row)
+                    {
+                        return Ok(false);
+                    }
+                    if let Some(name) = &workspace {
+                        return Ok(Projects::load(config)?.owner(&session_key(latest)) == name);
+                    }
+                    Ok(true)
+                })
+                .await?;
+            if opened {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     async fn open(&mut self, api: &Api<'_>, key: String) -> Result<()> {
+        self.open_if(api, key, |_| Ok(true)).await?;
+        Ok(())
+    }
+
+    async fn open_if(
+        &mut self,
+        api: &Api<'_>,
+        key: String,
+        accept: impl FnOnce(&ThreadSummary) -> Result<bool>,
+    ) -> Result<bool> {
         if matches!(&self.screen, Screen::Thread(reader) if reader.key == key) {
-            return Ok(());
+            return Ok(false);
         }
         self.pending = None;
         let started = Instant::now();
@@ -1086,6 +1200,9 @@ impl Dashboard {
         else {
             anyhow::bail!("missing initial reader snapshot");
         };
+        if !accept(&data.summary)? {
+            return Ok(false);
+        }
         self.remember_reader();
         self.selected.clone_from(&key);
         self.current_thread.clone_from(&key);
@@ -1098,7 +1215,7 @@ impl Dashboard {
         view.reply_key = Some(self.settings.reply);
         view.first_prompt = data.needs_first_prompt();
         if self.native_reader == Some(true) && view.first_prompt {
-            view.draft.get_or_insert_with(String::new);
+            view.draft.get_or_insert_default();
         }
         self.screen = Screen::Thread(Box::new(Reader {
             key,
@@ -1113,7 +1230,7 @@ impl Dashboard {
             selected_question: None,
             native: self.native_reader.is_some(),
         }));
-        Ok(())
+        Ok(true)
     }
 
     fn remember_reader(&mut self) {
@@ -1320,21 +1437,79 @@ impl Dashboard {
         (lines, None)
     }
 
-    fn frame(&mut self, config: &Config, w: usize, h: usize, theme: Theme) -> Frame {
+    fn frame(
+        &mut self,
+        config: &Config,
+        (w, h): (usize, usize),
+        theme: Theme,
+        plugins: &plug::Client,
+        origin_x: usize,
+        closing: bool,
+    ) -> Frame {
         if w == 0 || h == 0 {
             return (vec![], None);
         }
-        if let Some(mut frame) = self.plug.frame(&self.notice, w, h, theme) {
-            self.plug.command_frame(&mut frame, w);
+        let hosts = if self.connection_error.is_empty() {
+            self.hosts.as_slice()
+        } else {
+            &[]
+        };
+        let popup = self.plug.popup(w, h);
+        let (width, height) = popup.as_ref().map_or((w, h), plug::popup::Popup::size);
+        if let Some(mut frame) = self
+            .plug
+            .frame(plugins, &self.notice, hosts, width, height, theme)
+        {
+            self.plug.command_frame(&mut frame, width);
+            if let Some(popup) = popup {
+                let background = self.screen_frame(config, w, h, theme, plugins, false);
+                return popup.compose(background, frame, origin_x, theme);
+            }
             return frame;
         }
+        let show_mark = !closing && !self.plug.overlay() && self.connection_error.is_empty();
+        let mut frame = self.screen_frame(config, w, h, theme, plugins, show_mark);
+        self.plug.command_frame(&mut frame, w);
+        frame
+    }
+
+    fn screen_frame(
+        &mut self,
+        config: &Config,
+        w: usize,
+        h: usize,
+        theme: Theme,
+        plugins: &plug::Client,
+        show_mark: bool,
+    ) -> Frame {
         let switch = (self.has_tmux_target || self.native_reader.is_some())
             .then(|| self.settings.sequence(&self.settings.toggle));
-        let status =
-            (self.own_status_line && h >= 8).then(|| self.status_line(config.host(), w, theme));
-        let h = h - usize::from(status.is_some());
         let reader = !self.help
             && matches!(&self.screen, Screen::Thread(r) if r.command_output.is_none() && matches!(r.pilot_panel, PilotPanel::Closed));
+        let plugin_text = if h >= 7
+            && self.connection_error.is_empty()
+            && (reader || (!self.help && matches!(self.screen, Screen::List)))
+        {
+            self.plug.statusline(plugins, w)
+        } else {
+            None
+        };
+        let status = if self.own_status_line && h >= 8 {
+            Some(self.status_line(
+                config.host(),
+                w,
+                theme,
+                plugin_text.as_deref().unwrap_or_default(),
+            ))
+        } else {
+            plugin_text.map(|text| {
+                let space = w.saturating_sub(text.width());
+                let margin = layout::gutter(w).min(space);
+                let label = " ".repeat(margin) + &text + &" ".repeat(space - margin);
+                layout::paint(&label, theme.on_surface(theme.active_label).bold())
+            })
+        };
+        let h = h - usize::from(status.is_some());
         let margin = if reader { 0 } else { layout::gutter(w) };
         let w = w - 2 * margin;
         let top = usize::from(!reader && h >= 17);
@@ -1349,8 +1524,11 @@ impl Dashboard {
         } else {
             message
         };
-        let message = (!message.is_empty()).then(|| clip(message, w));
+        // Even a one-row pane must leave the active editor a cursor cell.
+        let message =
+            (!message.is_empty() && (h > 1 || !self.editing_draft())).then(|| clip(message, w));
         let h = h.saturating_sub(usize::from(message.is_some()));
+        let parallax = show_mark.then_some(&mut self.parallax);
         let (mut lines, cursor) = if self.help {
             (self.help_lines(w, theme), None)
         } else {
@@ -1436,18 +1614,19 @@ impl Dashboard {
                     text,
                     provider_settings,
                     ..
-                } => compose_frame(
-                    name,
-                    directory,
-                    text,
-                    &super::provider::description(
-                        provider_settings,
-                        config.children.is_empty().then_some(config.provider),
-                    ),
-                    w,
-                    h,
-                    theme,
-                ),
+                } => text
+                    .frame(|| format!("New thread / {name}"), (w, h), theme)
+                    .unwrap_or_else(|| {
+                        compose_frame(
+                            (name, directory),
+                            text,
+                            provider_settings,
+                            config,
+                            (w, h),
+                            theme,
+                            parallax,
+                        )
+                    }),
                 Screen::Thread(reader) if reader.command_output.is_some() => {
                     reader.command_output.as_mut().unwrap().frame(w, h, theme)
                 }
@@ -1456,7 +1635,7 @@ impl Dashboard {
                         reader.data.autopilot.frame(scroll, w, h, now(), theme)
                     }
                     PilotPanel::Edit(form) => form.frame(w, h, theme),
-                    PilotPanel::Closed => reader.frame(w, h, theme, switch.as_deref()),
+                    PilotPanel::Closed => reader.frame(w, h, theme, switch.as_deref(), parallax),
                 },
             }
         };
@@ -1469,22 +1648,23 @@ impl Dashboard {
             lines.insert(0, String::new());
         }
         lines.extend(status);
-        let mut frame = (lines, cursor.map(|(row, col)| (row + top, col + margin)));
-        self.plug.command_frame(&mut frame, w + 2 * margin);
-        frame
+        (lines, cursor.map(|(row, col)| (row + top, col + margin)))
     }
 
     fn help_lines(&self, w: usize, theme: Theme) -> Vec<String> {
         let b = &self.settings;
         let mut keys = vec![
             format!("{} switch view", b.sequence(&b.toggle)),
-            format!("{} new thread", b.sequence(&b.new_window)),
             format!("{} sessions", b.sequence(&b.sessions)),
             format!("{} workspaces", b.sequence(&b.workspace)),
             format!("{} compose a reply", b.reply),
+            "F3 edit draft with Vim keys · F3 return".into(),
             "Ctrl+G edit prompt in $EDITOR".into(),
             "↑/↓ select or scroll".into(),
         ];
+        if let Some(chord) = terminal::new_thread_hint(b) {
+            keys.insert(1, format!("{chord} new thread"));
+        }
         let mut lines = vec![
             layout::paint(&clip("Keyboard shortcuts", w), theme.active_label.bold()),
             String::new(),
@@ -1565,13 +1745,16 @@ impl Dashboard {
             };
             keys.push(quit.into());
         }
-        keys.extend(self.plug.help(&self.settings));
+        keys.extend(
+            self.plug
+                .help(self.native_reader.is_none().then_some(&self.settings)),
+        );
         keys.push("Esc close help".into());
         lines.extend(fields(keys, w));
         lines
     }
 
-    fn status_line(&self, host: &str, width: usize, theme: Theme) -> String {
+    fn status_line(&self, host: &str, width: usize, theme: Theme, plugin: &str) -> String {
         let selected = self
             .selected_index()
             .map(|i| self.rows[i].session_name.as_str());
@@ -1591,7 +1774,13 @@ impl Dashboard {
             Screen::Workspaces(_) => (self.workspace.as_deref(), "workspaces"),
             _ => (selected.or(self.workspace.as_deref()), "orbmux"),
         };
-        let right = clip(host, width / 2);
+        let right = if plugin.is_empty() {
+            clip(host, width / 2)
+        } else if plugin.width() + host.width() + 2 < width {
+            format!("{plugin}  {host}")
+        } else {
+            plugin.to_owned()
+        };
         let available = width.saturating_sub(right.width() + 1);
         let tab = clip(&format!("{view}*"), available);
         let prefix = scope
@@ -1613,14 +1802,14 @@ impl Dashboard {
         }
     }
 
-    fn external_prompt(&mut self) -> Option<prompt_editor::Prompt<'_>> {
+    fn external_prompt(&mut self) -> Option<ExternalPrompt<'_>> {
         if self.help {
             return None;
         }
         match &mut self.screen {
             Screen::New {
                 picker: None, text, ..
-            } => Some(prompt_editor::Prompt {
+            } => Some(ExternalPrompt {
                 draft: text,
                 previous: None,
                 question: None,
@@ -1633,7 +1822,7 @@ impl Dashboard {
                     return None;
                 }
                 reader.view.reply_parked = false;
-                Some(prompt_editor::Prompt {
+                Some(ExternalPrompt {
                     draft: reader.view.draft.as_mut()?,
                     previous: reader.data.last_agent_message(),
                     question: reader.answer_to.as_ref().map(|r| r.text.as_str()),
@@ -1643,23 +1832,32 @@ impl Dashboard {
         }
     }
 
-    fn editor(&mut self) -> Option<&mut String> {
+    fn editing_draft(&self) -> bool {
+        match &self.screen {
+            Screen::New { text, .. } => text.active(),
+            Screen::Thread(reader) => reader.view.draft.as_ref().is_some_and(Draft::active),
+            _ => false,
+        }
+    }
+
+    fn editor(&mut self) -> Option<Input<'_>> {
         match &mut self.screen {
             Screen::New {
                 picker: None, text, ..
-            } => Some(text),
+            } => Some(Input::Draft(text)),
             Screen::New { .. } => None,
-            Screen::Provider { form, .. } => form.input(),
-            Screen::CreateSession(draft) => Some(&mut draft.name),
-            Screen::RenameThread { name, .. } => Some(name),
+            Screen::Provider { form, .. } => form.input().map(Input::Field),
+            Screen::CreateSession(draft) => Some(Input::Field(&mut draft.name)),
+            Screen::RenameThread { name, .. } => Some(Input::Field(name)),
             Screen::Thread(reader)
                 if reader.command_output.is_some() || reader.view.reply_parked =>
             {
                 None
             }
             Screen::Thread(reader) => match &mut reader.pilot_panel {
-                PilotPanel::Edit(form) => Some(form.input()),
-                _ => reader.view.draft.as_mut(),
+                PilotPanel::Edit(form) => Some(Input::Field(form.input())),
+                PilotPanel::Closed => reader.view.draft.as_mut().map(Input::Draft),
+                PilotPanel::Details { .. } => None,
             },
             Screen::List | Screen::Pairs(_) | Screen::Workspaces(_) | Screen::Delete(_) => None,
         }
@@ -1674,6 +1872,7 @@ impl Dashboard {
             request_id,
             picker,
             provider_settings,
+            ..
         } = &self.screen
         else {
             return Ok(());
@@ -1708,7 +1907,11 @@ impl Dashboard {
             directory,
             provider_settings: provider_settings.clone(),
             private_checkout: None,
-            text: if empty { String::new() } else { text.clone() },
+            text: if empty {
+                String::new()
+            } else {
+                text.to_string()
+            },
         };
         let placement = Placement {
             host: Some(host.into()),
@@ -1788,10 +1991,17 @@ impl Dashboard {
         } else {
             self.starting_directory.clone()
         };
+        let return_to = match &self.screen {
+            Screen::Thread(reader) => Some(reader.key.clone()),
+            Screen::New { return_to, .. } => return_to.clone(),
+            _ => None,
+        };
+        self.remember_reader();
         self.screen = Screen::New {
             session,
             name,
-            text: String::new(),
+            return_to,
+            text: Draft::default(),
             directory,
             request_id: Uuid::new_v4(),
             provider_settings: ProviderSettings::default(),
@@ -1989,6 +2199,14 @@ impl Dashboard {
                         r.view.draft = None;
                         r.answer_to = None;
                     }
+                    Screen::New {
+                        return_to: Some(key),
+                        ..
+                    } => {
+                        let key = std::mem::take(key);
+                        self.screen = Screen::List;
+                        self.open(api, key).await?;
+                    }
                     _ => {
                         self.screen = Screen::List;
                         self.refresh(api, config).await?;
@@ -2001,7 +2219,7 @@ impl Dashboard {
                         }
                     } else if let Screen::Thread(r) = &mut self.screen {
                         if r.view.first_prompt {
-                            let text = r.view.draft.as_ref().unwrap().clone();
+                            let text = r.view.draft.as_deref().unwrap().to_owned();
                             r.command(
                                 api,
                                 Control::FirstPrompt {
@@ -2036,7 +2254,7 @@ impl Dashboard {
                         }
                     }
                 }
-                _ => edit_text(text, key),
+                _ => text.edit(|s| edit_text(s, key)),
             }
             return Ok(false);
         }
@@ -2318,29 +2536,38 @@ impl Dashboard {
 }
 
 fn compose_frame(
-    session: &str,
-    workspace: &Path,
+    (session, workspace): (&str, &Path),
     text: &str,
-    provider: &str,
-    w: usize,
-    h: usize,
+    settings: &ProviderSettings,
+    config: &Config,
+    (w, h): (usize, usize),
     theme: Theme,
+    parallax: Option<&mut Parallax>,
 ) -> Frame {
     if w == 0 || h == 0 {
         return (vec![], None);
     }
+    let local = config.children.is_empty();
+    let provider = super::provider::description(settings, local.then_some(config.provider));
+    let host = if local {
+        config.host()
+    } else {
+        "Choose after Enter or F5"
+    };
     let mut lines = vec![
         layout::paint(
             &clip(&format!("New thread / {session}"), w),
             theme.active_label.bold(),
         ),
-        layout::muted(&clip(&workspace.display().to_string(), w)),
         clip(&format!("Provider · {provider}"), w),
+        clip(&format!("Host · {host}"), w),
+        layout::muted(&clip(&workspace.display().to_string(), w)),
     ];
     let mut footer = fields(
         [
             "Enter send".into(),
             "F5 draft".into(),
+            "F3 Vim".into(),
             "/cd <path> directory".into(),
             "F2 provider".into(),
             "Ctrl+G editor".into(),
@@ -2348,12 +2575,18 @@ fn compose_frame(
         ],
         w,
     );
-    footer.truncate(h.saturating_sub(1));
+    footer.truncate(h.saturating_sub(4));
     lines.truncate(h.saturating_sub(footer.len() + 1));
     let room = h - lines.len() - footer.len();
     let (prompt, cursor) = layout::prompt_band(text, true, w, room, theme);
     let start = h - footer.len() - prompt.len();
+    let heading = lines.len();
     lines.resize(start, String::new());
+    if text.is_empty()
+        && let Some(mark) = parallax
+    {
+        mark.paint(&mut lines[heading..], w);
+    }
     lines.extend(prompt);
     lines.extend(footer.iter().map(|line| layout::muted(line)));
     (lines, cursor.map(|(row, col)| (start + row, col)))
@@ -2480,15 +2713,21 @@ pub async fn run_view(
         if due {
             next = Instant::now() + REFRESH;
         }
-        plugins.poll(&mut panes);
+        let window = window_size().ok();
+        let (w, h) = match &window {
+            Some(size) => (size.columns, size.rows),
+            None => size()?,
+        };
+        for pane in &mut panes.items {
+            pane.app.parallax.set_window(window.as_ref());
+        }
+        let area = Rect::new(w as usize, h as usize);
+        plugins.poll(&mut panes, api, config, area).await;
         let plug_poll = plugins.poll_interval(&panes);
         if let Screen::Thread(reader) = &mut panes.active().screen {
             reader.sync_commands(api).await;
         }
-        let (w, h) = size()?;
-        let (w, h) = (w as usize, h as usize);
-        let area = Rect::new(w, h);
-        let ((lines, cursor), h) = panes.frame(config, area, theme);
+        let ((lines, cursor), h) = panes.frame(config, area, theme, &plugins);
         let multiple = panes.items.len() > 1;
         let closing = panes.closing;
         let app = panes.active();
@@ -2526,9 +2765,13 @@ pub async fn run_view(
             }
             Event::Paste(content) if !closing => {
                 if app.plug.overlay() {
-                    app.plug.paste(&content);
-                } else if let Some(text) = app.editor() {
-                    text.push_str(&content.replace("\r\n", "\n").replace('\r', "\n"));
+                    if let Err(error) = app.plug.paste(&content) {
+                        app.notice = error.to_string();
+                    }
+                } else if let Some(input) = app.editor()
+                    && let Err(error) = input.paste(&content)
+                {
+                    app.notice = error.to_string();
                 }
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -2536,12 +2779,18 @@ pub async fn run_view(
                     && app.native_reader.is_none()
                     && let Some(action) = shortcuts.press(&app.settings, key, multiple)
                 {
+                    // A reader prefix normally reveals the session list. In
+                    // Vim keep the pane focused until a pane or tmux chord.
+                    if (app.editing_draft() || app.plug.buffer_open())
+                        && !matches!(action, Shortcut::Toggle | Shortcut::Pane(_))
+                    {
+                        continue;
+                    }
                     if matches!(
                         action,
                         Shortcut::Workspaces
                             | Shortcut::Sessions
                             | Shortcut::RenameThread
-                            | Shortcut::NewThread
                             | Shortcut::SelectIndex(_)
                     ) {
                         plugins.leave_panel(app);
@@ -2564,10 +2813,10 @@ pub async fn run_view(
                     }
                     match action {
                         Shortcut::Pane(Key::Char('%')) => {
-                            panes.split(Axis::Columns, area, api, config).await
+                            panes.split(Axis::Columns, area, api, config).await;
                         }
                         Shortcut::Pane(Key::Char('"')) => {
-                            panes.split(Axis::Rows, area, api, config).await
+                            panes.split(Axis::Rows, area, api, config).await;
                         }
                         Shortcut::Pane(key) => panes.command(key, area),
                         Shortcut::Toggle => {
@@ -2587,6 +2836,9 @@ pub async fn run_view(
                                             let app = &mut pane.app;
                                             app.has_tmux_target = true;
                                             app.settings = origin.settings.clone();
+                                            app.parallax = Parallax::new(terminal::tmux_style(
+                                                &app.settings.window_style,
+                                            ));
                                             if let Screen::Thread(reader) = &mut app.screen {
                                                 reader.view.reply_key = Some(app.settings.reply);
                                             }
@@ -2600,7 +2852,10 @@ pub async fn run_view(
                             }
                         }
                         Shortcut::NewThread => {
-                            if let Err(e) = app.new_thread(api, config).await {
+                            if let Err(e) = plugins
+                                .navigate(app, api, config, Navigation::Compose)
+                                .await
+                            {
                                 app.notice = e.to_string();
                             }
                         }
@@ -2639,14 +2894,31 @@ pub async fn run_view(
                     }
                     continue;
                 }
-                match plugins.key(app, api, config, key).await {
+                if !app.help
+                    && !app.plug.overlay()
+                    && let Some(Input::Draft(draft)) = app.editor()
+                {
+                    match draft.key(key) {
+                        Ok(true) => {
+                            app.notice.clear();
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            app.notice = error.to_string();
+                            continue;
+                        }
+                    }
+                }
+                match plugins.key(&mut panes, api, config, key).await {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(e) => {
-                        app.notice = format!("{e:#}");
+                        panes.active().notice = format!("{e:#}");
                         continue;
                     }
                 }
+                let app = panes.active();
                 if prompt_editor::shortcut(key)
                     && let Some(prompt) = app.external_prompt()
                 {
