@@ -236,7 +236,7 @@ Save the example as plugin/scratch.lua in your config directory. Run :Plug reloa
 
 Declare the buffer inside a command or prefix callback. Set text to seed a new document. Set editable to false for a read-only view. Attach local keys before calling orb.view.open in the same callback.
 
-Text and undo history stay in this client until discard or exit. Run :Scratch in another pane for a second cursor. See :help orb.view.open for recovery.",
+Text and undo history stay in this client until discard or exit. Run :Scratch in another pane for a second cursor. See :help orb.view.open for recovery and :help board for a read-only example.",
         example: SCRATCH,
     },
     Topic {
@@ -288,8 +288,27 @@ Call canvas:buffer(row, column, width, height) exactly once. The native editor c
 
 The canvas expires on return. A failed render leaves the plain editor available. Inspect :Plug health.
 
-See also  scratch, orb.view.open, fixtures",
+See also  scratch, board, orb.view.open, fixtures",
         example: WORKLOG,
+    },
+    Topic {
+        name: "board",
+        aliases: &["AgentBoard", "agent board", "read-only"],
+        summary: "Show live counts in a read-only view",
+        body: r#"Save the example as plugin/board.lua in your Orbmux config directory. Run :Plug reload and :AgentBoard. Press q to close.
+
+The title is a read-only buffer. The canvas draws eight status counts for visible online threads. Waiting means a thread needs your input. Review means an agent submitted a result. Resize the pane to switch between one list and paired columns.
+
+From the checkout, try this in a shell.
+
+orbmux plug test examples/board.orbmux \
+  --fixture examples/fixtures/pane.json \
+  --command AgentBoard --width 120
+
+Expect 3 online, 1 waiting and 2 working. For individual names and selection, see :help orb.ui.thread_picker.
+
+See also  scratch, placement, canvas"#,
+        example: example!("examples/board.orbmux/plugin/board.lua"),
     },
     Topic {
         name: "orb.on",
