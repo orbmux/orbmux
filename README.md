@@ -63,7 +63,9 @@ For a [scratchpad](docs/plugins.md#edit-a-scratchpad), copy [scratch.lua](exampl
 
 For notes with live agent counts, copy [worklog.lua](examples/worklog.orbmux/plugin/worklog.lua) to `~/.config/orbmux/plugin/worklog.lua`, run `:Plug reload` and type `:Worklog`. The [canvas](docs/plugins.md#draw-around-a-buffer) moves the counts from a column beside your notes into the heading as you narrow the pane. Press `!` in Normal mode to flag a line.
 
-Use [placement rules](docs/plugins.md#choose-where-a-plugin-opens) in `~/.config/orbmux/init.lua` to open Scratch in a popup or Worklog in a split beside a conversation. Run `:help placement` and press `e` for the example.
+For a [read-only agent board](docs/plugins.md#read-the-agent-board), copy [board.lua](examples/board.orbmux/plugin/board.lua) to `~/.config/orbmux/plugin/board.lua`, run `:Plug reload` and type `:AgentBoard`. The board shows live counts for eight thread states. Press `q` to close.
+
+Use [placement rules](docs/plugins.md#choose-where-a-plugin-opens) in `~/.config/orbmux/init.lua` to open Scratch in a popup or the board in a split beside a conversation. Run `:help placement` and press `e` for the example.
 
 For a direct jump to the next submitted result, [review.lua](examples/review.orbmux/plugin/review.lua) defines `:NextReview` and `<prefix>R` using [`orb.thread.next`](docs/plugins.md#jump-to-the-next-thread). Opening a result leaves it pending.
 
@@ -186,6 +188,7 @@ Run `cargo test --locked` for the automated checks. Each feature also has a focu
 | ORB-34 · Edit shared plugin buffers, reload and recover notes in tmux | `cargo test --locked --test plugin_buffers` |
 | ORB-35 · Draw around the native editor and test live counts, clipping and recovery | `cargo test --locked --bin orbmux --test plug_test --test plugin_buffers canvas_` |
 | ORB-36 · Place plugin buffers in panes, splits and popups in real tmux | `cargo test --locked --test plugin_placement` |
+| ORB-37 · Try the read-only board and Scratch at 50 and 120 columns | `cargo test --locked --test plugin_examples --test plug_test --test plug_client` |
 | Standalone daemon and terminal handoff with per-client drafts | `cargo test --locked --test terminal_switch` |
 | ORB-05 · Native keybindings, host confirmation, thread tabs and per-client pane return | `cargo test --locked --test tmux_roundtrip` |
 | ORB-06 · Remote placement, dashboard summaries and offline recovery | `cargo test --locked --test host_tree` |

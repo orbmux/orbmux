@@ -11,6 +11,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | `:help getting-started` | [Your first command](#try-a-personal-command) |
 | `:help neovim` | [LuaLS completion](#completion-in-neovim) and the bundled type definitions |
 | `:help scratch` | [Edit a scratchpad](#edit-a-scratchpad) and add a local Normal mode key |
+| `:help board` | [Read the agent board](#read-the-agent-board) and try the same script at two widths |
 | `:help placement` | [Choose where a plugin opens](#choose-where-a-plugin-opens) in your own config |
 | `:help canvas` | [Draw around a buffer](#draw-around-a-buffer) with cell coordinates and named highlights |
 | `:help orb.ui.statusline` | [Per-pane counts](#show-counts-while-reading) and a width-aware formatter |
@@ -229,6 +230,8 @@ Open the project in Neovim with LuaLS attached. For a clean Neovim session with 
 
 In insert mode, type `orb.` and press Ctrl-X Ctrl-O. Try `orb.ui.` for the status line and panel functions. If LuaLS cannot infer a picker row, declare a local with `---@type OrbPickerRow` as in the [picker example](#interactive-thread-pickers). LuaLS may also suggest standard library functions absent from the sandbox. Reload **and run** the command in Orbmux to check it.
 
+In [board.lua](../examples/board.orbmux/plugin/board.lua), keep the `---@param canvas OrbCanvas` and `---@param counts OrbStatusCounts` lines above the local render function. Try completion after `counts.` for all eight statuses, `canvas.` for dimensions and `canvas:` for drawing methods. In [scratch.lua](../examples/scratch.orbmux/plugin/scratch.lua), `cursor.` offers `line`, `row` and `column` inside the task toggle.
+
 ## Client API v1
 
 Register commands, prefix bindings and event callbacks while the plugin loads or during setup. Declare buffers and their local keys inside a command or prefix callback.
@@ -293,16 +296,17 @@ orbmux plug test examples/scratch.orbmux --fixture examples/fixtures/pane.json -
 
 ### Choose where a plugin opens
 
-To keep [Worklog](#draw-around-a-buffer) beside a thread and bring up [Scratch](#edit-a-scratchpad) over it, add this [example](../examples/placement/init.lua) to `~/.config/orbmux/init.lua`. The two personal scripts stay unchanged.
+To open the [agent board](#read-the-agent-board) or [Worklog](#draw-around-a-buffer) beside a thread and bring up [Scratch](#edit-a-scratchpad) over it, add this [example](../examples/placement/init.lua) to `~/.config/orbmux/init.lua`. The personal scripts stay unchanged.
 
 ```lua
 require("plug").place({
   ["scratch.lua"] = "popup",
+  ["board.lua"] = "vsplit",
   ["worklog.lua"] = "vsplit",
 })
 ```
 
-Run `:Plug reload` and open `:Scratch` or `:Worklog`. The rule takes effect the next time the plugin calls `orb.view.open`. Existing views stay where they are. Reopening restores their local keys and drawing after reload, with the same text and undo history.
+Run `:Plug reload` and open `:Scratch`, `:AgentBoard` or `:Worklog`. The rule takes effect the next time the plugin calls `orb.view.open`. Existing views stay where they are. Reopening restores their local keys and drawing after reload, with the same text and undo history.
 
 | Value | Where the buffer opens |
 | --- | --- |
@@ -360,6 +364,36 @@ sample=examples/fixtures/pane.json
 orbmux plug test examples/worklog.orbmux --fixture "$sample" --command Worklog --width 50
 orbmux plug test examples/worklog.orbmux --fixture "$sample" --command Worklog --width 120
 ```
+
+### Read the agent board
+
+Save [board.lua](../examples/board.orbmux/plugin/board.lua) as `~/.config/orbmux/plugin/board.lua`. Run `:Plug reload` and `:AgentBoard`. Press `q` to close. Use `:help board` and press `e` to inspect the complete script offline.
+
+The board counts visible online threads in this pane’s workspace. **Waiting** means a question or approval needs your input. **Review** means an agent submitted a result. **Finished** means a turn ended. Each bar shows one cell per thread up to 16 cells, with the exact number alongside it.
+
+Try the command from a checkout before installing anything.
+
+```sh
+sample=examples/fixtures/pane.json
+orbmux plug test examples/board.orbmux --fixture "$sample" --command AgentBoard --width 50
+orbmux plug test examples/board.orbmux --fixture "$sample" --command AgentBoard --width 120
+```
+
+The JSON shows `editable: false` and the drawing calls for three online threads. The offline builder is excluded. At 50 columns the first rows look like this.
+
+```text
+Agent board 3 online
+Waiting     1    ━
+Working     2    ━━
+Review      0
+Finished    0
+```
+
+At 120 columns, Working moves beside Waiting. The script switches to paired columns at 80 cells, or at 44 cells when fewer than nine drawing rows fit. In smaller panes it shows the first rows that fit. Zoom with your prefix and `z` to see more.
+
+**Try it beside Scratch.** Install [scratch.lua](#edit-a-scratchpad) and use the [placement example](#choose-where-a-plugin-opens). Park a reply with F5. At 50 columns, run `:Scratch`, type a task with `i`, press Esc, press `t` twice and close with `q`. Change the Scratch rule to `"current"`, widen the client to 120 columns and run `:Plug reload`. Open `:Scratch` again and run `:AgentBoard` from Normal mode. Use prefix then Left and press `u` to undo the second toggle. Use prefix then Right and press `q` to dismiss the board. Close Scratch to return to your unsent reply.
+
+**For plugin authors**, only the title lives in the read-only buffer. The renderer draws the live numbers from `counts` on each refresh. Seed text applies only when the document is first created. A read-only view accepts navigation and yank, and rejects editing and local mappings. To select an individual thread, open a [thread picker](#interactive-thread-pickers) from a separate command, as [`:Counts`](../examples/statusline.orbmux/plugin/statusline.lua) does. A renderer receives totals and cannot open another view.
 
 ### Jump to the next thread
 
