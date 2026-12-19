@@ -34,6 +34,24 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 | [ORB-17](#orb-17) | Reproducible teammate test requests and reports | ORB-11, ORB-13b, ORB-16b | `default` |
 | [ORB-18](#orb-18) | Bounded automatic repair and retest | ORB-17 | `ultra` |
 | [ORB-19](#orb-19) | Implement Plug, the built-in Lua plugin manager | ORB-12 | `ultra` |
+| [ORB-20](../../tasks/programmable-orbmux.md#thread-navigation) | Jump to the next thread waiting for input | ORB-19 | `default` |
+| [ORB-21](../../tasks/programmable-orbmux.md#thread-navigation) | Expose thread navigation to Lua | ORB-20 | `ultra` |
+| [ORB-22](../../tasks/programmable-orbmux.md#thread-navigation) | Search built-in and plugin commands | ORB-20 | `default` |
+| [ORB-23](../../tasks/programmable-orbmux.md#from-navigation-to-orchestration) | Open the composer from a command or Lua | ORB-21, ORB-22 | `default` |
+| [ORB-24](../../tasks/programmable-orbmux.md#from-navigation-to-orchestration) | Preview a developer and reviewer team | ORB-23 | `ultra` |
+| [ORB-25](../../tasks/programmable-orbmux.md#next-direction) | Test three plugin ideas and choose the next development direction | ORB-24 | `ultra` |
+| [ORB-26](../../tasks/programmable-orbmux.md#next-milestone) | Show per-pane counts from Lua while reading a thread | ORB-25 | `ultra` |
+| [ORB-27](../../tasks/programmable-orbmux.md#next-milestone) | Keep callback errors available in Plug health | ORB-26 | `default` |
+| [ORB-28](../../tasks/programmable-orbmux.md#next-milestone) | Test a plugin with fixtures and no daemon | ORB-26, ORB-27 | `ultra` |
+| [ORB-29](../../tasks/programmable-orbmux.md#next-milestone) | Search offline author help from the client | ORB-28 | `default` |
+| [ORB-30](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Native Rust buffer, grapheme movement and reversible edits | ORB-29 | `ultra` |
+| [ORB-31](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Vim modes, motions and operators | ORB-30 | `ultra` |
+| [ORB-32](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Undo, redo, registers and selections | ORB-31 | `ultra` |
+| [ORB-33](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Multiline viewport and native Vim editing for prompts and replies | ORB-32 | `ultra` |
+| [ORB-34](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Lua buffers, local mappings and scratchpad | ORB-33 | `ultra` |
+| [ORB-35](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Canvas and named highlights | ORB-34 | `ultra` |
+| [ORB-36](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | User-controlled placement | ORB-35 | `ultra` |
+| [ORB-37](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Test author workflows in tmux and document the examples | ORB-36 | `default` |
 
 **Copy into an agent session**, substituting any ready brief ID for ORB-01a.
 
@@ -230,6 +248,10 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 - [x] Use two fresh configurations to share the one-file `:Waiting` command through Git. Verify local reload, one-line installation, lazy activation and workspace filtering without losing an unsent draft.
 - [x] Verify revision review, exact lockfile restore, rollback, cleanup with two clients, restricted Lua access and `orbmux --clean` recovery. Ship the tested example and author guide.
 - [x] Run `cargo test --locked --test plug_cli --test plug_client --test plug_sharing`, `cargo fmt --check`, `cargo test --locked` and `git diff --check`. Report the changed paths, results and any remaining limitations.
+
+The [programmable Orbmux backlog](../../tasks/programmable-orbmux.md) holds the briefs for ORB-20 through ORB-29. The [ORB-25 experiments](../../decisions/plugin-authoring.md) led to a [Lua status line](../../plugins.md#show-counts-while-reading), [callback diagnostics](../../plugins.md#debug-a-callback), [fixture tests](../../plugins.md#test-a-local-plugin-without-a-daemon) and [searchable offline help](../../plugins.md#find-help-offline) in ORB-26 through ORB-29.
+
+For ORB-30 onward, use the [native editing roadmap](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) to find the active OpenSpec change. Follow its proposal, spec, design and task list. Record implementation progress in that change.
 
 ## Review focus
 

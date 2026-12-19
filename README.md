@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo-badge.png" alt="Orbmux Orb cluster logo" width="128" height="128">
+  <img src="assets/logo-badge.png" alt="Orbmux Parallax logo" width="128" height="128">
 </p>
 
 # Orbmux
@@ -18,9 +18,15 @@ Press a bracketed digit to open that row immediately. For example, `s` then `2` 
 
 In a reader, press the prefix by itself to see the current session’s threads with your thread highlighted. Press a displayed digit, or use the arrows and `Enter`, to open a thread. Your unsent reply stays with its thread.
 
+To jump to a question or approval, type **`:NextWaiting`** and press Enter in a dashboard list or a reader in navigation mode. From a list, it opens the first waiting thread in this pane’s workspace. From a reader, it continues in dashboard order and wraps once, skipping the current thread. It skips archived threads, archived sessions and offline hosts. If nothing else needs you, the view stays open. The command works with `--clean` and never answers a request.
+
+Run **[`:Commands`](docs/plugins.md#find-a-command)** to search built-in and Lua commands by name or description. Type `wait` to find `:NextWaiting` and, if installed, `:Waiting`. Use ↑/↓ or Ctrl-P/Ctrl-N to select, Enter to run and Esc to go back.
+
 Press `prefix ,` to rename the open thread or the highlighted thread in a list. Edit the existing name, or press `Ctrl+u` to clear it. Press `Enter` to save or `Esc` to cancel.
 
-In the new thread composer or a parked draft, press **F2** to choose a provider. Use **Tab** to enter a model ID, or leave it blank to use that agent’s default. **Enter** saves the settings. In the composer, **Enter** sends the prompt and **F5** saves a draft. The draft keeps its selection when you reopen it, including in a tmux thread tab. [Supported providers](#choose-the-agent-for-a-thread)
+Run **`:ThreadNew`** or press **`prefix c`** to open the composer in the current session. Opening it creates no thread and sends no prompt. Press **Esc** to return to the list or reader. The built-in command works with `--clean`. Lua commands and mappings can open the same composer with [`orb.thread.compose()`](docs/plugins.md#open-the-thread-composer).
+
+In the composer or a parked draft, press **F2** to choose a provider. Use **Tab** to enter a model ID, or leave it blank to use that agent’s default. **Enter** saves the settings. In the composer, **Enter** sends the prompt and **F5** saves a draft. With multiple execution hosts, choose and confirm a host before either action takes effect. The draft keeps its selection when you reopen it, including in a tmux thread tab. [Supported providers](#choose-the-agent-for-a-thread)
 
 The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbmux -c /path/to/orb.json` for another orb, `orbmux start` to start the daemon in the background, or `orbmux serve` to run it in the foreground. Background startup writes to `orb.log` beside the config. [Orb configuration](#run-a-thread-with-codex)
 
@@ -49,9 +55,31 @@ The layout belongs to this client and survives switching to tmux and back. Dedic
 
 ## Add a client command with Plug
 
+Run [`:help`](docs/plugins.md#find-help-offline) to search the plugin API offline. Try `:help statusline` or `:help literal search`, press `e` to read the bundled example and Esc to return to your draft. Help works with `orbmux --clean`.
+
 Copy [waiting.lua](examples/waiting.orbmux/plugin/waiting.lua) to `~/.config/orbmux/plugin/waiting.lua`. In a dashboard list or reader in navigation mode, run `:Plug reload` and then `:Waiting` to see which threads need your input. Personal scripts run automatically, so review them before copying.
 
-To share that command, publish the same `plugin/waiting.lua` in a Git repository. Users add one line to `~/.config/orbmux/init.lua`, replacing the example repository with yours.
+For a [scratchpad](docs/plugins.md#edit-a-scratchpad), copy [scratch.lua](examples/scratch.orbmux/plugin/scratch.lua) to `~/.config/orbmux/plugin/scratch.lua`, run `:Plug reload` and type `:Scratch`. Press `i` to write, Esc then `t` to toggle a task and `q` to close. Use `:Plug buffers` to reopen notes until this client exits.
+
+For notes with live agent counts, copy [worklog.lua](examples/worklog.orbmux/plugin/worklog.lua) to `~/.config/orbmux/plugin/worklog.lua`, run `:Plug reload` and type `:Worklog`. The [canvas](docs/plugins.md#draw-around-a-buffer) moves the counts from a column beside your notes into the heading as you narrow the pane. Press `!` in Normal mode to flag a line.
+
+Use [placement rules](docs/plugins.md#choose-where-a-plugin-opens) in `~/.config/orbmux/init.lua` to open Scratch in a popup or Worklog in a split beside a conversation. Run `:help placement` and press `e` for the example.
+
+For a direct jump to the next submitted result, [review.lua](examples/review.orbmux/plugin/review.lua) defines `:NextReview` and `<prefix>R` using [`orb.thread.next`](docs/plugins.md#jump-to-the-next-thread). Opening a result leaves it pending.
+
+To plan a developer and reviewer pair, copy [team.lua](examples/team.orbmux/plugin/team.lua) to `~/.config/orbmux/plugin/team.lua`, run `:Plug reload` and type [`:Team`](docs/plugins.md#preview-a-team). Review the session, hosts, providers and proposed work, then press Esc. The preview creates no threads, pairs or turns.
+
+To see how many agents are working or waiting while you read, copy [statusline.lua](examples/statusline.orbmux/plugin/statusline.lua) to `~/.config/orbmux/plugin/statusline.lua` and run `:Plug reload`. Each pane counts online threads in its own workspace. [Customize the status line](docs/plugins.md#show-counts-while-reading) with a Lua function.
+
+[Test a plugin with sample data](docs/plugins.md#test-a-local-plugin-without-a-daemon) from the checkout, even without a running orb.
+
+```sh
+orbmux plug test examples/finder.orbmux --fixture examples/fixtures/pane.json --command Find
+```
+
+[Try three plugins in a temporary config](docs/plugins.md#try-three-plugins-in-a-temporary-config) to search threads, inspect live counts and preview a team. For your own plugin, [enable Lua completion in Neovim](docs/plugins.md#completion-in-neovim) and [debug callbacks with `:Plug health`](docs/plugins.md#debug-a-callback).
+
+To share `:Waiting`, publish the same `plugin/waiting.lua` in a Git repository. Users add one line to `~/.config/orbmux/init.lua`, replacing the example repository with yours.
 
 ```lua
 require("plug").setup({ "alice/waiting.orbmux" })
@@ -81,7 +109,7 @@ The plugin builds the client with Cargo. It requires Rust 1.89+ and tmux with `d
 2. In Orbmux, select a thread and press `Enter` to read it. Press `i` to reply, `prefix c` to compose a new thread, `prefix s` to browse sessions, or `prefix w` to choose a workspace.
 3. Use **`prefix a`** to return to the tmux pane you left. Switching back to Orbmux restores that terminal’s reader, scroll position and unsent text.
 
-Use ↑/↓ or `Page Up`/`Page Down` to scroll a thread. While scrolled up, press `Esc` to jump to the bottom and follow new output. At the bottom, `Esc` interrupts a running turn and keeps its partial reply. If an editor or menu is open, `Esc` closes it first.
+Use ↑/↓ or `Page Up`/`Page Down` to scroll a thread. While scrolled up, press `Esc` to jump to the bottom and follow new output. At the bottom, `Esc` interrupts a running turn and keeps its partial reply. An open composer or menu handles `Esc` first.
 
 In the dashboard reader, `Backspace` returns to the list from any scroll position. Once the turn ends, `Esc` at the bottom also returns to the list.
 
@@ -92,6 +120,10 @@ When the reader shows **Turn finished**, press `i` or `Enter` to reply, type you
 When Codex asks a question, the dashboard shows **Waiting for you** and a preview. Open the thread to see the question and its suggested answers. The arrow marks the question your reply will answer. If several asynchronous questions are open, the reader selects the newest one. Press `Tab` to switch questions before typing.
 
 Press `Enter` or `i` to start typing, then `Enter` to send. Your draft stays with the selected question even if another arrives. Suggested answers are shown as text. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
+
+**Press `F3` while writing a prompt, reply or answer** to edit it with Vim keys in the same pane. The built-in editor opens in Normal mode at the end of the draft. Try `gg` to move to the first line, `0` to reach its start and `cw` to change the first word. Press `Esc` to return to Normal. You can also use `i` to insert, `v` to select, `u` to undo and `Ctrl+R` to redo.
+
+In the editor, `Enter` adds a newline in Insert mode or moves down in Normal mode. `Esc` stays in the editor even while an agent is running. **Press `F3` again to review the draft, then `Enter` to send.** Use `F5` to park it directly. Return with `F3` before using `F2` or `Ctrl+G`. Changing the text outside the built-in editor starts a fresh undo history.
 
 Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
 
@@ -138,6 +170,22 @@ Run `cargo test --locked` for the automated checks. Each feature also has a focu
 | ORB-18 · Automatic repair and retest across orbs | `cargo test --locked --test repair_retest` |
 | ORB-03 · Concurrent providers, client detach, stop and restart recovery | `cargo test --locked --test provider_lifetime` |
 | ORB-04b · Interactive dashboard and thread controls in a private tmux server | `cargo test --locked --test thread_client` |
+| ORB-20 · Jump to the next waiting thread across hosts | `cargo test --locked --test thread_client next_waiting` |
+| ORB-21 · Navigate by status from a Lua command or mapping | `cargo test --locked --test plug_client next_` |
+| ORB-22 · Search and run client commands | `cargo test --locked --test plug_client commands_` |
+| ORB-23 · Open and cancel the thread composer from a command or Lua | `cargo test --locked --test plug_client thread_new_` |
+| ORB-24 · Preview a developer and reviewer pair | `cargo test --locked --bin orbmux --test plug_client team_preview` |
+| ORB-26 · Format live status counts in each pane | `cargo test --locked --bin orbmux --test plug_client statusline` |
+| ORB-27 · Inspect callback errors after dismissing a notice | `cargo test --locked --bin orbmux --test plug_client callback_health` |
+| ORB-28 · Run a local plugin on sample data without a daemon | `cargo test --locked --test plug_test` |
+| ORB-29 · Search offline help and read bundled examples | `cargo test --locked --bin orbmux --test plug_client plugin_help` |
+| ORB-30 · Move through multiline Unicode text and reverse edits in memory | `cargo test --locked --bin orbmux editor::` |
+| ORB-31 · Exercise Vim modes, counted motions and operators in memory | `cargo test --locked --bin orbmux editor::vim::` |
+| ORB-32 · Undo and redo grouped edits and put captured text | `cargo test --locked --bin orbmux -- editor::vim::tests::history editor::vim::put` |
+| ORB-33 · Edit prompts and replies, park a draft and switch panes in tmux | `cargo test --locked --bin orbmux --test plug_client --test thread_client --test terminal_switch -- ui::client::native:: native_prompt_ native_reply_ native_editor_` |
+| ORB-34 · Edit shared plugin buffers, reload and recover notes in tmux | `cargo test --locked --test plugin_buffers` |
+| ORB-35 · Draw around the native editor and test live counts, clipping and recovery | `cargo test --locked --bin orbmux --test plug_test --test plugin_buffers canvas_` |
+| ORB-36 · Place plugin buffers in panes, splits and popups in real tmux | `cargo test --locked --test plugin_placement` |
 | Standalone daemon and terminal handoff with per-client drafts | `cargo test --locked --test terminal_switch` |
 | ORB-05 · Native keybindings, host confirmation, thread tabs and per-client pane return | `cargo test --locked --test tmux_roundtrip` |
 | ORB-06 · Remote placement, dashboard summaries and offline recovery | `cargo test --locked --test host_tree` |

@@ -50,6 +50,8 @@ For coding-agent assignments, use the [parallel task queue](../superpowers/plans
 - [x] **[ORB-19](../superpowers/plans/2026-12-03-parallel-agent-tasks.md#orb-19) · Implement Plug, the built-in Lua plugin manager**
   Use Codex effort `ultra`. Let an author publish an unchanged personal Lua command in a Git repository. A second user adds one line to `init.lua`, reviews the revision in `:Plug` and runs `:Waiting` without restarting Orbmux. Verify that a second machine can restore the same versions and a broken update preserves the working setup. [Design](../superpowers/specs/2026-12-14-plugin-manager-design.md) · [Implementation plan](../superpowers/plans/2026-12-14-plugin-manager.md)
 
+The [programmable Orbmux roadmap](programmable-orbmux.md) covers ORB-20 through ORB-24, from thread navigation in Lua to a two-agent preview. The [ORB-25 experiments](../decisions/plugin-authoring.md) led to the [ORB-26 status line](../plugins.md#show-counts-while-reading) and the [ORB-27 through ORB-29 author tools](programmable-orbmux.md#next-milestone). Each brief includes a maximum-effort recommendation.
+
 ## Task review
 
 - [ ] **ORB-14 · Accept a submitted task result**
