@@ -1,0 +1,32 @@
+{
+  "width": 50,
+  "query": "v1.2",
+  "threads": [
+    {
+      "execution_host": "laptop",
+      "thread_id": "review",
+      "thread_name": "Review v1X2",
+      "status": "working"
+    },
+    {
+      "execution_host": "devbox",
+      "thread_id": "review",
+      "thread_name": "Review v1.2",
+      "session_name": "Release",
+      "workspace_name": "Studio",
+      "status": "waiting_for_you",
+      "pending_request": "approval"
+    },
+    {
+      "execution_host": "laptop",
+      "thread_id": "build",
+      "status": "working"
+    },
+    {
+      "execution_host": "builder",
+      "thread_id": "deploy",
+      "status": "working",
+      "online": false
+    }
+  ]
+}
