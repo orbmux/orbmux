@@ -3,6 +3,7 @@ mod api;
 mod catalog;
 mod config;
 mod daemon;
+mod editor;
 mod hosts;
 use orbmux_core as model;
 mod plugins {
