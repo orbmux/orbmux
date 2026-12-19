@@ -50,6 +50,7 @@ fn board_reflows_and_refreshes_without_editing_or_answering_the_request() {
         assert!(narrow.contains(label), "missing {label} in\n{narrow}");
     }
     tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "24"]);
+    tm.shows_row(&pane, "Review 0 Finished 0");
     orb.run(&[
         "park",
         "Check documentation",
@@ -60,6 +61,14 @@ fn board_reflows_and_refreshes_without_editing_or_answering_the_request() {
     ]);
     tm.shows_row(&pane, "Interrupted 0 Parked 1");
     tm.shows_row(&pane, "2 online");
+    let wide = tm.capture(&pane);
+    assert!(
+        tmux::table_text(&wide)
+            .lines()
+            .any(|line| line.contains("Waiting 1") && line.contains("Working 0")),
+        "{wide}"
+    );
+
     tm.keys(&pane, &["i", "x"]);
     tm.shows(&pane, "Read-only buffer");
     tm.keys(&pane, &["0"]);
@@ -68,16 +77,7 @@ fn board_reflows_and_refreshes_without_editing_or_answering_the_request() {
     tm.shows(&pane, "Read-only buffer");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "read only");
-    let wide = tmux::table_text(&tm.capture(&pane));
-    assert!(
-        wide.lines()
-            .any(|line| line.contains("Waiting 1") && line.contains("Working 0")),
-        "{wide}"
-    );
-    assert!(
-        wide.contains("Agent board") && !wide.contains("yes"),
-        "{wide}"
-    );
+    assert_eq!(tm.capture(&pane), wide);
     tm.keys(&pane, &["q"]);
     tm.shows(&pane, "Proceed?");
     let after = orb.run(&["status"]);

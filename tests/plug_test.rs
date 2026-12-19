@@ -166,7 +166,7 @@ fn agent_board_reports_online_counts_and_fits_the_available_cells() {
     let home = tempfile::tempdir().unwrap();
     let sample = include_str!("../examples/fixtures/pane.json");
     let fixture: Value = serde_json::from_str(sample).unwrap();
-    let draw = |input, width: &str| {
+    let draw = |input: &Value, width: &str| {
         report(run(
             home.path(),
             &example("board"),
@@ -202,12 +202,55 @@ fn agent_board_reports_online_counts_and_fits_the_available_cells() {
         assert_eq!(waiting["row"] == working["row"], width == "120");
         assert_eq!(waiting["column"] == working["column"], width == "50");
     }
+    let narrow = draw(&json!({"height":8}), "24");
+    assert!(
+        narrow["canvas"]["drawings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|op| op["text"] == "0 online")
+    );
     let tiny = draw(&json!({"height":1}), "1");
     assert_eq!(
         tiny["canvas"]["buffer"],
         json!({"row":1, "column":1, "width":1, "height":1})
     );
     assert_eq!(tiny["canvas"]["drawings"], json!([]));
+}
+
+#[test]
+fn agent_board_counts_each_status_once_in_a_short_split() {
+    let home = tempfile::tempdir().unwrap();
+    let states = [
+        ("waiting_for_you", "Waiting"),
+        ("working", "Working"),
+        ("ready_for_review", "Review"),
+        ("turn_finished", "Finished"),
+        ("failed", "Failed"),
+        ("done", "Done"),
+        ("interrupted", "Interrupted"),
+        ("parked", "Parked"),
+    ];
+    let mut threads = vec![];
+    for (i, (status, _)) in states.iter().enumerate() {
+        for j in 0..=i {
+            threads.push(
+                json!({"execution_host":"test","thread_id":format!("t{i}-{j}"),"status":status}),
+            );
+        }
+    }
+    let result = report(run(
+        home.path(),
+        &example("board"),
+        &json!({"height":6, "width":50, "threads":threads}),
+        &["--command", "AgentBoard"],
+    ));
+    let drawings = result["canvas"]["drawings"].as_array().unwrap();
+    assert!(drawings.iter().any(|op| op["text"] == "36 online"));
+    for (i, (_, label)) in states.iter().enumerate() {
+        let text = format!("{label:<11} {}", i + 1);
+        assert!(drawings.iter().any(|op| op["text"] == text), "{text}");
+    }
 }
 
 #[test]
