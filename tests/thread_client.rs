@@ -1,4 +1,7 @@
 mod common;
+#[allow(dead_code)]
+#[path = "common/hosts.rs"]
+mod hosts;
 #[path = "common/tmux.rs"]
 mod tmux;
 
@@ -249,24 +252,329 @@ fn wait_status(orb: &Orb, key: &str, status: &str) -> Value {
 }
 
 #[test]
+fn next_waiting_uses_dashboard_order_and_skips_hidden_or_offline_hosts_in_clean_mode() {
+    let mut laptop = hosts::orb("laptop", &[]);
+    let mut dev = hosts::orb("devbox", &["laptop"]);
+    hosts::link(&laptop, &dev);
+    dev.start();
+    laptop.start();
+    fs::write(
+        laptop.dir.join("workspaces.json"),
+        r#"{"Focus":["laptop/main"]}"#,
+    )
+    .unwrap();
+    // The local host is discovered first, but the remote row sorts first
+    // within this session. A third request belongs to a different workspace.
+    dev.run(&["say", "Permission scope"]);
+    wait_status(&dev, "devbox/main", "waiting_for_you");
+    let start = |host: &str| {
+        let directory = if host == "devbox" { &dev } else { &laptop }
+            .dir
+            .join("work/callback");
+        fs::create_dir(&directory).unwrap();
+        let row = laptop.run(&[
+            "park",
+            "Permission scope",
+            "--name",
+            "Callback",
+            "--session",
+            "laptop/main",
+            "--host",
+            host,
+            "--directory",
+            directory.to_str().unwrap(),
+        ]);
+        let key = format!("{host}/{}", row["thread_id"].as_str().unwrap());
+        laptop.run(&["--thread", &key, "send"]);
+        wait_status(&laptop, &key, "waiting_for_you");
+        key
+    };
+    let local = start("laptop");
+    let remote = start("devbox");
+    let state = laptop.run(&["--thread", &local, "status"]);
+    let turn = state["active"]["id"].as_str().unwrap();
+    laptop.run(&["--thread", &local, "answer", turn, "-4", "unit"]);
+
+    let tm = Tmux::for_orb(&laptop);
+    let pane = tm.dashboard(&laptop, &["--clean"]);
+    tm.shows(&pane, "Grant these permissions");
+    tm.keys(&pane, &["C-b", "w"]);
+    tm.shows(&pane, "Focus");
+    tm.keys(&pane, &["2"]);
+    tm.shows(&pane, "[0] Callback");
+    tm.keys(&pane, &["Down", "?"]);
+    tm.shows(&pane, ":NextWaiting");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "[0] Callback");
+    tm.keys(&pane, &[":NextW", "Tab"]);
+    tm.shows(&pane, ":NextWaiting");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Question on devbox");
+    assert!(tm.capture(&pane).contains("Callback / main"));
+    tm.keys(&pane, &[":NextWaiting", "Enter"]);
+    tm.shows(&pane, "Permission requested on laptop");
+    tm.keys(&pane, &[":NextWaiting", "Enter"]);
+    tm.shows(&pane, "Question on devbox");
+    assert_eq!(
+        laptop.run(&["--thread", &remote, "status"])["summary"]["pending_request"]["id"],
+        -4
+    );
+    tm.keys(&pane, &["BSpace"]);
+    tm.shows(&pane, "[0] Callback");
+    dev.stop();
+    tm.shows(&pane, "offline");
+    tm.keys(&pane, &[":NextWaiting", "Enter"]);
+    tm.shows(&pane, "Permission requested on laptop");
+    tm.keys(&pane, &[":NextWaiting", "Enter"]);
+    tm.shows(&pane, "No other threads waiting for you");
+    assert!(tm.capture(&pane).contains("Permission requested on laptop"));
+    assert_eq!(
+        laptop.run(&["--thread", &local, "status"])["summary"]["pending_request"]["id"],
+        "allow"
+    );
+}
+
+#[test]
+fn next_waiting_preserves_the_parked_reply_and_scroll_position_of_a_direct_reader() {
+    let orb = scripted_orb();
+    fs::write(orb.dir.join("work/step-ask"), "").unwrap();
+    orb.run(&["say", "Async question"]);
+    wait_status(&orb, "devbox/default", "waiting_for_you");
+    let directory = orb.dir.join("work/other");
+    fs::create_dir(&directory).unwrap();
+    let row = orb.run(&[
+        "park",
+        "Permission scope",
+        "--name",
+        "Other",
+        "--session",
+        "devbox/default",
+        "--directory",
+        directory.to_str().unwrap(),
+    ]);
+    let other = format!("devbox/{}", row["thread_id"].as_str().unwrap());
+    orb.run(&["--thread", &other, "send"]);
+    wait_status(&orb, &other, "waiting_for_you");
+
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "- Integration");
+    tm.keys(
+        &pane,
+        &["i", "unsent: reply", "F5", "PPage", "PPage", "PPage"],
+    );
+    tm.shows(&pane, "Before question 00");
+    tm.keys(&pane, &[":NextWaiting", "Enter"]);
+    tm.shows(&pane, "Other / default");
+    tm.keys(&pane, &[":NextWaiting", "Enter"]);
+    tm.shows(&pane, "Before question 00");
+    assert!(tm.capture(&pane).contains("unsent: reply"));
+    assert_eq!(orb.run(&["status"])["summary"]["status"], "waiting_for_you");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_waiting_stays_on_the_list_when_the_request_resolves_before_open() {
+    use axum::{Json, Router, routing::get};
+    use std::future::ready;
+
+    // Replay real snapshots on either side of resolution. This forces the race
+    // between discovery and the reader fetch without relying on refresh timing.
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["say", "Check fixtures"]);
+    wait_status(&orb, "devbox/default", "waiting_for_you");
+    let panels = orb.run(&["hosts"]);
+    let sessions = orb.run(&["list-sessions"]);
+    fs::write(orb.dir.join("finish"), "").unwrap();
+    let resolved = wait_status(&orb, "devbox/default", "failed");
+    assert!(resolved["summary"]["pending_request"].is_null());
+    orb.stop();
+    let app = Router::new()
+        .route("/sessions", get(move || ready(Json(sessions.clone()))))
+        .route("/hosts", get(move || ready(Json(panels.clone()))))
+        .route("/status", get(move || ready(Json(resolved.clone()))));
+    let listener = tokio::net::TcpListener::bind(hosts::config(&orb)["listen"].as_str().unwrap())
+        .await
+        .unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--clean"]);
+    tm.shows(&pane, "* Waiting for you");
+    tm.keys(&pane, &[":NextWaiting", "Enter"]);
+    tm.shows(&pane, "No threads waiting for you");
+    assert!(tm.capture(&pane).contains("[0] default"));
+}
+
+#[test]
+fn parallax_uses_the_pane_palette_and_resets_before_gaps_and_controls() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    // tmux may set COLORTERM itself when creating each window.
+    let open = |style, mode| {
+        tm.run(&["set", "-gw", "window-style", style]);
+        let pane = tm.run(&[
+            "new-window",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "env",
+            "-u",
+            "NO_COLOR",
+            "-u",
+            "COLORTERM",
+            "-u",
+            "COLORFGBG",
+            mode,
+            env!("CARGO_BIN_EXE_orbmux"),
+            "-c",
+            orb.config.to_str().unwrap(),
+            "--thread",
+            "devbox/default",
+            "dashboard",
+        ]);
+        tm.shows(&pane, "Write a prompt");
+        tm.run(&["capture-pane", "-ep", "-t", &pane])
+    };
+    let dark = "fg=#e0e0e0,bg=#181818";
+    let light = "fg=#181818,bg=#e0e0e0";
+    let rgb = open(dark, "COLORTERM=truecolor");
+    let mark = rgb
+        .lines()
+        .find(|line| line.contains("38;2;60;60;60"))
+        .unwrap();
+    assert!(
+        !mark.contains("48;") && mark.ends_with("\x1b[39m"),
+        "{mark:?}"
+    );
+    assert!(rgb.contains("48;2;40;40;40"));
+    assert!(open(light, "COLORTERM=truecolor").contains("38;2;188;188;188"));
+    assert!(open("fg=#181818,bg=#e0e0e0,reverse", "COLORTERM=truecolor").contains("38;2;60;60;60"));
+    assert!(open(light, "TERM=tmux-256color").contains("38;5;250"));
+    for frame in [
+        open("default", "COLORTERM=truecolor"),
+        open(dark, "TERM=vt100"),
+    ] {
+        assert!(
+            frame
+                .lines()
+                .any(|line| line.contains("⣿⣿") && line.contains("\x1b[2m"))
+        );
+    }
+    assert!(!open(dark, "NO_COLOR=1").contains('⣿'));
+    assert!(!open(dark, "TERM=dumb").contains('⣿'));
+}
+
+#[test]
+fn parallax_disappears_on_disconnect_archive_and_first_prompt_park() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    tm.run(&["set-environment", "-gu", "NO_COLOR"]);
+    let args = ["--clean", "--thread", "devbox/default"];
+    let pane = tm.dashboard(&orb, &args);
+    tm.shows(&pane, "⣿⣿");
+    orb.stop();
+    tm.shows(&pane, "Disconnected");
+    assert!(!tm.capture(&pane).contains('⣿'));
+    orb.start();
+    tm.shows(&pane, "⣿⣿");
+    orb.run(&["archive-thread"]);
+    tm.shows(&pane, "[Archived]");
+    assert!(!tm.capture(&pane).contains('⣿'));
+    orb.run(&["restore-thread"]);
+    tm.shows(&pane, "⣿⣿");
+    tm.keys(&pane, &["i", "private draft", "F5"]);
+    tm.shows(&pane, "Saved draft");
+    assert!(!tm.capture(&pane).contains('⣿'));
+    let reopened = tm.dashboard(&orb, &args);
+    tm.shows(&reopened, "private draft");
+    assert!(!tm.capture(&reopened).contains('⣿'));
+    let snapshot = orb.run(&["status"]);
+    assert_eq!(snapshot["draft"], "private draft");
+    assert!(!snapshot.to_string().contains(|c| ('⠁'..='⣿').contains(&c)));
+    assert!(!orb.dir.join("launches").exists());
+}
+
+#[test]
+fn parallax_rechecks_the_draft_and_snapshot_after_editors_and_overlays() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    tm.run(&["set-environment", "-gu", "NO_COLOR"]);
+    set_prompt_editor(&orb, &tm);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    let check = |text, visible| {
+        tm.shows(&pane, text);
+        let frame = tm.capture(&pane);
+        assert_eq!(
+            frame.contains(|c| ('⠁'..='⣿').contains(&c)),
+            visible,
+            "{frame}"
+        );
+    };
+    check("Write a prompt", true);
+    for (keys, title) in [
+        ("?", "Keyboard shortcuts"),
+        ("a", "g set goal"),
+        ("F2", "Choose provider"),
+        (":ThreadN", ":ThreadN"),
+        ("/", "Change this thread"),
+    ] {
+        tm.keys(&pane, &[keys]);
+        check(title, false);
+        tm.keys(&pane, &["Escape"]);
+        check("⣿⣿", true);
+    }
+
+    tm.keys(&pane, &["i", "F3"]);
+    check("NORMAL", false);
+    tm.keys(&pane, &["F3"]);
+    check("F3 Vim", true);
+    tm.keys(&pane, &["C-g"]);
+    check("Editor buffer", false);
+    tm.keys(&pane, &["new text", "Enter"]);
+    check("› new text", false);
+    tm.keys(&pane, &["C-u"]);
+    check("⣿⣿", true);
+    assert!(orb.run(&["status"])["draft"].is_null());
+    assert!(!orb.dir.join("launches").exists());
+    tm.keys(&pane, &["Escape"]);
+    check("Write a prompt", true);
+    tm.keys(&pane, &["F2"]);
+    check("Choose provider", false);
+    orb.run(&["say", "From another client"]);
+    wait_status(&orb, "devbox/default", "waiting_for_you");
+    tm.keys(&pane, &["Escape"]);
+    check("From another client", false);
+    check("Proceed?", false);
+    fs::write(orb.dir.join("finish"), "").unwrap();
+}
+
+#[test]
 fn cd_in_the_new_thread_composer_opens_an_empty_thread_before_the_first_prompt() {
     let mut orb = Orb::new();
     let project = orb.dir.join("work/project");
     fs::create_dir(&project).unwrap();
     orb.start();
     let tm = Tmux::for_orb(&orb);
+    tm.run(&["set-environment", "-gu", "NO_COLOR"]);
     let pane = tm.dashboard(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.shows(&pane, "/cd <path>");
+    assert!(tm.capture(&pane).contains("⣿⣿"));
     tm.type_text(&pane, "/cd missing");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "cannot open thread directory");
+    assert!(!tm.capture(&pane).contains('⣿'));
     assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
     tm.keys(&pane, &["C-u"]);
     tm.type_text(&pane, "/cd project");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, project.to_str().unwrap());
+    assert!(tm.capture(&pane).contains("⣿⣿"));
     let key = thread_key(&orb, "New thread");
     let saved = orb.run(&["--thread", &key, "status"]);
     assert_eq!(saved["context"]["directory"], json!(project));
@@ -275,6 +583,8 @@ fn cd_in_the_new_thread_composer_opens_an_empty_thread_before_the_first_prompt()
     tm.type_text(&pane, "Open command session");
     tm.keys(&pane, &["Enter"]);
     wait_status(&orb, &key, "turn_finished");
+    tm.shows(&pane, "Turn finished");
+    assert!(!tm.capture(&pane).contains('⣿'));
     let launch: Value =
         serde_json::from_slice(&fs::read(orb.dir.join("launches")).unwrap()).unwrap();
     assert_eq!(launch, json!([key, "Open command session", project]));
@@ -1220,6 +1530,107 @@ fn enter_opens_a_follow_up_after_a_plain_agent_message() {
     assert_eq!(after["turns"].as_array().unwrap().len(), 2);
     assert_eq!(after["turns"][1]["input"]["text"], "Retry and recover");
     assert_eq!(after["turns"][1]["reply"], "First recovered");
+}
+
+#[test]
+fn native_editor_reply_keeps_undo_until_ctrl_g_changes_the_draft() {
+    let orb = scripted_orb();
+    orb.run(&["say", "Message snapshots"]);
+    let key = "devbox/default";
+    wait_status(&orb, key, "turn_finished");
+    let tm = Tmux::for_orb(&orb);
+    set_prompt_editor(&orb, &tm);
+    let pane = tm.dashboard(&orb, &["--clean", "--thread", key]);
+    tm.shows(&pane, "One more.");
+    tm.keys(&pane, &["i", "xRetry and", "F3"]);
+    tm.shows(&pane, "NORMAL");
+    tm.shows(&pane, "F3 return");
+    tm.keys(&pane, &["0", "x", "F3"]);
+    tm.shows(&pane, "Enter send");
+    tm.shows(&pane, "F3 Vim");
+    tm.shows(&pane, "› Retry and");
+
+    tm.keys(&pane, &["C-g"]);
+    tm.shows(&pane, "Editor buffer");
+    tm.shows(&pane, "One more.");
+    tm.shows(&pane, "Retry and");
+    tm.keys(&pane, &["abort", "Enter"]);
+    tm.shows(&pane, "› Retry and");
+    tm.keys(&pane, &["F3", "u"]);
+    tm.shows(&pane, "xRetry and");
+    tm.keys(&pane, &["C-r", "F3"]);
+    tm.shows(&pane, "› Retry and");
+
+    tm.keys(&pane, &["C-g"]);
+    tm.shows(&pane, "Editor buffer");
+    tm.keys(&pane, &[" recover", "Enter"]);
+    tm.shows(&pane, "› Retry and recover");
+    tm.keys(&pane, &["F3"]);
+    tm.shows(&pane, "NORMAL");
+    tm.keys(&pane, &["u", "F3"]);
+    tm.shows(&pane, "Enter send");
+    tm.shows(&pane, "› Retry and recover");
+    assert_eq!(orb.run(&["status"])["turns"].as_array().unwrap().len(), 1);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "recovered");
+    let done = wait_status(&orb, key, "turn_finished");
+    assert_eq!(done["turns"].as_array().unwrap().len(), 2);
+    assert_eq!(done["turns"][1]["input"]["text"], "Retry and recover");
+}
+
+#[test]
+fn native_editor_answer_stays_unsent_and_bound_to_its_question_across_refresh() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    set_prompt_editor(&orb, &tm);
+    let pane = tm.dashboard(&orb, &["--clean", "--thread", "devbox/default"]);
+    orb.run(&["say", "Overlapping questions"]);
+    tm.shows(&pane, "Question 2/2");
+    tm.shows(&pane, "Which plugin workflow?");
+    let turn = orb.run(&["status"])["active"]["id"].clone();
+    assert!(turn.is_string());
+    tm.keys(&pane, &["i", "Use", "F3"]);
+    tm.shows(&pane, "NORMAL");
+    tm.keys(&pane, &["A", "Enter", "lazy.nvim"]);
+    tm.shows(&pane, "INSERT");
+    tm.shows(&pane, "lazy.nvim");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "NORMAL");
+    tm.keys(&pane, &["Escape"]);
+    fs::write(orb.dir.join("work/step-permissions"), "").unwrap();
+    // The editor covers the transcript. Wait for the new question before leaving it.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while orb.run(&["status"])["summary"]["pending_request"]["text"] != "Which permissions?" {
+        assert!(Instant::now() < deadline, "third question did not arrive");
+        sleep(Duration::from_millis(25));
+    }
+    tm.shows(&pane, "NORMAL");
+    tm.shows(&pane, "Which plugin workflow?");
+    tm.keys(&pane, &["Enter", "F2", "C-g", "F3"]);
+    tm.shows(&pane, "Question 2/3");
+    tm.shows(&pane, "Enter send");
+    tm.shows(&pane, "› Use");
+    tm.shows(&pane, "lazy.nvim");
+    let state = orb.run(&["status"]);
+    assert_eq!(state["active"]["id"], turn);
+    let requests = state["turns"][0]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|r| r["state"] == "open"));
+
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Question 2/2");
+    let state = orb.run(&["status"]);
+    let requests = &state["turns"][0]["requests"];
+    assert_eq!(requests[0]["state"], "open");
+    assert_eq!(requests[1]["state"], "resolved");
+    assert_eq!(requests[2]["state"], "open");
+    let calls = fs::read_to_string(orb.dir.join("work/calls")).unwrap();
+    assert_eq!(
+        calls
+            .matches("> Which plugin workflow?\n\nUse\nlazy.nvim\n")
+            .count(),
+        1
+    );
 }
 
 #[test]

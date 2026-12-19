@@ -11,9 +11,11 @@ use clap::builder::styling::{Ansi256Color, AnsiColor, Style};
 use dashboard::Panel;
 use layout::Theme;
 use model::lifecycle::{PendingRequest, Readings, RequestId, RequestKind, Status, ThreadSummary};
-use thread::{Anchor, Entry, ThreadView};
+use thread::{Anchor, Entry};
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
+
+type ThreadView = thread::ThreadView<String>;
 
 fn callback(status: Status) -> ThreadSummary {
     ThreadSummary {
@@ -616,6 +618,40 @@ fn failure_and_interruption_keep_the_partial_reply_and_outcome_in_order() {
             text.find("Partial reply…").unwrap() < text.find(reason).unwrap(),
             "{text}"
         );
+    }
+}
+
+#[test]
+fn first_prompt_padding_preserves_layout_and_stays_out_of_cached_history() {
+    let mut summary = callback(Status::Parked);
+    summary.activity = None;
+    summary.activity_at = None;
+    summary.readings = Readings::default();
+    let mut view = ThreadView::default();
+    view.first_prompt = true;
+    for draft in [None, Some(String::new())] {
+        view.draft = draft;
+        let render =
+            |previous| view.render_cached(&summary, &[], (80, 24), color_theme(), &[], previous);
+        let plain = render(None);
+        let mut decorated = render(None);
+        decorated.paint_padding(80, |lines, width| {
+            assert_eq!(width, 76);
+            assert!(lines.iter().all(String::is_empty));
+            lines.fill("⣿".into());
+        });
+        assert_eq!(decorated.cursor, plain.cursor);
+        assert_eq!(decorated.page_rows, plain.page_rows);
+        assert_eq!(decorated.at_bottom(), plain.at_bottom());
+        assert!(matches!(decorated.anchor, Anchor::Latest));
+        for (i, row) in decorated.lines.iter().enumerate() {
+            if (5..20).contains(&i) {
+                assert_eq!(row, "  ⣿");
+            } else {
+                assert_eq!(row, &plain.lines[i]);
+            }
+        }
+        assert_eq!(render(Some(decorated)).lines, plain.lines);
     }
 }
 

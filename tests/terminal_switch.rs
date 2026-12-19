@@ -11,6 +11,136 @@ use native::Rig;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
+fn parallax_matches_the_standalone_preview_and_yields_even_to_whitespace() {
+    let mut orb = Orb::new();
+    orb.start();
+    let rig = Rig::start(&orb);
+    let tm = &rig.terminals;
+    let pane = tm.run(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "env",
+        "-u",
+        "TMUX",
+        "-u",
+        "TMUX_PANE",
+        "-u",
+        "NO_COLOR",
+        "TERM=xterm-256color",
+        env!("CARGO_BIN_EXE_orbmux"),
+        "-c",
+        orb.config.to_str().unwrap(),
+    ]);
+    tm.run(&["resize-window", "-t", &pane, "-x", "80", "-y", "24"]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &[":ThreadNew", "Enter"]);
+    tm.shows(&pane, "New thread / default");
+    let capture = || tm.run(&["capture-pane", "-p", "-t", &pane]);
+    let first = capture();
+    let preview = [
+        "           ⢀⣀⣤⣤⣴⣦⣤⣤⣀⡀",
+        "        ⢀⣠⣾⣿⣿⣿⡿⠿⠛⠛⠛⠉⠉⠁",
+        "       ⣠⣾⣿⡿⠛⠉⣀⣤⣴⣶⣾⣿⣿⣿⣿⣿⣿⣿⣿⠷⠖⠂",
+        "      ⢰⡿⠛⢁⣤⣶⣿⣿⠿⠛⠛⠉⠉⠉⠉⠉⠙⠛⠉ ⣀⣤⡶",
+        "      ⠋⣠⣴⣿⣿⠟⠉ ⣠⣶⣶⣄     ⢠⣾⣿⣿⠏",
+        "     ⢀⣼⣿⣿⠟⠁  ⢸⣿⣿⣿⣿⡇  ⢀⣴⣿⣿⡟⠁",
+        "    ⣰⣿⣿⡿⠃     ⠙⠿⠿⠋ ⣀⣴⣿⣿⠟⠋⣠",
+        "   ⠾⠛⠉ ⣀⣤⣄⣀⣀⣀⣀⣀⣤⣤⣶⣿⣿⠿⠛⢁⣤⣾⠇",
+        "   ⠠⠴⢶⣿⣿⣿⣿⣿⣿⣿⣿⡿⠿⠟⠛⠉⣀⣤⣾⣿⡿⠋",
+        "          ⢀⣀⣀⣤⣤⣤⣶⣾⣿⣿⣿⡿⠋⠁",
+        "           ⠈⠉⠛⠛⠻⠟⠛⠛⠉⠁",
+    ];
+    for (i, row) in preview.iter().enumerate() {
+        assert_eq!(
+            first.lines().nth(6 + i).unwrap(),
+            format!("{:24}{row}", ""),
+            "{first}"
+        );
+    }
+    let cursor = || tm.run(&["display", "-p", "-t", &pane, "#{cursor_x},#{cursor_y}"]);
+    let original_cursor = cursor();
+    for text in [" ", "\x1b[200~\n\x1b[201~", "\x1b[200~one\ntwo\x1b[201~"] {
+        tm.run(&["send-keys", "-t", &pane, "-l", text]);
+        native::until(capture, |frame| {
+            !frame.contains(|c| ('⠁'..='⣿').contains(&c))
+        });
+        tm.keys(&pane, &["C-u"]);
+        native::until(capture, |frame| *frame == first);
+        assert_eq!(cursor(), original_cursor);
+    }
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
+    assert!(!orb.dir.join("launches").exists());
+}
+
+#[test]
+fn parallax_stays_with_its_pane_across_resize_zoom_and_handoff() {
+    let mut orb = Orb::new();
+    orb.start();
+    let rig = Rig::start(&orb);
+    rig.terminals.run(&["set-environment", "-gu", "NO_COLOR"]);
+    rig.install();
+    let client = rig.attach("plain");
+    let source = client.where_am_i();
+    let resize = |width| {
+        rig.terminals
+            .run(&["resize-window", "-t", &client.pane, "-x", width, "-y", "44"]);
+    };
+    let capture = || {
+        rig.terminals
+            .run(&["capture-pane", "-p", "-t", &client.pane])
+    };
+    let dots = |line: &str| line.contains(|c| ('⠁'..='⣿').contains(&c));
+    resize("120");
+    client.keys(&["C-b", "a"]);
+    client.shows("Enter open");
+    client.keys(&["Enter"]);
+    client.shows("Write a prompt");
+    client.shows("⣿⣿");
+    client.keys(&["C-b", "%"]);
+    client.shows("▶ Pane 2");
+    client.keys(&["C-b", "c"]);
+    client.shows("New thread / default");
+    let both = capture();
+    assert!(
+        both.lines().any(|line| line
+            .split_once('│')
+            .is_some_and(|(l, r)| dots(l) && dots(r))),
+        "{both}"
+    );
+    client.text("right draft");
+    client.shows("› right draft");
+    let split = capture();
+    assert!(dots(&split));
+    for row in split.lines().filter(|row| dots(row)) {
+        let (left, right) = row.split_once('│').unwrap();
+        assert_eq!(left.chars().count(), 60);
+        assert!(!dots(right));
+    }
+    resize("58");
+    native::until(capture, |frame| {
+        !dots(frame) && frame.contains("right draft")
+    });
+    client.keys(&["C-b", "Left", "C-b", "z"]);
+    client.shows("▶ Pane 1 · zoom");
+    client.shows("⣿⣿");
+    client.keys(&["C-b", "a"]);
+    client.at(&source);
+    resize("120");
+    client.keys(&["C-b", "a"]);
+    client.shows("▶ Pane 1 · zoom");
+    client.shows("⣿⣿");
+    client.keys(&["C-b", "x"]);
+    client.shows("Close pane?");
+    assert!(!dots(&capture()));
+    client.keys(&["n", "C-b", "z"]);
+    client.shows("› right draft");
+    client.shows("⣿⣿");
+    assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
+}
+
+#[test]
 fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
     let mut orb = Orb::new();
     orb.start();
@@ -577,6 +707,66 @@ fn prompt_uses_tmux_editor_when_attaching_client_has_none() {
     ]);
     client.keys(&["Enter", "i", "C-g"]);
     client.shows("› tmux-edit");
+}
+
+#[test]
+fn native_reply_selection_and_undo_survive_split_resize_zoom_and_tmux_handoff() {
+    let mut orb = Orb::new();
+    orb.start();
+    let rig = Rig::start(&orb);
+    rig.server.run(&["set", "-g", "prefix", "C-a"]);
+    rig.install();
+    let client = rig.attach("plain");
+    let source = client.where_am_i();
+    client.keys(&["C-a", "a"]);
+    client.shows("Enter open");
+    client.keys(&["Enter", "i"]);
+    client.text("keep old");
+    client.shows("› keep old");
+    client.keys(&["F3"]);
+    client.shows("NORMAL");
+    client.keys(&["A", "Enter"]);
+    client.text("界xnew");
+    client.shows("界xnew");
+    client.keys(&["Escape"]);
+    client.shows("NORMAL");
+    // Select from the first letter of "old" through the x after the wide character.
+    client.keys(&["gg", "0", "w", "v", "j", "0", "l"]);
+    client.shows("VISUAL");
+    client.keys(&["C-a", "%"]);
+    client.shows("▶ Pane 2");
+    client.keys(&["Enter", "i"]);
+    client.text("other draft");
+    client.shows("› other draft");
+    client.keys(&["C-a", "Left"]);
+    client.shows("▶ Pane 1");
+    let resize = |width| {
+        rig.terminals
+            .run(&["resize-window", "-t", &client.pane, "-x", width]);
+    };
+    resize("42");
+    client.shows("small terminal");
+    client.shows("VISUAL");
+    resize("50");
+    client.shows("› other draft");
+    client.keys(&["C-a", "z"]);
+    client.shows("▶ Pane 1 · zoom");
+    client.keys(&["C-a", "a"]);
+    client.at(&source);
+    client.keys(&["C-a", "a"]);
+    client.shows("▶ Pane 1 · zoom");
+    client.shows("VISUAL");
+
+    client.keys(&["d"]);
+    client.shows("keep new");
+    client.keys(&["u"]);
+    client.shows("界xnew");
+    client.keys(&["u", "G", "A", "!"]);
+    client.shows("keep old!");
+    client.keys(&["F3", "C-a", "z"]);
+    client.shows("› keep old!");
+    client.shows("› other draft");
+    assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
 }
 
 #[test]
