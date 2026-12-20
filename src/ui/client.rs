@@ -48,6 +48,7 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 const REFRESH: Duration = Duration::from_millis(500);
+const LAST_SESSION: &str = "last-session.json";
 pub(super) type Frame = (Vec<String>, Option<(usize, usize)>);
 
 enum Input<'a> {
@@ -858,6 +859,8 @@ struct Dashboard {
     hosts: Vec<HostInfo>,
     selected: String,
     current_thread: String,
+    // The last session entered in this pane, independent of picker highlights.
+    last_session: Option<String>,
     list_mode: ListMode,
     archived_threads: bool,
     sessions: Sessions,
@@ -904,6 +907,7 @@ impl Dashboard {
             hosts: vec![],
             selected: String::new(),
             current_thread: String::new(),
+            last_session: None,
             list_mode: ListMode::Active,
             archived_threads: false,
             sessions: Sessions::default(),
@@ -924,6 +928,7 @@ impl Dashboard {
         app.starting_directory = self.starting_directory.clone();
         app.workspace = self.workspace.clone();
         app.selected = self.selected.clone();
+        app.last_session.clone_from(&self.last_session);
         if let Screen::Thread(reader) = &self.screen {
             app.sessions.selected = session_key(&reader.data.summary);
             app.list_mode = ListMode::Members;
@@ -1022,6 +1027,32 @@ impl Dashboard {
             | Screen::Workspaces(_)
             | Screen::CreateSession(_)
             | Screen::Delete(_) => {}
+        }
+        Ok(())
+    }
+
+    async fn initial_list(&mut self, api: &Api<'_>, config: &Config) -> Result<()> {
+        let list = refresh::List::load(api).await?;
+        // Check the saved address against the same snapshot used for the first frame.
+        if let Ok(bytes) = std::fs::read(config.directory.join(LAST_SESSION))
+            && let Ok(key) = serde_json::from_slice::<String>(&bytes)
+            && let Some(session) = list
+                .records
+                .get(&key)
+                .or_else(|| list.local.iter().find(|s| s.key() == key))
+            && !session.archived
+            && session.deletion_pending.is_none()
+        {
+            self.sessions.selected = key;
+            self.list_mode = ListMode::Members;
+        }
+        self.apply_list(config, self.list_mode, list)
+    }
+
+    fn save_last_session(&self, config: &Config) -> Result<()> {
+        if let Some(key) = &self.last_session {
+            let lock = config.lock_navigation()?;
+            crate::store::write_snapshot(&config.directory.join(LAST_SESSION), &lock, key)?;
         }
         Ok(())
     }
@@ -1206,6 +1237,7 @@ impl Dashboard {
         self.remember_reader();
         self.selected.clone_from(&key);
         self.current_thread.clone_from(&key);
+        self.last_session = Some(session_key(&data.summary));
         let (mut view, answer_to) = self.reader_views.remove(&key).unwrap_or_default();
         data.focus_question(answer_to.as_ref());
         if data.summary.pending_request.is_some() {
@@ -1245,6 +1277,7 @@ impl Dashboard {
     async fn open_session(&mut self, api: &Api<'_>, config: &Config) -> Result<()> {
         self.refresh_list(api, config, ListMode::Members).await?;
         self.list_mode = ListMode::Members;
+        self.last_session = Some(self.sessions.selected.clone());
         self.scroll = 0;
         self.sessions.archived = self
             .sessions
@@ -1965,6 +1998,7 @@ impl Dashboard {
             Projects::add(config, &draft.session, project)?;
         }
         self.sessions.selected.clone_from(&draft.session);
+        self.last_session = Some(draft.session.clone());
         self.sessions.archived = false;
         self.list_mode = ListMode::Members;
         self.screen = Screen::List;
@@ -1997,6 +2031,7 @@ impl Dashboard {
             _ => None,
         };
         self.remember_reader();
+        self.last_session = Some(session.clone());
         self.screen = Screen::New {
             session,
             name,
@@ -2671,6 +2706,7 @@ pub async fn run_view(
         native_reader,
         handoff.is_some(),
     );
+    let dashboard = thread.is_none();
     if let Some(key) = thread {
         app.open(api, key).await?;
         if plugins.configured() {
@@ -2687,7 +2723,7 @@ pub async fn run_view(
             app.notice = format!("Could not enter {} · {error}", path.display());
         }
     } else {
-        app.refresh(api, config).await?;
+        app.initial_list(api, config).await?;
     }
     let mut theme = terminal::theme(&app.settings);
     let standalone = handoff.is_none() && std::env::var_os("TMUX").is_none();
@@ -2698,7 +2734,7 @@ pub async fn run_view(
     let mut deferred = None;
     let mut terminal = Terminal::open()?;
     let mut next = Instant::now() + REFRESH;
-    loop {
+    let exit = loop {
         // Consume an already queued chord without flashing the list or waiting for more input.
         if matches!(reader_prefix, ReaderPrefix::Pending) && !event::poll(Duration::ZERO)? {
             reader_prefix.show_list(panes.active(), api, config).await;
@@ -2829,7 +2865,7 @@ pub async fn run_view(
                             if let Some(origin) = handoff.as_deref_mut().or(last_tmux.as_mut()) {
                                 drop(terminal);
                                 match origin.visit_tmux() {
-                                    Ok(None) => return Ok(Exit::Detached),
+                                    Ok(None) => break Exit::Detached,
                                     Ok(Some(next_origin)) => {
                                         *origin = next_origin;
                                         for pane in &mut panes.items {
@@ -2930,12 +2966,18 @@ pub async fn run_view(
                     continue;
                 }
                 match app.key(api, config, key, h).await {
-                    Ok(true) if app.can_quit => return Ok(Exit::Close),
+                    Ok(true) if app.can_quit => break Exit::Close,
                     Ok(_) => {}
                     Err(e) => app.notice = format!("{e:#}"),
                 }
             }
             _ => {}
         }
+    };
+    // Only a finished dashboard supplies a default for the next client. A live
+    // tmux handoff keeps all panes in memory, and direct readers are independent.
+    if dashboard {
+        let _ = panes.active().save_last_session(config);
     }
+    Ok(exit)
 }
