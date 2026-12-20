@@ -141,6 +141,47 @@ fn parallax_stays_with_its_pane_across_resize_zoom_and_handoff() {
 }
 
 #[test]
+fn reattaching_after_tmux_detach_opens_only_the_last_orbmux_session() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["create-session", "devbox/project", "Project"]);
+    for name in ["Alpha", "Beta"] {
+        orb.run(&["park", name, "--session", "devbox/project", "--name", name]);
+    }
+
+    let rig = Rig::start(&orb);
+    rig.install();
+    let client = rig.attach("plain");
+    let source = client.where_am_i();
+    client.keys(&["C-b", "a"]);
+    client.shows("[2] Beta");
+    client.keys(&["2"]);
+    client.shows("[Project]  Beta*");
+    client.keys(&["C-b", "a"]);
+    client.at(&source);
+    client.keys(&["C-b", "d"]);
+    native::until(
+        || rig.terminals.run(&["list-panes", "-a", "-F", "#{pane_id}"]),
+        |panes| !panes.lines().any(|id| id == client.pane),
+    );
+
+    orb.run(&["rename-session", "devbox/project", "Renamed"]);
+    let next = rig.attach("plain");
+    next.keys(&["C-b", "a"]);
+    let frame = next.orbmux_frame();
+    assert!(frame.contains("devbox / Renamed"), "{frame}");
+    assert!(!frame.contains("devbox / default"), "{frame}");
+    assert!(
+        frame.contains("[0] Alpha") && frame.contains("[1] Beta"),
+        "{frame}"
+    );
+    next.keys(&["Escape"]);
+    next.shows("Active sessions");
+    next.keys(&["Escape"]);
+    next.shows("devbox / default");
+}
+
+#[test]
 fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
     let mut orb = Orb::new();
     orb.start();

@@ -1743,6 +1743,74 @@ fn an_answer_in_progress_stays_visible_and_bound_to_its_request_when_another_rea
 }
 
 #[test]
+fn parking_from_the_all_sessions_list_remembers_the_drafts_session() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["create-session", "devbox/project", "Project"]);
+    orb.run(&[
+        "park",
+        "Original task",
+        "--session",
+        "devbox/project",
+        "--name",
+        "Alpha",
+    ]);
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[1] Alpha");
+    tm.keys(&pane, &["Down", "n"]);
+    tm.shows(&pane, "New thread / Project");
+    tm.keys(&pane, &["Beta", "F5"]);
+    tm.shows(&pane, "[2] Beta");
+    tm.close(&pane);
+
+    let pane = tm.dashboard(&orb, &["--clean"]);
+    tm.shows(&pane, "devbox / Project");
+    let frame = tm.capture(&pane);
+    assert!(
+        frame.contains("[1] Beta") && !frame.contains("devbox / default"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn dashboard_reopens_an_empty_session_until_it_is_archived() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "devbox / default");
+    tm.keys(&pane, &["s", "n", "Project", "Enter"]);
+    tm.shows(&pane, "devbox / Project");
+    tm.close(&pane);
+
+    let reader = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&reader, "Write a prompt");
+    tm.close(&reader);
+
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "devbox / Project");
+    let frame = tm.capture(&pane);
+    assert!(
+        frame.contains("No threads") && !frame.contains("devbox / default"),
+        "{frame}"
+    );
+    tm.keys(&pane, &["n"]);
+    tm.shows(&pane, "New thread / Project");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Esc sessions");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["a"]);
+    tm.shows(&pane, "Archived devbox / Project.");
+    tm.close(&pane);
+
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "devbox / default");
+    assert!(!tm.capture(&pane).contains("devbox / Project"));
+}
+
+#[test]
 fn reopening_the_dashboard_shows_background_states_on_their_session_and_host_rows() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
