@@ -1707,6 +1707,7 @@ impl Dashboard {
                 .into(),
             );
             keys.push("Esc to bottom when scrolled up".into());
+            keys.push("o toggle all activity · O toggle nearest group".into());
             if r.data.active_turn_id.is_some() {
                 keys.push("Esc interrupt turn at bottom".into());
             }
@@ -2473,6 +2474,11 @@ impl Dashboard {
                         }
                     }
                     Key::Char('o') => {
+                        if let Some(frame) = &reader.shown {
+                            reader.view.toggle_all_tools(frame);
+                        }
+                    }
+                    Key::Char('O') => {
                         if let Some(i) = reader
                             .shown
                             .as_ref()
