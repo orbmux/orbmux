@@ -20,6 +20,8 @@ Press a bracketed digit to open that row immediately. For example, `s` then `2` 
 
 In a reader, press the prefix by itself to see the current session’s threads with your thread highlighted. Press a displayed digit, or use the arrows and `Enter`, to open a thread. Your unsent reply stays with its thread.
 
+Press `o` in the reader to expand all action groups in the thread, including new ones as they arrive. Press `o` again to collapse them. Use `Shift+O` to toggle a single group, starting from the top of the pane.
+
 To jump to a question or approval, type **`:NextWaiting`** and press Enter in a dashboard list or a reader in navigation mode. From a list, it opens the first waiting thread in this pane’s workspace. From a reader, it continues in dashboard order and wraps once, skipping the current thread. It skips archived threads, archived sessions and offline hosts. If nothing else needs you, the view stays open. The command works with `--clean` and never answers a request.
 
 Run **[`:Commands`](docs/plugins.md#find-a-command)** to search built-in and Lua commands by name or description. Type `wait` to find `:NextWaiting` and, if installed, `:Waiting`. Use ↑/↓ or Ctrl-P/Ctrl-N to select, Enter to run and Esc to go back.

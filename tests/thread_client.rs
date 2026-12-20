@@ -116,6 +116,39 @@ async fn reader_combines_adjacent_deltas_only_within_the_same_turn() {
 }
 
 #[test]
+fn reader_toggles_all_activity_groups_with_o() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["say", "Run both suites"]);
+    wait_status(&orb, "devbox/default", "turn_finished");
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &["--clean", "--thread", "devbox/default"]);
+    tm.shows(&pane, "▸ 2 actions | Ran integration tests");
+    let collapsed = tm.capture(&pane);
+    assert!(collapsed.contains("▸ 2 actions | Ran unit tests"));
+    assert!(!collapsed.contains("Built"));
+
+    tm.keys(&pane, &["o"]);
+    tm.shows(&pane, "Built unit tests");
+    tm.shows(&pane, "Built integration tests");
+    tm.shows(&pane, "o collapse all");
+
+    tm.keys(&pane, &["O"]);
+    tm.shows(&pane, "▸ 2 actions | Ran unit tests");
+    tm.shows(&pane, "Built integration tests");
+    tm.shows(&pane, "o expand all");
+    tm.keys(&pane, &["o"]);
+    tm.shows(&pane, "Built unit tests");
+    tm.shows(&pane, "Built integration tests");
+
+    tm.keys(&pane, &["o"]);
+    tm.shows(&pane, "▸ 2 actions | Ran unit tests");
+    let closed = tm.capture(&pane);
+    assert!(closed.contains("▸ 2 actions | Ran integration tests"));
+    assert!(!closed.contains("Built"));
+}
+
+#[test]
 fn typing_stays_responsive_while_the_periodic_reader_refresh_is_stalled() {
     let mut orb = Orb::new();
     orb.start();

@@ -101,6 +101,13 @@ enum Position {
     Bottom,
 }
 
+/// New activity follows the thread setting unless a group was toggled individually.
+#[derive(Clone, Default, PartialEq)]
+struct ToolExpansion {
+    default_open: bool,
+    exceptions: HashSet<usize>,
+}
+
 /// Keep one view per thread and viewing client. New snapshots can reuse its draft and scroll.
 #[derive(Default)]
 pub struct ThreadView {
@@ -111,14 +118,24 @@ pub struct ThreadView {
     pub reply_key: Option<char>,
     pub question_position: Option<(usize, usize)>,
     position: Position,
-    expanded: HashSet<usize>,
+    expansion: ToolExpansion,
 }
 
 impl ThreadView {
+    /// Expand every group if any are closed, otherwise collapse them all.
+    pub fn toggle_all_tools(&mut self, frame: &ThreadFrame) {
+        if let Some(body) = &frame.transcript
+            && body.has_tools
+        {
+            self.expansion.default_open = body.has_collapsed_tools;
+            self.expansion.exceptions.clear();
+        }
+    }
+
     /// Toggle the run of consecutive tools starting at this transcript entry.
     pub fn toggle_tools(&mut self, first_entry: usize) {
-        if !self.expanded.insert(first_entry) {
-            self.expanded.remove(&first_entry);
+        if !self.expansion.exceptions.insert(first_entry) {
+            self.expansion.exceptions.remove(&first_entry);
         }
     }
 
@@ -181,7 +198,7 @@ impl ThreadView {
             && let Some(body) = previous.and_then(|frame| frame.transcript)
             && body.width == width - 2 * gutter(width)
             && body.theme == theme
-            && body.expanded == self.expanded
+            && body.expansion == self.expansion
             && body.question_position == self.question_position
         {
             return self.viewport(summary, Some(body), width, height, theme, keys);
@@ -317,7 +334,7 @@ impl ThreadView {
         let mut body = Transcript {
             width,
             theme,
-            expanded: self.expanded.clone(),
+            expansion: self.expansion.clone(),
             question_position: self.question_position,
             lines: Vec::new(),
             blocks: Vec::new(),
@@ -325,6 +342,7 @@ impl ThreadView {
             anchor_row: None,
             outcome_row: None,
             has_tools: false,
+            has_collapsed_tools: false,
             parked_draft: false,
         };
         let speaker = s
@@ -378,10 +396,13 @@ impl ThreadView {
                         .iter()
                         .take_while(|e| matches!(e, Entry::Tool { .. }))
                         .count();
+                    let expanded =
+                        self.expansion.default_open != self.expansion.exceptions.contains(&i);
                     body.has_tools = true;
+                    body.has_collapsed_tools |= !expanded;
                     let rows = tools(
                         &entries[i..i + count],
-                        self.expanded.contains(&i),
+                        expanded,
                         width.saturating_sub(2).max(1),
                     );
                     body.lines.extend(
@@ -539,7 +560,11 @@ impl ThreadView {
             hints.push("Enter accept".into());
         }
         if body.has_tools && !writing {
-            hints.push("o activity".into());
+            hints.push(if body.has_collapsed_tools {
+                "o expand all".into()
+            } else {
+                "o collapse all".into()
+            });
         }
         hints.extend_from_slice(keys);
         let mut tail = if s.status == Status::Parked && s.readings == Readings::default() {
@@ -572,7 +597,7 @@ impl ThreadView {
 struct Transcript {
     width: usize,
     theme: Theme,
-    expanded: HashSet<usize>,
+    expansion: ToolExpansion,
     question_position: Option<(usize, usize)>,
     lines: Vec<String>,
     blocks: Vec<Block>,
@@ -580,6 +605,7 @@ struct Transcript {
     anchor_row: Option<usize>,
     outcome_row: Option<usize>,
     has_tools: bool,
+    has_collapsed_tools: bool,
     parked_draft: bool,
 }
 

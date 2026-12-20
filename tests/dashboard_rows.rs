@@ -753,6 +753,36 @@ fn only_consecutive_tools_collapse_and_each_group_expands_independently() {
 }
 
 #[test]
+fn expanding_activity_includes_offscreen_and_incoming_groups() {
+    let summary = callback(Status::Working);
+    let mut entries = vec![tool("Check setup", "Setup complete")];
+    entries.extend(filler(20));
+    entries.push(tool("Run tests", "Tests passed"));
+    let mut view = ThreadView::default();
+    let render =
+        |v: &ThreadView, log: &[Entry]| v.render(&summary, log, 80, 18, Theme::default(), &[]);
+    let frame = render(&view, &entries);
+    assert!(!frame.lines.join("\n").contains("Check setup"));
+    view.toggle_all_tools(&frame);
+    entries.extend([agent("One more check"), tool("Lint", "No warnings")]);
+    let tail = render(&view, &entries);
+    assert!(tail.at_bottom());
+    let text = tail.lines.join("\n");
+    assert!(text.contains("Tests passed") && text.contains("No warnings"));
+
+    view.scroll_by(&tail, -100);
+    let top = render(&view, &entries);
+    assert!(top.lines.join("\n").contains("Setup complete"));
+    view.toggle_all_tools(&top);
+    let closed = render(&view, &entries);
+    assert!(!closed.at_bottom());
+    assert!(!closed.lines.join("\n").contains("Setup complete"));
+    view.scroll_to_bottom();
+    let text = render(&view, &entries).lines.join("\n");
+    assert!(!text.contains("Tests passed") && !text.contains("No warnings"));
+}
+
+#[test]
 fn scrolled_transcript_stays_put_while_a_stream_grows_then_resumes_following() {
     let summary = callback(Status::Working);
     let mut entries = filler(40);
