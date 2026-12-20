@@ -123,11 +123,9 @@ When Codex asks a question, the dashboard shows **Waiting for you** and a previe
 
 Press `Enter` or `i` to start typing, then `Enter` to send. Your draft stays with the selected question even if another arrives. Suggested answers are shown as text. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
 
-**Press `F3` while writing a prompt, reply or answer** to edit it with Vim keys in the same pane. The built-in editor opens in Normal mode at the end of the draft. Try `gg` to move to the first line, `0` to reach its start and `cw` to change the first word. Press `Esc` to return to Normal. You can also use `i` to insert, `v` to select, `u` to undo and `Ctrl+R` to redo.
+**Press `Ctrl+G` to edit a prompt, reply or answer in `$EDITOR`.** It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux, then press `Enter` to send or `F5` to park it.
 
-In the editor, `Enter` adds a newline in Insert mode or moves down in Normal mode. `Esc` stays in the editor even while an agent is running. **Press `F3` again to review the draft, then `Enter` to send.** Use `F5` to park it directly. Return with `F3` before using `F2` or `Ctrl+G`. Changing the text outside the built-in editor starts a fresh undo history.
-
-Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
+Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
 
 Orbmux takes the prefix, new-window shortcut, current-window style and active-pane border style from the tmux session where you switch. Set `@orbmux-key` to remap the switch, `@orbmux-new-window-key` for new threads, `@orbmux-workspace-key` for workspaces, and `@orbmux-reply-key` for replies. Set options before TPM loads. For example, prefix `C-a` and switch key `F2` give you `Ctrl+a F2` in both views. Press `?` in Orbmux for the active keys. Set `@orbmux-view` to `shell` for an Orbmux command shell on the terminal.
 
@@ -184,7 +182,7 @@ Run `cargo test --locked` for the automated checks. Each feature also has a focu
 | ORB-30 · Move through multiline Unicode text and reverse edits in memory | `cargo test --locked --bin orbmux editor::` |
 | ORB-31 · Exercise Vim modes, counted motions and operators in memory | `cargo test --locked --bin orbmux editor::vim::` |
 | ORB-32 · Undo and redo grouped edits and put captured text | `cargo test --locked --bin orbmux -- editor::vim::tests::history editor::vim::put` |
-| ORB-33 · Edit prompts and replies, park a draft and switch panes in tmux | `cargo test --locked --bin orbmux --test plug_client --test thread_client --test terminal_switch -- ui::client::native:: native_prompt_ native_reply_ native_editor_` |
+| ORB-33 · Edit drafts with Ctrl+G, park and switch panes in tmux | `cargo test --locked --test plug_client --test thread_client --test terminal_switch -- ctrl_g_ f3_ prompt_` |
 | ORB-34 · Edit shared plugin buffers, reload and recover notes in tmux | `cargo test --locked --test plugin_buffers` |
 | ORB-35 · Draw around the native editor and test live counts, clipping and recovery | `cargo test --locked --bin orbmux --test plug_test --test plugin_buffers canvas_` |
 | ORB-36 · Place plugin buffers in panes, splits and popups in real tmux | `cargo test --locked --test plugin_placement` |
