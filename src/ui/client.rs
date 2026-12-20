@@ -36,7 +36,6 @@ use crossterm::{
     event::{self, Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers},
     terminal::{size, window_size},
 };
-use native::Draft;
 use panes::{Axis, Panes, Rect};
 use std::{
     collections::HashMap,
@@ -49,49 +48,6 @@ use uuid::Uuid;
 
 const REFRESH: Duration = Duration::from_millis(500);
 pub(super) type Frame = (Vec<String>, Option<(usize, usize)>);
-
-enum Input<'a> {
-    Field(&'a mut String),
-    Draft(&'a mut Draft),
-}
-
-impl Input<'_> {
-    fn edit(self, edit: impl FnOnce(&mut String)) {
-        match self {
-            Self::Field(text) => edit(text),
-            Self::Draft(draft) => draft.edit(edit),
-        }
-    }
-
-    fn paste(mut self, text: &str) -> Result<()> {
-        if let Self::Draft(draft) = &mut self
-            && draft.paste(text)?
-        {
-            return Ok(());
-        }
-        self.edit(|s| s.push_str(&text.replace("\r\n", "\n").replace('\r', "\n")));
-        Ok(())
-    }
-}
-
-struct ExternalPrompt<'a> {
-    draft: &'a mut Draft,
-    previous: Option<&'a str>,
-    question: Option<&'a str>,
-}
-
-impl ExternalPrompt<'_> {
-    fn edit(self, origin: Option<&Origin>) -> Result<()> {
-        self.draft.edit(|draft| {
-            prompt_editor::Prompt {
-                draft,
-                previous: self.previous,
-                question: self.question,
-            }
-            .edit(origin)
-        })
-    }
-}
 
 pub(super) fn edit_text(text: &mut String, key: KeyEvent) {
     match key.code {
@@ -284,7 +240,7 @@ struct Reader {
     key: String,
     data: Conversation,
     loaded_at: Instant,
-    view: ThreadView<Draft>,
+    view: ThreadView,
     shown: Option<ThreadFrame>,
     // Capture the request when composing begins, even if a new snapshot arrives.
     answer_to: Option<PendingRequest>,
@@ -319,9 +275,11 @@ impl Reader {
             && matches!(self.pilot_panel, PilotPanel::Closed)
             && self.answer_to.is_none()
             && !self.view.reply_parked
-            && self.view.draft.as_ref().is_some_and(|text| {
-                !text.active() && commands::command_text(text, self.has_agent_commands())
-            });
+            && self
+                .view
+                .draft
+                .as_deref()
+                .is_some_and(|text| commands::command_text(text, self.has_agent_commands()));
         if visible {
             self.commands
                 .update(self.view.draft.as_deref().unwrap(), false)
@@ -355,7 +313,7 @@ impl Reader {
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            self.view.draft = Some(Draft::Plain("/".into()));
+            self.view.draft = Some("/".into());
             return Ok(true);
         }
         if !self.view.selecting_command {
@@ -373,7 +331,7 @@ impl Reader {
             Key::Up => menu.move_by(text, -1),
             Key::Down => menu.move_by(text, 1),
             Key::Enter | Key::Tab => match menu.choose(text, key.code == Key::Tab).await? {
-                commands::Choice::Edit(next) => text.edit(|s| *s = next),
+                commands::Choice::Edit(next) => *text = next,
                 commands::Choice::Run(command) => {
                     let output: String = api::json(
                         api.post(agent_commands::PATH)
@@ -395,7 +353,7 @@ impl Reader {
                         && (command.provider == Provider::Codex
                             || agent_commands::directory_command(&command.name))
                     {
-                        self.view.draft = Some(Draft::default());
+                        self.view.draft = Some(String::new());
                     }
                 }
             },
@@ -521,23 +479,6 @@ impl Reader {
         switch: Option<&str>,
         parallax: Option<&mut Parallax>,
     ) -> Frame {
-        let title = || {
-            if let Some(request) = &self.answer_to {
-                format!("Answer / {}", request.text)
-            } else {
-                let action = if self.view.first_prompt {
-                    "Prompt"
-                } else {
-                    "Reply"
-                };
-                format!("{action} / {}", self.data.summary.thread_name)
-            }
-        };
-        if let Some(draft) = &mut self.view.draft
-            && let Some(frame) = draft.frame(title, (w, h), theme)
-        {
-            return frame;
-        }
         self.view.question_position = self
             .data
             .question_index()
@@ -616,7 +557,7 @@ impl Reader {
         if self.answer_to.is_some() {
             self.view.focus_attention();
         }
-        self.view.draft = Some(Draft::default());
+        self.view.draft = Some(String::new());
         true
     }
 
@@ -715,12 +656,7 @@ impl Reader {
     }
 
     async fn send_text(&mut self, api: &Api<'_>) -> Result<()> {
-        let text = self
-            .view
-            .draft
-            .as_deref()
-            .expect("composer is open")
-            .to_owned();
+        let text = self.view.draft.as_ref().expect("composer is open").clone();
         check_text(&text)?;
         if let Some(request) = &self.answer_to {
             let current = self.data.summary.pending_request.as_ref();
@@ -762,7 +698,7 @@ enum Screen {
         session: String,
         name: String,
         return_to: Option<String>,
-        text: Draft,
+        text: String,
         directory: PathBuf,
         request_id: Uuid,
         provider_settings: ProviderSettings,
@@ -852,7 +788,7 @@ struct Dashboard {
     parallax: Parallax,
     pending: Option<refresh::Pending>,
     screen: Screen,
-    reader_views: HashMap<String, (ThreadView<Draft>, Option<PendingRequest>)>,
+    reader_views: HashMap<String, (ThreadView, Option<PendingRequest>)>,
     starting_directory: PathBuf,
     rows: Vec<ThreadSummary>,
     hosts: Vec<HostInfo>,
@@ -1524,9 +1460,10 @@ impl Dashboard {
         } else {
             message
         };
-        // Even a one-row pane must leave the active editor a cursor cell.
-        let message =
-            (!message.is_empty() && (h > 1 || !self.editing_draft())).then(|| clip(message, w));
+        // Leave the composer a cursor cell even in a one-row pane.
+        let composing = matches!(self.screen, Screen::New { picker: None, .. })
+            || matches!(&self.screen, Screen::Thread(r) if r.view.draft.is_some() && !r.view.reply_parked);
+        let message = (!message.is_empty() && (h > 1 || !composing)).then(|| clip(message, w));
         let h = h.saturating_sub(usize::from(message.is_some()));
         let parallax = show_mark.then_some(&mut self.parallax);
         let (mut lines, cursor) = if self.help {
@@ -1614,19 +1551,15 @@ impl Dashboard {
                     text,
                     provider_settings,
                     ..
-                } => text
-                    .frame(|| format!("New thread / {name}"), (w, h), theme)
-                    .unwrap_or_else(|| {
-                        compose_frame(
-                            (name, directory),
-                            text,
-                            provider_settings,
-                            config,
-                            (w, h),
-                            theme,
-                            parallax,
-                        )
-                    }),
+                } => compose_frame(
+                    (name, directory),
+                    text,
+                    provider_settings,
+                    config,
+                    (w, h),
+                    theme,
+                    parallax,
+                ),
                 Screen::Thread(reader) if reader.command_output.is_some() => {
                     reader.command_output.as_mut().unwrap().frame(w, h, theme)
                 }
@@ -1658,7 +1591,6 @@ impl Dashboard {
             format!("{} sessions", b.sequence(&b.sessions)),
             format!("{} workspaces", b.sequence(&b.workspace)),
             format!("{} compose a reply", b.reply),
-            "F3 edit draft with Vim keys · F3 return".into(),
             "Ctrl+G edit prompt in $EDITOR".into(),
             "↑/↓ select or scroll".into(),
         ];
@@ -1802,14 +1734,14 @@ impl Dashboard {
         }
     }
 
-    fn external_prompt(&mut self) -> Option<ExternalPrompt<'_>> {
+    fn external_prompt(&mut self) -> Option<prompt_editor::Prompt<'_>> {
         if self.help {
             return None;
         }
         match &mut self.screen {
             Screen::New {
                 picker: None, text, ..
-            } => Some(ExternalPrompt {
+            } => Some(prompt_editor::Prompt {
                 draft: text,
                 previous: None,
                 question: None,
@@ -1822,7 +1754,7 @@ impl Dashboard {
                     return None;
                 }
                 reader.view.reply_parked = false;
-                Some(ExternalPrompt {
+                Some(prompt_editor::Prompt {
                     draft: reader.view.draft.as_mut()?,
                     previous: reader.data.last_agent_message(),
                     question: reader.answer_to.as_ref().map(|r| r.text.as_str()),
@@ -1832,31 +1764,23 @@ impl Dashboard {
         }
     }
 
-    fn editing_draft(&self) -> bool {
-        match &self.screen {
-            Screen::New { text, .. } => text.active(),
-            Screen::Thread(reader) => reader.view.draft.as_ref().is_some_and(Draft::active),
-            _ => false,
-        }
-    }
-
-    fn editor(&mut self) -> Option<Input<'_>> {
+    fn editor(&mut self) -> Option<&mut String> {
         match &mut self.screen {
             Screen::New {
                 picker: None, text, ..
-            } => Some(Input::Draft(text)),
+            } => Some(text),
             Screen::New { .. } => None,
-            Screen::Provider { form, .. } => form.input().map(Input::Field),
-            Screen::CreateSession(draft) => Some(Input::Field(&mut draft.name)),
-            Screen::RenameThread { name, .. } => Some(Input::Field(name)),
+            Screen::Provider { form, .. } => form.input(),
+            Screen::CreateSession(draft) => Some(&mut draft.name),
+            Screen::RenameThread { name, .. } => Some(name),
             Screen::Thread(reader)
                 if reader.command_output.is_some() || reader.view.reply_parked =>
             {
                 None
             }
             Screen::Thread(reader) => match &mut reader.pilot_panel {
-                PilotPanel::Edit(form) => Some(Input::Field(form.input())),
-                PilotPanel::Closed => reader.view.draft.as_mut().map(Input::Draft),
+                PilotPanel::Edit(form) => Some(form.input()),
+                PilotPanel::Closed => reader.view.draft.as_mut(),
                 PilotPanel::Details { .. } => None,
             },
             Screen::List | Screen::Pairs(_) | Screen::Workspaces(_) | Screen::Delete(_) => None,
@@ -1907,11 +1831,7 @@ impl Dashboard {
             directory,
             provider_settings: provider_settings.clone(),
             private_checkout: None,
-            text: if empty {
-                String::new()
-            } else {
-                text.to_string()
-            },
+            text: if empty { String::new() } else { text.clone() },
         };
         let placement = Placement {
             host: Some(host.into()),
@@ -2001,7 +1921,7 @@ impl Dashboard {
             session,
             name,
             return_to,
-            text: Draft::default(),
+            text: String::new(),
             directory,
             request_id: Uuid::new_v4(),
             provider_settings: ProviderSettings::default(),
@@ -2219,7 +2139,7 @@ impl Dashboard {
                         }
                     } else if let Screen::Thread(r) = &mut self.screen {
                         if r.view.first_prompt {
-                            let text = r.view.draft.as_deref().unwrap().to_owned();
+                            let text = r.view.draft.as_ref().unwrap().clone();
                             r.command(
                                 api,
                                 Control::FirstPrompt {
@@ -2254,7 +2174,7 @@ impl Dashboard {
                         }
                     }
                 }
-                _ => text.edit(|s| edit_text(s, key)),
+                _ => edit_text(text, key),
             }
             return Ok(false);
         }
@@ -2567,7 +2487,6 @@ fn compose_frame(
         [
             "Enter send".into(),
             "F5 draft".into(),
-            "F3 Vim".into(),
             "/cd <path> directory".into(),
             "F2 provider".into(),
             "Ctrl+G editor".into(),
@@ -2768,10 +2687,8 @@ pub async fn run_view(
                     if let Err(error) = app.plug.paste(&content) {
                         app.notice = error.to_string();
                     }
-                } else if let Some(input) = app.editor()
-                    && let Err(error) = input.paste(&content)
-                {
-                    app.notice = error.to_string();
+                } else if let Some(text) = app.editor() {
+                    text.push_str(&content.replace("\r\n", "\n").replace('\r', "\n"));
                 }
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
@@ -2779,9 +2696,8 @@ pub async fn run_view(
                     && app.native_reader.is_none()
                     && let Some(action) = shortcuts.press(&app.settings, key, multiple)
                 {
-                    // A reader prefix normally reveals the session list. In
-                    // Vim keep the pane focused until a pane or tmux chord.
-                    if (app.editing_draft() || app.plug.buffer_open())
+                    // Keep plugin buffers focused until a pane or tmux chord.
+                    if app.plug.buffer_open()
                         && !matches!(action, Shortcut::Toggle | Shortcut::Pane(_))
                     {
                         continue;
@@ -2893,22 +2809,6 @@ pub async fn run_view(
                         Shortcut::Prefix | Shortcut::Unbound => {}
                     }
                     continue;
-                }
-                if !app.help
-                    && !app.plug.overlay()
-                    && let Some(Input::Draft(draft)) = app.editor()
-                {
-                    match draft.key(key) {
-                        Ok(true) => {
-                            app.notice.clear();
-                            continue;
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            app.notice = error.to_string();
-                            continue;
-                        }
-                    }
                 }
                 match plugins.key(&mut panes, api, config, key).await {
                     Ok(true) => continue,
