@@ -2,32 +2,21 @@
 
 Design for review · 19 December 2026 · ORB-30 through ORB-37
 
-**Start with a multiline edit in memory.** Paste into the middle of a sentence, change a word on the second line, undo the change and recover the original cursor position. The same Rust engine should make this possible in a private agent prompt and a plugin scratchpad.
+**Start with a multiline edit in memory.** Paste into the middle of a sentence, change a word on the second line, undo the change and recover the original cursor position. The Rust engine supports these operations in plugin scratchpads.
 
 ## Decisions from the brainstorm
 
 - Plugins define their interface, users control where it appears, and Orbmux handles terminal rendering and lifecycle.
-- Use a native Rust editing engine for both the built-in agent prompt composer and editable plugin buffers. It must work without installing Neovim.
+- Use a native Rust editing engine for plugin buffers so they work without installing Neovim. Keep prompt editing in the user’s preferred external editor.
 - Give authors persistent text buffers and direct drawing within their allocated terminal cells. A plugin should work in a narrow split beside an editor, with the user's theme and prefix.
 
 ORB-30 through ORB-36 are complete. The [prompt editor spec](../../../openspec/specs/prompt-editor/spec.md) covers the working composer. The [plugin buffer spec](../../../openspec/specs/plugin-buffers/spec.md) covers shared notes and local mappings. The [canvas spec](../../../openspec/specs/plugin-canvas/spec.md) covers custom drawing around the native editor. The [placement spec](../../../openspec/specs/plugin-placement/spec.md) covers user control over where the buffer appears.
 
 ## Edit an agent prompt
 
-Start in `:ThreadNew` or an active reply. Type normally. Press **F3** to edit that same draft in a multiline viewport in the invoking pane. Show the mode and how to return in the existing hint area. Start in Normal mode on the last typed character, or at the start of an empty line.
+In `:ThreadNew`, a reply or an answer, press **Ctrl+G** to open the current draft in the [external editor](../../../src/ui/prompt_editor.rs). Save and close it to review the result. A failed edit leaves the previous draft intact. Press Enter to send or F5 to park the draft.
 
-| Context | Key | Result |
-| --- | --- | --- |
-| Ordinary composer | Enter, F5, Ctrl+G | Keep today's send, park and external editor behavior |
-| Native editor | `i` in Normal | Enter Insert mode |
-| Native editor | Enter | Insert a newline in Insert mode or move to the next line in Normal mode |
-| Native editor | Esc | Cancel a pending operation or leave Insert or Visual for Normal. In idle Normal stay in the editor |
-| Native editor | F3 | Return to the ordinary composer with the edited text ready for review |
-| Native editor | F5 | Leave the editor and use the existing park flow, including any host selection |
-
-Only the ordinary composer can submit a prompt. It still owns provider and host selection, question identity and send validation. Use F3 to return before using F2 or Ctrl+G. A bracketed paste is one text edit, even if it contains newlines, a colon command or key-like text. No editor keystroke can fall through to interrupt a running turn, answer a request or accept a result.
-
-Keep the existing tmux prefix, pane switching and zoom controls available. Changing focus or resizing preserves text, cursor, selection and undo history. Switching to tmux and back preserves the unsent text through the existing draft path. A newly started client may reopen in ordinary composition with a fresh undo history. No new daemon storage is required.
+The composer owns provider and host selection, question identity and send validation. Switching panes, resizing and returning from tmux preserve unsent text.
 
 ## ORB-30 · Native text buffer
 
@@ -50,7 +39,7 @@ A change updates all views of a buffer. Preserve positions before the edit, shif
 
 **ORB-32 is complete.** Each buffer shares up to 100 [undo steps](../../../src/editor/history.rs) across its views. A continuous Insert session includes its opening change or new line. Paste and put each form a separate step. Normal `u` and Ctrl+R accept counts. A fresh edit clears redo. [Put commands](../../../src/editor/vim/put.rs) use the unnamed register's characterwise or linewise shape. In Visual mode `p` captures the replaced text and `P` retains the source register. The editor remains independent of the composer.
 
-**ORB-33 is complete.** F3 moves the [draft](../../../src/ui/client/native.rs) into a native buffer on first use. Later visits reuse its history until ordinary typing or a saved external edit changes the text. A failed external edit preserves the draft and history. The [viewport](../../../src/ui/client/native/viewport.rs) wraps visible text by terminal cell and highlights the selection without changing the document. The [client](../../../src/ui/client.rs) routes pane navigation before editor input and leaves parking, validation and delivery with the composer.
+**ORB-33 is complete.** The [viewport](../../../src/ui/client/native/viewport.rs) wraps plugin buffer text by terminal cell and highlights the selection without changing the document. The [client](../../../src/ui/client.rs) routes pane navigation before plugin buffer input and keeps private drafts in the composer.
 
 ## Plugin use
 
@@ -63,7 +52,7 @@ orb.command("Scratch", function()
 end, { desc = "Open my notes" })
 ```
 
-The [client](../../../src/ui/client/plug/buffers.rs) scopes names to one plugin and source. Its [Rust document](../../../src/editor/vim/document.rs) shares text and history while keeping each view’s cursor, selection and mode independent. Closing a view hides its buffer. Reload detaches local mappings. Users can run the plugin command to restore them or recover notes with `:Plug buffers` even after a broken reload. Notes remain in memory until explicit discard or client exit. A mapping sees the current line of its own buffer. Private prompts, their registers, history and keystrokes remain inaccessible to plugins. See the [author guide](../../plugins.md#edit-a-scratchpad).
+The [client](../../../src/ui/client/plug/buffers.rs) scopes names to one plugin and source. Its [Rust document](../../../src/editor/vim/document.rs) shares text and history while keeping each view’s cursor, selection and mode independent. Closing a view hides its buffer. Reload detaches local mappings. Users can run the plugin command to restore them or recover notes with `:Plug buffers` even after a broken reload. Notes remain in memory until explicit discard or client exit. A mapping sees the current line of its own buffer. Private drafts and their keystrokes remain inaccessible to plugins. See the [author guide](../../plugins.md#edit-a-scratchpad).
 
 **ORB-35 is complete.** The [Worklog example](../../../examples/worklog.orbmux/plugin/worklog.lua) uses `orb.view.open(notes, { render = render })` to draw agent counts beside the buffer or above it. The [worker](../../../src/plugins/runtime/canvas.rs) scopes each canvas to one callback and accepts bounded, plain text. The [client](../../../src/ui/client/plug/canvas.rs) resolves named highlights through the terminal theme, handles overlapping graphemes and places the native editor and cursor. A resize, close, workspace switch or reload invalidates stale drawing. Render callbacks cannot steal focus or submit work. See the [canvas guide](../../plugins.md#draw-around-a-buffer).
 
@@ -73,7 +62,7 @@ The [client](../../../src/ui/client/plug/buffers.rs) scopes names to one plugin 
 
 ## Release checks
 
-- In a clean client edit a new prompt and a reply, paste multiple lines, undo, resize, park and resume. Confirm no thread starts or turn is sent during editing. Return and send once through the ordinary composer.
-- During a running turn press Esc twice in the editor. Verify that the agent keeps running. Outside the editor preserve the reader's existing scroll and interrupt behavior.
+- In a clean client edit a new prompt and a reply with Ctrl+G, paste multiple lines, resize, park and resume. Confirm no thread starts or turn is sent during editing. Return and send once through the ordinary composer.
+- While answering a question in the external editor, let a second question arrive. Verify that the draft still targets the first question when you return.
 - Keep a private draft in one pane and plugin notes in another. Close and reopen the notes, reload the plugin and check that neither pane loses or exposes the other’s text.
 - Run the existing thread, plugin and tmux integration suites. Check narrow widths, terminal control characters in pasted text, stale callbacks and client-local isolation.

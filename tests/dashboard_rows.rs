@@ -11,11 +11,9 @@ use clap::builder::styling::{Ansi256Color, AnsiColor, Style};
 use dashboard::Panel;
 use layout::Theme;
 use model::lifecycle::{PendingRequest, Readings, RequestId, RequestKind, Status, ThreadSummary};
-use thread::{Anchor, Entry};
+use thread::{Anchor, Entry, ThreadView};
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
-
-type ThreadView = thread::ThreadView<String>;
 
 fn callback(status: Status) -> ThreadSummary {
     ThreadSummary {

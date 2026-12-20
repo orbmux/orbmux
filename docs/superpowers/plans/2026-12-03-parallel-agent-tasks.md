@@ -47,7 +47,7 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 | [ORB-30](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Native Rust buffer, grapheme movement and reversible edits | ORB-29 | `ultra` |
 | [ORB-31](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Vim modes, motions and operators | ORB-30 | `ultra` |
 | [ORB-32](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Undo, redo, registers and selections | ORB-31 | `ultra` |
-| [ORB-33](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Multiline viewport and native Vim editing for prompts and replies | ORB-32 | `ultra` |
+| [ORB-33](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Multiline viewport for plugin buffers and Ctrl+G for private drafts | ORB-32 | `ultra` |
 | [ORB-34](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Lua buffers, local mappings and scratchpad | ORB-33 | `ultra` |
 | [ORB-35](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Canvas and named highlights | ORB-34 | `ultra` |
 | [ORB-36](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | User-controlled placement | ORB-35 | `ultra` |

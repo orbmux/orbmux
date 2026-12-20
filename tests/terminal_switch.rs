@@ -141,6 +141,47 @@ fn parallax_stays_with_its_pane_across_resize_zoom_and_handoff() {
 }
 
 #[test]
+fn reattaching_after_tmux_detach_opens_only_the_last_orbmux_session() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["create-session", "devbox/project", "Project"]);
+    for name in ["Alpha", "Beta"] {
+        orb.run(&["park", name, "--session", "devbox/project", "--name", name]);
+    }
+
+    let rig = Rig::start(&orb);
+    rig.install();
+    let client = rig.attach("plain");
+    let source = client.where_am_i();
+    client.keys(&["C-b", "a"]);
+    client.shows("[2] Beta");
+    client.keys(&["2"]);
+    client.shows("[Project]  Beta*");
+    client.keys(&["C-b", "a"]);
+    client.at(&source);
+    client.keys(&["C-b", "d"]);
+    native::until(
+        || rig.terminals.run(&["list-panes", "-a", "-F", "#{pane_id}"]),
+        |panes| !panes.lines().any(|id| id == client.pane),
+    );
+
+    orb.run(&["rename-session", "devbox/project", "Renamed"]);
+    let next = rig.attach("plain");
+    next.keys(&["C-b", "a"]);
+    let frame = next.orbmux_frame();
+    assert!(frame.contains("devbox / Renamed"), "{frame}");
+    assert!(!frame.contains("devbox / default"), "{frame}");
+    assert!(
+        frame.contains("[0] Alpha") && frame.contains("[1] Beta"),
+        "{frame}"
+    );
+    next.keys(&["Escape"]);
+    next.shows("Active sessions");
+    next.keys(&["Escape"]);
+    next.shows("devbox / default");
+}
+
+#[test]
 fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
     let mut orb = Orb::new();
     orb.start();
@@ -710,29 +751,27 @@ fn prompt_uses_tmux_editor_when_attaching_client_has_none() {
 }
 
 #[test]
-fn native_reply_selection_and_undo_survive_split_resize_zoom_and_tmux_handoff() {
+fn ctrl_g_reply_survives_split_resize_zoom_and_tmux_handoff() {
     let mut orb = Orb::new();
     orb.start();
     let rig = Rig::start(&orb);
     rig.server.run(&["set", "-g", "prefix", "C-a"]);
+    rig.terminals.run(&[
+        "set-environment",
+        "-g",
+        "EDITOR",
+        r#"sh -c 'echo 界new >> "$1"' editor"#,
+    ]);
     rig.install();
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-a", "a"]);
     client.shows("Enter open");
     client.keys(&["Enter", "i"]);
-    client.text("keep old");
-    client.shows("› keep old");
-    client.keys(&["F3"]);
-    client.shows("NORMAL");
-    client.keys(&["A", "Enter"]);
-    client.text("界xnew");
-    client.shows("界xnew");
-    client.keys(&["Escape"]);
-    client.shows("NORMAL");
-    // Select from the first letter of "old" through the x after the wide character.
-    client.keys(&["gg", "0", "w", "v", "j", "0", "l"]);
-    client.shows("VISUAL");
+    client.text("keep this");
+    client.keys(&["C-g"]);
+    client.shows("› keep this");
+    client.shows("界new");
     client.keys(&["C-a", "%"]);
     client.shows("▶ Pane 2");
     client.keys(&["Enter", "i"]);
@@ -746,7 +785,7 @@ fn native_reply_selection_and_undo_survive_split_resize_zoom_and_tmux_handoff() 
     };
     resize("42");
     client.shows("small terminal");
-    client.shows("VISUAL");
+    client.shows("界new");
     resize("50");
     client.shows("› other draft");
     client.keys(&["C-a", "z"]);
@@ -755,16 +794,12 @@ fn native_reply_selection_and_undo_survive_split_resize_zoom_and_tmux_handoff() 
     client.at(&source);
     client.keys(&["C-a", "a"]);
     client.shows("▶ Pane 1 · zoom");
-    client.shows("VISUAL");
-
-    client.keys(&["d"]);
-    client.shows("keep new");
-    client.keys(&["u"]);
-    client.shows("界xnew");
-    client.keys(&["u", "G", "A", "!"]);
-    client.shows("keep old!");
-    client.keys(&["F3", "C-a", "z"]);
-    client.shows("› keep old!");
+    client.shows("› keep this");
+    client.text("!");
+    client.shows("界new!");
+    client.keys(&["C-a", "z"]);
+    client.shows("› keep this");
+    client.shows("界new!");
     client.shows("› other draft");
     assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
 }

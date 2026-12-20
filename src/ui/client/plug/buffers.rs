@@ -139,12 +139,12 @@ impl Window {
                 .content(doc.buffer(), view, rect.width, rect.height, true);
             let (mut lines, cursor) = super::canvas::compose(canvas, editor, theme);
             if h > canvas.height {
-                lines.push(native::Viewport::footer(view, w, theme, Some(&hint)));
+                lines.push(native::Viewport::footer(view, w, theme, &hint));
             }
             return (lines, cursor);
         }
         self.viewport
-            .draw(doc.buffer(), view, &self.title, (w, h), theme, Some(&hint))
+            .draw(doc.buffer(), view, &self.title, (w, h), theme, &hint)
     }
 
     pub fn paste(&self, text: &str) -> Result<()> {

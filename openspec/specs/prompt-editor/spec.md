@@ -2,53 +2,45 @@
 
 ## Purpose
 
-Let users revise a private prompt, reply or answer with Vim commands in its own terminal pane and return to the composer for review.
+Let users revise private prompts, replies and answers in their preferred external editor and review the result before sending.
 
 ## Requirements
 
 ### Requirement: Review before submission
-The client SHALL offer F3 in a new prompt and an active reply or answer. F3 SHALL open the same draft in Normal mode on the last grapheme of the final line, or at column zero on an empty final line. F3 in any editor mode SHALL return to ordinary composition without sending. Only ordinary composition may submit.
+The composer SHALL offer Ctrl+G to open the current draft in the external editor. Saving and closing the editor SHALL return the edited draft to the composer without sending or parking it. The composer SHALL leave F3 unbound and omit Vim mode hints.
 
 #### Scenario: Edit and review a new prompt
-- **WHEN** a user opens a prompt with F3, presses Enter in Normal, types in Insert, presses Enter and returns with F3
-- **THEN** Normal Enter only moves, Insert Enter adds a newline and the edited draft is ready to review with zero launches
+- **WHEN** a user types a prompt, opens it with Ctrl+G, adds a second line and saves and closes the editor
+- **THEN** the composer shows both lines for review and no thread has started
+
+#### Scenario: Continue typing after F3
+- **WHEN** a user presses F3 while composing a prompt, reply or answer and types more text
+- **THEN** the text is appended to the same draft and Ctrl+G remains available
 
 #### Scenario: Answer a particular question
-- **WHEN** another question arrives while a user edits an answer and the user returns with F3 and submits
+- **WHEN** another question arrives while a user edits an answer with Ctrl+G and the user returns and submits
 - **THEN** ordinary validation and delivery apply once to the question originally being answered
 
 ### Requirement: Editor input isolation
-The editor SHALL consume editor input before ordinary composer, reader or plugin key actions. Escape SHALL cancel pending input or leave Insert or Visual, and idle Normal Escape SHALL stay in the editor. Bracketed paste SHALL form one literal edit. F2 and Ctrl+G SHALL retain their ordinary behavior after returning. F5 SHALL leave editing and use the existing park flow.
+The client SHALL give the external editor control of the terminal during an edit. Bracketed paste in the composer SHALL insert literal text. F2 and F5 SHALL retain their ordinary composer behavior on return.
 
-#### Scenario: Edit while an agent runs
-- **WHEN** a user presses Escape twice, Enter, F2 and Ctrl+G inside the editor
-- **THEN** the editor stays open and no interrupt, send, acceptance, picker or external edit occurs
-
-#### Scenario: Paste and undo
-- **WHEN** a user pastes several lines including command-like text and undoes the paste
-- **THEN** the previous draft is restored and no command runs
-
-#### Scenario: Park from the editor
-- **WHEN** a user presses F5 while editing
-- **THEN** the composer parks the edited text with its usual validation and any required host selection
+#### Scenario: Paste and park a prompt
+- **WHEN** a user pastes several lines including command-like text in a new prompt and presses F5
+- **THEN** the composer parks the text with its usual validation and any required host selection, without running a command
 
 ### Requirement: Draft continuity
-The client SHALL keep one authoritative draft per composer, preserve editor history across visits to unchanged text and start fresh after ordinary or external changes. An unsuccessful external edit SHALL preserve the draft. A tmux handoff SHALL retain unsent text and may resume in ordinary composition.
+The client SHALL keep one draft per composer. An unsuccessful external edit SHALL preserve the draft. A tmux handoff SHALL retain unsent text.
 
-#### Scenario: Replace text outside the editor
-- **WHEN** the user returns with F3, changes the text by typing or saving with Ctrl+G and opens F3 again
-- **THEN** undo cannot restore text from before the outside edit
-
-#### Scenario: Revisit unchanged text
-- **WHEN** the user returns with F3 and opens the same draft again without changing it
-- **THEN** the previous native edit can still be undone
+#### Scenario: Failed external edit
+- **WHEN** an editor changes the temporary file but exits unsuccessfully
+- **THEN** the original draft remains available for another edit
 
 ### Requirement: Pane-local display and navigation
-The client SHALL render visible rows within the invoking pane, wrap by terminal cells, display the selection safely and keep the caret visible. It SHALL show the mode and F3 hint where space permits. Prefix navigation, pane switching, zoom and resize SHALL preserve text, mode, selection, cursor and history.
+The client SHALL wrap the draft by terminal cells and keep the caret visible in the invoking pane. Pane switching, zoom and resize SHALL preserve unsent text.
 
 #### Scenario: Narrow the pane and switch focus
-- **WHEN** a user selects multiline Unicode text, resizes the terminal, switches panes and zooms back
-- **THEN** the selection and caret still address the same text and the viewport fits the new dimensions
+- **WHEN** a user saves a multiline Unicode draft, resizes the terminal, switches panes and zooms back
+- **THEN** the composer shows the same draft and typing continues at its end
 
 #### Scenario: Display a literal control sequence
 - **WHEN** pasted text includes terminal control characters

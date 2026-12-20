@@ -140,10 +140,6 @@ impl Buffer {
         &self.text
     }
 
-    pub fn end_caret(&self) -> Caret {
-        self.caret_after(self.text.len())
-    }
-
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -152,7 +148,7 @@ impl Buffer {
         not(test),
         expect(
             dead_code,
-            reason = "The composer uses grouped Vim undo instead of direct reversal"
+            reason = "Plugin buffers use grouped Vim undo instead of direct reversal"
         )
     )]
     pub fn reverse(&mut self, caret: &mut Caret, change: &Change) -> Result<()> {

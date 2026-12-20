@@ -562,9 +562,7 @@ fn parallax_rechecks_the_draft_and_snapshot_after_editors_and_overlays() {
     }
 
     tm.keys(&pane, &["i", "F3"]);
-    check("NORMAL", false);
-    tm.keys(&pane, &["F3"]);
-    check("F3 Vim", true);
+    check("Ctrl+G editor", true);
     tm.keys(&pane, &["C-g"]);
     check("Editor buffer", false);
     tm.keys(&pane, &["new text", "Enter"]);
@@ -1566,7 +1564,7 @@ fn enter_opens_a_follow_up_after_a_plain_agent_message() {
 }
 
 #[test]
-fn native_editor_reply_keeps_undo_until_ctrl_g_changes_the_draft() {
+fn f3_leaves_the_reply_in_the_composer_and_ctrl_g_preserves_it_on_failure() {
     let orb = scripted_orb();
     orb.run(&["say", "Message snapshots"]);
     let key = "devbox/default";
@@ -1575,12 +1573,9 @@ fn native_editor_reply_keeps_undo_until_ctrl_g_changes_the_draft() {
     set_prompt_editor(&orb, &tm);
     let pane = tm.dashboard(&orb, &["--clean", "--thread", key]);
     tm.shows(&pane, "One more.");
-    tm.keys(&pane, &["i", "xRetry and", "F3"]);
-    tm.shows(&pane, "NORMAL");
-    tm.shows(&pane, "F3 return");
-    tm.keys(&pane, &["0", "x", "F3"]);
-    tm.shows(&pane, "Enter send");
-    tm.shows(&pane, "F3 Vim");
+    tm.keys(&pane, &["i", "Retry", "F3", " and"]);
+    tm.shows(&pane, "Ctrl+G editor");
+    assert!(!tm.capture(&pane).contains("F3"));
     tm.shows(&pane, "› Retry and");
 
     tm.keys(&pane, &["C-g"]);
@@ -1589,20 +1584,12 @@ fn native_editor_reply_keeps_undo_until_ctrl_g_changes_the_draft() {
     tm.shows(&pane, "Retry and");
     tm.keys(&pane, &["abort", "Enter"]);
     tm.shows(&pane, "› Retry and");
-    tm.keys(&pane, &["F3", "u"]);
-    tm.shows(&pane, "xRetry and");
-    tm.keys(&pane, &["C-r", "F3"]);
-    tm.shows(&pane, "› Retry and");
 
     tm.keys(&pane, &["C-g"]);
     tm.shows(&pane, "Editor buffer");
     tm.keys(&pane, &[" recover", "Enter"]);
     tm.shows(&pane, "› Retry and recover");
-    tm.keys(&pane, &["F3"]);
-    tm.shows(&pane, "NORMAL");
-    tm.keys(&pane, &["u", "F3"]);
     tm.shows(&pane, "Enter send");
-    tm.shows(&pane, "› Retry and recover");
     assert_eq!(orb.run(&["status"])["turns"].as_array().unwrap().len(), 1);
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "recovered");
@@ -1612,7 +1599,7 @@ fn native_editor_reply_keeps_undo_until_ctrl_g_changes_the_draft() {
 }
 
 #[test]
-fn native_editor_answer_stays_unsent_and_bound_to_its_question_across_refresh() {
+fn ctrl_g_answer_stays_unsent_and_bound_to_its_question_across_refresh() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
     set_prompt_editor(&orb, &tm);
@@ -1622,14 +1609,10 @@ fn native_editor_answer_stays_unsent_and_bound_to_its_question_across_refresh() 
     tm.shows(&pane, "Which plugin workflow?");
     let turn = orb.run(&["status"])["active"]["id"].clone();
     assert!(turn.is_string());
-    tm.keys(&pane, &["i", "Use", "F3"]);
-    tm.shows(&pane, "NORMAL");
-    tm.keys(&pane, &["A", "Enter", "lazy.nvim"]);
-    tm.shows(&pane, "INSERT");
-    tm.shows(&pane, "lazy.nvim");
-    tm.keys(&pane, &["Escape"]);
-    tm.shows(&pane, "NORMAL");
-    tm.keys(&pane, &["Escape"]);
+    tm.keys(&pane, &["i", "Use", "F3", "C-g"]);
+    tm.shows(&pane, "Editor buffer");
+    tm.shows(&pane, "Which plugin workflow?");
+    tm.shows(&pane, "Use");
     fs::write(orb.dir.join("work/step-permissions"), "").unwrap();
     // The editor covers the transcript. Wait for the new question before leaving it.
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -1637,9 +1620,8 @@ fn native_editor_answer_stays_unsent_and_bound_to_its_question_across_refresh() 
         assert!(Instant::now() < deadline, "third question did not arrive");
         sleep(Duration::from_millis(25));
     }
-    tm.shows(&pane, "NORMAL");
-    tm.shows(&pane, "Which plugin workflow?");
-    tm.keys(&pane, &["Enter", "F2", "C-g", "F3"]);
+    tm.type_text(&pane, r"\nlazy.nvim");
+    tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "Question 2/3");
     tm.shows(&pane, "Enter send");
     tm.shows(&pane, "› Use");
@@ -1773,6 +1755,74 @@ fn an_answer_in_progress_stays_visible_and_bound_to_its_request_when_another_rea
             .iter()
             .all(|r| r["state"] == "resolved")
     );
+}
+
+#[test]
+fn parking_from_the_all_sessions_list_remembers_the_drafts_session() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["create-session", "devbox/project", "Project"]);
+    orb.run(&[
+        "park",
+        "Original task",
+        "--session",
+        "devbox/project",
+        "--name",
+        "Alpha",
+    ]);
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[1] Alpha");
+    tm.keys(&pane, &["Down", "n"]);
+    tm.shows(&pane, "New thread / Project");
+    tm.keys(&pane, &["Beta", "F5"]);
+    tm.shows(&pane, "[2] Beta");
+    tm.close(&pane);
+
+    let pane = tm.dashboard(&orb, &["--clean"]);
+    tm.shows(&pane, "devbox / Project");
+    let frame = tm.capture(&pane);
+    assert!(
+        frame.contains("[1] Beta") && !frame.contains("devbox / default"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn dashboard_reopens_an_empty_session_until_it_is_archived() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "devbox / default");
+    tm.keys(&pane, &["s", "n", "Project", "Enter"]);
+    tm.shows(&pane, "devbox / Project");
+    tm.close(&pane);
+
+    let reader = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&reader, "Write a prompt");
+    tm.close(&reader);
+
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "devbox / Project");
+    let frame = tm.capture(&pane);
+    assert!(
+        frame.contains("No threads") && !frame.contains("devbox / default"),
+        "{frame}"
+    );
+    tm.keys(&pane, &["n"]);
+    tm.shows(&pane, "New thread / Project");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Esc sessions");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["a"]);
+    tm.shows(&pane, "Archived devbox / Project.");
+    tm.close(&pane);
+
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "devbox / default");
+    assert!(!tm.capture(&pane).contains("devbox / Project"));
 }
 
 #[test]
