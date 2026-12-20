@@ -12,42 +12,37 @@ fn editor(text: &str, line: usize, col: usize) -> (Buffer, View) {
 }
 
 #[test]
-fn context_and_mode_share_the_pane_with_the_draft() {
+fn plugin_buffers_show_their_own_title_mode_and_keys() {
     let (mut buffer, mut view) = editor("hi", 0, 1);
     let mut viewport = Viewport::default();
-    for mode in ["NORMAL", "INSERT"] {
+    for (mode, keys) in [("NORMAL", "q close"), ("INSERT", "Esc Normal")] {
         if mode == "INSERT" {
             view.input(&mut buffer, Key::Char('i')).unwrap();
         }
-        let (rows, caret) = viewport.frame(&buffer, &view, "Reply", (40, 4), Theme::default());
-        assert!(rows[0].contains("Reply"));
+        let (rows, caret) = viewport.draw(&buffer, &view, "Notes", (40, 4), Theme::default(), keys);
+        assert!(rows[0].contains("Notes"));
         assert_eq!(&rows[1..3], ["hi", ""]);
-        assert!(rows[3].contains(&format!("{mode} · F3 return · F5 park")));
+        assert!(rows[3].contains(&format!("{mode} · {keys}")));
         assert_eq!(caret, Some((1, 1)));
     }
 }
 
 #[test]
-fn small_panes_keep_complete_shortcuts_and_drop_the_title() {
+fn small_panes_drop_the_title_and_abbreviate_the_mode() {
     let (buffer, view) = editor("hi", 0, 0);
-    for (width, hint) in [
-        (24, "NORMAL F3 return F5 park"),
-        (16, "NORMAL F3 return"),
-        (9, "NORMAL F3"),
-    ] {
-        let (rows, caret) =
-            Viewport::default().frame(&buffer, &view, "New", (width, 2), Theme::default());
-        assert_eq!(rows[0], "hi");
-        assert!(rows[1].contains(hint), "{}", rows[1]);
-        assert_eq!(caret, Some((0, 0)));
-    }
+    let (rows, caret) =
+        Viewport::default().draw(&buffer, &view, "Notes", (6, 2), Theme::default(), "q close");
+    assert_eq!(rows[0], "hi");
+    assert!(rows[1].contains("N     "));
+    assert_eq!(caret, Some((0, 0)));
 }
 
 #[test]
 fn wraps_graphemes_and_preserves_whitespace_and_empty_lines() {
     let text = " e\u{301}👩‍💻界 \r\n\t!\n\n";
     let (buffer, view) = editor(text, 0, 3);
-    let (rows, caret) = Viewport::default().frame(&buffer, &view, "Edit", (5, 7), Theme::default());
+    let (rows, caret) =
+        Viewport::default().draw(&buffer, &view, "Edit", (5, 7), Theme::default(), "q close");
     assert_eq!(&rows[1..6], [" e\u{301}👩‍💻", "界 ", "    !", "", ""]);
     assert_eq!(caret, Some((2, 0)));
     assert_eq!(buffer.text(), text);
@@ -57,10 +52,10 @@ fn wraps_graphemes_and_preserves_whitespace_and_empty_lines() {
 fn insert_at_an_exact_wrap_boundary_uses_a_fresh_cell() {
     let (mut buffer, mut view) = editor("abc\nxyz", 0, 2);
     let mut viewport = Viewport::default();
-    let (rows, _) = viewport.frame(&buffer, &view, "New", (3, 5), Theme::default());
+    let (rows, _) = viewport.draw(&buffer, &view, "New", (3, 5), Theme::default(), "q close");
     assert_eq!(&rows[1..4], ["abc", "xyz", ""]);
     view.input(&mut buffer, Key::Char('A')).unwrap();
-    let (rows, caret) = viewport.frame(&buffer, &view, "New", (3, 5), Theme::default());
+    let (rows, caret) = viewport.draw(&buffer, &view, "New", (3, 5), Theme::default(), "q close");
     assert_eq!(&rows[1..4], ["abc", "", "xyz"]);
     assert_eq!(caret, Some((2, 0)));
 }
@@ -72,12 +67,19 @@ fn visual_breaks_have_a_cell_and_styling_stops_at_each_row() {
         view.input(&mut buffer, Key::Char(key)).unwrap();
     }
     let mut viewport = Viewport::default();
-    let (rows, caret) = viewport.frame(&buffer, &view, "Reply", (40, 4), Theme::default());
+    let (rows, caret) = viewport.draw(
+        &buffer,
+        &view,
+        "Notes",
+        (40, 4),
+        Theme::default(),
+        "q close",
+    );
     assert_eq!(rows[1], format!("a{}", layout::highlight("bc ", 3)));
     assert_eq!(rows[2], format!("{}z", layout::highlight("xy", 2)));
     assert!(rows[3].contains("VISUAL"));
     assert_eq!(caret, Some((2, 1)));
-    let (rows, caret) = viewport.frame(&buffer, &view, "Reply", (3, 4), Theme::default());
+    let (rows, caret) = viewport.draw(&buffer, &view, "Notes", (3, 4), Theme::default(), "q close");
     assert_eq!(rows[1], layout::highlight(" ", 1));
     assert_eq!(rows[2], format!("{}z", layout::highlight("xy", 2)));
     assert_eq!(caret, Some((2, 1)));
@@ -98,7 +100,8 @@ fn scrolls_only_when_the_caret_leaves_the_visible_rows() {
         for key in keys.chars() {
             view.input(&mut buffer, Key::Char(key)).unwrap();
         }
-        let (rows, cursor) = viewport.frame(&buffer, &view, "New", (3, 4), Theme::default());
+        let (rows, cursor) =
+            viewport.draw(&buffer, &view, "New", (3, 4), Theme::default(), "q close");
         assert_eq!(&rows[1..3], body, "{keys}");
         assert_eq!(cursor, Some(caret), "{keys}");
     }
@@ -110,7 +113,14 @@ fn tiny_panes_and_untrusted_controls_stay_within_the_pane() {
     let (buffer, view) = editor(text, 0, 0);
     let mut viewport = Viewport::default();
     let frame = |viewport: &mut Viewport, size| {
-        viewport.frame(&buffer, &view, "A\x1b[2J", size, Theme::default())
+        viewport.draw(
+            &buffer,
+            &view,
+            "A\x1b[2J",
+            size,
+            Theme::default(),
+            "q close",
+        )
     };
     assert_eq!(frame(&mut viewport, (0, 1)), (vec![], None));
     assert_eq!(frame(&mut viewport, (1, 0)), (vec![], None));

@@ -8,7 +8,7 @@
 
 ## 2. Integrate both empty views
 
-- [x] 2.1 Gate the new-thread composer and first-prompt reader on real draft and conversation state. Test typing, paste, clearing, saved drafts, F3, Ctrl+G, command selection and an incoming turn during an overlay. Max effort **Yes** (`ultra`).
+- [x] 2.1 Gate the new-thread composer and first-prompt reader on real draft and conversation state. Test typing, paste, clearing, saved drafts, Ctrl+G, command selection and an incoming turn during an overlay. Max effort **Yes** (`ultra`).
 - [x] 2.2 Paint padding rows only. Compare cursor, scroll position, anchors, footer and status with undecorated frames. Verify cached redraws, resize, zoom, pane isolation and removal on the first input frame. Max effort **Yes** (`ultra`).
 
 ## 3. Verify in the terminal

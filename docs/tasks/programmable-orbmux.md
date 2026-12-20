@@ -9,7 +9,7 @@ Orbmux should feel familiar to people who use Neovim inside tmux. A useful short
 | 1. Plugin management | Install, review, reload and restore extensions with [Plug](../plugins.md). | ORB-19 complete |
 | 2. Programmable actions | Reach the same client action through a command, a mapping or Lua. Preview a team before starting work. | ORB-20 through ORB-24 complete |
 | 3. Plugin author experience | Write, debug and test a live status line from Neovim and tmux. | [ORB-25](../decisions/plugin-authoring.md) through [ORB-29](#next-milestone) complete |
-| 4. Native editing and custom interfaces | Edit prompts and plugin buffers with Vim keys. Place custom views in the terminal. | [ORB-30 through ORB-36 complete, ORB-37 next](#native-editing-and-custom-interfaces) |
+| 4. Native editing and custom interfaces | Edit plugin buffers with Vim keys. Place custom views in the terminal. | [ORB-30 through ORB-36 complete, ORB-37 next](#native-editing-and-custom-interfaces) |
 | 5. Community plugins | Share compatible extensions and curated configurations that work on a second machine. | Candidate direction |
 
 The [current Lua API](../plugins.md#client-api-v1) supports [editable buffers](../plugins.md#edit-a-scratchpad), live lists, pickers, commands, mappings, team previews and a status line that stays visible while you read a thread. Authors can [browse offline help](../plugins.md#find-help-offline) and [inspect callback failures](../plugins.md#debug-a-callback) in the client and [test plugins with sample data](../plugins.md#test-a-local-plugin-without-a-daemon) from the shell.
@@ -123,7 +123,7 @@ Use one OpenSpec change per ORB. Run `openspec list` to find active work. Write 
 
 **ORB-32 is complete.** The [history](../../src/editor/history.rs) groups typing and operators for `u` and Ctrl+R. The [put commands](../../src/editor/vim/put.rs) preserve register shape. The [command spec](../../openspec/specs/vim-commands/spec.md), [archived design](../../openspec/changes/archive/2026-12-19-add-vim-history-and-put/design.md) and [completed checklist](../../openspec/changes/archive/2026-12-19-add-vim-history-and-put/tasks.md) cover counts, cursor restoration and shared views.
 
-**ORB-33 is complete.** Press F3 in a new prompt, reply or answer to open the [native editor](../../src/ui/client/native.rs). F3 returns to review, F5 parks the draft and Ctrl+G still opens the external editor from the composer. The [prompt editor spec](../../openspec/specs/prompt-editor/spec.md), [archived design](../../openspec/changes/archive/2026-12-19-add-native-prompt-editor/design.md) and [completed checklist](../../openspec/changes/archive/2026-12-19-add-native-prompt-editor/tasks.md) cover history, pane navigation and safe delivery.
+**ORB-33 is complete.** Press Ctrl+G to edit a prompt, reply or answer in your [external editor](../../src/ui/prompt_editor.rs). Save and close to review the draft in the composer. Enter sends it and F5 parks it. The [prompt editor spec](../../openspec/specs/prompt-editor/spec.md) covers draft recovery, pane navigation and delivery. Plugin buffers use the [native viewport](../../src/ui/client/native/viewport.rs).
 
 **ORB-34 is complete.** The [scratchpad plugin](../../examples/scratch.orbmux/plugin/scratch.lua) opens a named document with a local task toggle. Two panes share edits and undo history with independent cursors. [Real tmux tests](../../tests/plugin_buffers.rs) cover private drafts, reload and recovery via `:Plug buffers`. See the [plugin buffer spec](../../openspec/specs/plugin-buffers/spec.md), [archived design](../../openspec/changes/archive/2026-12-19-add-plugin-buffers/design.md) and [completed checklist](../../openspec/changes/archive/2026-12-19-add-plugin-buffers/tasks.md).
 
@@ -138,7 +138,7 @@ The [milestone design](../superpowers/specs/2026-12-19-native-editing-design.md)
 | ORB-30 · Complete | Paste, edit and reverse multiline Unicode text in a Rust test. | **Yes** (`ultra`) |
 | ORB-31 · Complete | Use Normal, Insert and characterwise Visual modes, counted motions and operators in memory. | **Yes** (`ultra`) |
 | ORB-32 · Complete | Undo and redo grouped changes and put yanked text back before or after the cursor. | **Yes** (`ultra`) |
-| ORB-33 · Complete | Edit new prompts and replies with Vim keys in a real terminal and return without sending. | **Yes** (`ultra`) |
+| ORB-33 · Complete | Edit drafts with Ctrl+G and return to the composer without sending. | **Yes** (`ultra`) |
 | ORB-34 · Complete | Open `:Scratch` with a Lua-owned buffer and local mappings. | **Yes** (`ultra`) |
 | ORB-35 · Complete | Combine text buffers and direct cell drawing with named highlights. | **Yes** (`ultra`) |
 | ORB-36 · Complete | Place the same plugin in the current pane, a split or a popup through user configuration. | **Yes** (`ultra`) |

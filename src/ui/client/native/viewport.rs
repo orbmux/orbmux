@@ -16,17 +16,6 @@ pub(in crate::ui::client) struct Viewport {
 }
 
 impl Viewport {
-    pub(super) fn frame(
-        &mut self,
-        buffer: &Buffer,
-        view: &View,
-        title: &str,
-        size: (usize, usize),
-        theme: Theme,
-    ) -> Frame {
-        self.draw(buffer, view, title, size, theme, None)
-    }
-
     pub(in crate::ui::client) fn draw(
         &mut self,
         buffer: &Buffer,
@@ -34,7 +23,7 @@ impl Viewport {
         title: &str,
         (w, h): (usize, usize),
         theme: Theme,
-        buffer_hint: Option<&str>,
+        buffer_hint: &str,
     ) -> Frame {
         if w == 0 || h == 0 {
             return (vec![], None);
@@ -61,28 +50,17 @@ impl Viewport {
         view: &View,
         w: usize,
         theme: Theme,
-        buffer_hint: Option<&str>,
+        buffer_hint: &str,
     ) -> String {
         let mode = match view.mode() {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
             Mode::Visual { .. } => "VISUAL",
         };
-        let hint = if let Some(keys) = buffer_hint {
-            if w < 8 {
-                mode[..1].to_owned()
-            } else {
-                format!("{mode} · {keys}")
-            }
+        let hint = if w < 8 {
+            mode[..1].to_owned()
         } else {
-            match w {
-                28.. => format!("{mode} · F3 return · F5 park"),
-                24.. => format!("{mode} F3 return F5 park"),
-                16.. => format!("{mode} F3 return"),
-                9.. => format!("{mode} F3"),
-                4.. => format!("{} F3", &mode[..1]),
-                _ => mode[..1].to_owned(),
-            }
+            format!("{mode} · {buffer_hint}")
         };
         layout::paint(
             &layout::padded(&hint, w),

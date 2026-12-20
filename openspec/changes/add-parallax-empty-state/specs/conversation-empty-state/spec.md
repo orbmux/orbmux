@@ -52,7 +52,7 @@ The client SHALL draw only in unused conversation rows. Editors, pickers, comman
 
 #### Scenario: Edit outside the ordinary composer
 
-- **WHEN** the user opens F3, Ctrl+G or a provider picker over a fresh prompt
+- **WHEN** the user opens the external editor with Ctrl+G or selects a provider over a fresh prompt
 - **THEN** the other view owns the pane without the logo
 - **AND** returning to an empty prompt restores it, while returning with edited text keeps it hidden
 

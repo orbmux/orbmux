@@ -103,8 +103,8 @@ enum Position {
 
 /// Keep one view per thread and viewing client. New snapshots can reuse its draft and scroll.
 #[derive(Default)]
-pub struct ThreadView<D> {
-    pub draft: Option<D>,
+pub struct ThreadView {
+    pub draft: Option<String>,
     pub reply_parked: bool,
     pub selecting_command: bool,
     pub first_prompt: bool,
@@ -114,7 +114,7 @@ pub struct ThreadView<D> {
     expanded: HashSet<usize>,
 }
 
-impl<D: std::ops::Deref<Target = str>> ThreadView<D> {
+impl ThreadView {
     /// Toggle the run of consecutive tools starting at this transcript entry.
     pub fn toggle_tools(&mut self, first_entry: usize) {
         if !self.expanded.insert(first_entry) {
@@ -533,7 +533,6 @@ impl<D: std::ops::Deref<Target = str>> ThreadView<D> {
         };
         let mut hints = vec![hint];
         if writing {
-            hints.push("F3 Vim".into());
             hints.push("Ctrl+G editor".into());
         }
         if matches!(body.anchor, Anchor::Review(_)) && self.draft.is_none() && !body.parked_draft {
