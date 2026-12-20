@@ -14,6 +14,8 @@ Run `orbmux` from a terminal to attach to the local orb. The first client starts
 
 The orb stores its own sessions. Press `s` on the dashboard, then `n`, type a name, and press `Enter`. The new session opens with no threads. Press `n` there to start its first thread. Each session keeps its identity across renames and daemon restarts.
 
+When you quit the dashboard or detach from tmux, Orbmux remembers the last session you opened in the focused pane. The next dashboard for that orb shows only that session’s active threads. Press `Esc` to choose another session or `Esc` twice to see all active sessions. If there’s no saved session or it’s no longer active, the dashboard shows all active sessions.
+
 Press a bracketed digit to open that row immediately. For example, `s` then `2` opens session `[2]`, and pressing `1` there opens its thread `[1]`. In a thread reader, `prefix` then a digit switches threads using the numbers from the thread list. The standalone prefix is `Ctrl+b`. Numbering starts at `0` or at your tmux session’s `base-index`. Use the arrows and `Enter` for rows beyond `9`.
 
 In a reader, press the prefix by itself to see the current session’s threads with your thread highlighted. Press a displayed digit, or use the arrows and `Enter`, to open a thread. Your unsent reply stays with its thread.
