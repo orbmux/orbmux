@@ -57,7 +57,7 @@ fn canvas_worklog_reflows_and_updates_counts_without_touching_the_editor() {
     tm.shows(&pane, "! note!");
     tm.keys(&pane, &["C-a", "%"]);
     tm.shows(&pane, "▶ Pane 2");
-    tm.keys(&pane, &["n", "kept private", "F3"]);
+    tm.keys(&pane, &["n", "kept private"]);
     tm.shows(&pane, "kept private");
     tm.shows(&pane, "! note!");
     tm.keys(&pane, &["C-a", "Left", "C-a", "z"]);
@@ -262,7 +262,7 @@ fn scratch_shares_text_across_panes_but_keeps_selections_and_private_drafts_loca
     assert!(!tm.capture(&pane).contains("bravo"));
     tm.keys(&pane, &["C-a", "o", "u"]);
     tm.shows(&pane, "bravo");
-    tm.keys(&pane, &["C-a", "z", "q", "n", "my private prompt", "F3"]);
+    tm.keys(&pane, &["C-a", "z", "q", "n", "my private prompt"]);
     tm.shows(&pane, "my private prompt");
     tm.shows(&pane, "bravo");
     tm.keys(&pane, &["C-a", "Left", "t"]);

@@ -405,40 +405,32 @@ fn thread_new_opens_the_same_empty_composer_as_the_prefix_in_clean_mode() {
 }
 
 #[test]
-fn native_prompt_keeps_undo_until_ordinary_input_and_sends_only_after_review() {
+fn f3_leaves_the_prompt_in_the_composer_and_ctrl_g_edits_without_sending() {
     let mut orb = Orb::new();
     orb.start();
     let threads = orb.run(&["list"]);
     let tm = plug::client(&orb, &orb.dir);
+    tm.run(&[
+        "set-environment",
+        "-g",
+        "EDITOR",
+        r#"sh -c 'echo Checklist >> "$1"' editor"#,
+    ]);
     let pane = tm.dashboard(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["?"]);
+    tm.shows(&pane, "Ctrl+G edit prompt");
+    assert!(!tm.capture(&pane).contains("F3"));
+    tm.keys(&pane, &["Escape"]);
     tm.command(&pane, "ThreadNew");
     tm.shows(&pane, "New thread / default");
-    tm.keys(&pane, &["Build docs?", "F3"]);
-    tm.shows(&pane, "NORMAL");
-    tm.shows(&pane, "F3 return");
-    tm.keys(&pane, &["x", "F3"]);
-    tm.shows(&pane, "F3 Vim");
-    let draft = tm.capture(&pane);
-    assert!(
-        draft.contains("› Build docs") && !draft.contains("docs?"),
-        "{draft}"
-    );
-
-    tm.keys(&pane, &["F3", "u"]);
-    tm.shows(&pane, "Build docs?");
-    tm.keys(&pane, &["C-r", "F3"]);
-    tm.shows(&pane, "F3 Vim");
-    tm.keys(&pane, &[" now", "F3", "u", "A", "Enter", "xChecklist"]);
-    tm.shows(&pane, "INSERT");
-    tm.shows(&pane, "Build docs now");
-    tm.shows(&pane, "xChecklist");
-    tm.keys(&pane, &["Escape"]);
-    tm.shows(&pane, "NORMAL");
-    tm.keys(&pane, &["gg", "Enter", "0", "x", "F3"]);
-    tm.shows(&pane, "F3 Vim");
+    tm.shows(&pane, "Ctrl+G editor");
+    assert!(!tm.capture(&pane).contains("F3"));
+    tm.keys(&pane, &["Build docs", "F3", " now"]);
     tm.shows(&pane, "› Build docs now");
+    tm.keys(&pane, &["C-g"]);
     tm.shows(&pane, "Checklist");
+    tm.shows(&pane, "› Build docs now");
     assert_eq!(orb.run(&["list"]), threads);
     let launches = orb.dir.join("launches");
     assert!(!launches.exists());
@@ -453,7 +445,7 @@ fn native_prompt_keeps_undo_until_ordinary_input_and_sends_only_after_review() {
 }
 
 #[test]
-fn native_prompt_pastes_literally_and_parks_on_the_chosen_host_without_sending() {
+fn prompt_pastes_literally_and_parks_on_the_chosen_host_without_sending() {
     let mut orb = hosts::orb("laptop", &[]);
     let mut dev = hosts::orb("devbox", &["laptop"]);
     hosts::link(&orb, &dev);
@@ -467,33 +459,26 @@ fn native_prompt_pastes_literally_and_parks_on_the_chosen_host_without_sending()
     tm.command(&pane, "ThreadNew");
     tm.shows(&pane, "New thread / main");
     tm.shows(&pane, "⣿⣿");
-    tm.keys(&pane, &["F3"]);
-    tm.shows(&pane, "NORMAL");
-    assert!(!tm.capture(&pane).contains('⣿'));
 
     // tmux paste-buffer can rewrite ESC. Send the exact bracketed terminal input.
     let paste = "Inspect docs\r\n:ThreadNew\rdd \x1b[2J<F5>";
-    tm.run(&[
-        "send-keys",
-        "-t",
-        &pane,
-        "-l",
-        &format!("\x1b[200~{paste}\x1b[201~"),
-    ]);
+    let paste = format!("\x1b[200~{paste}\x1b[201~");
+    tm.run(&["send-keys", "-t", &pane, "-l", &paste]);
     tm.shows(&pane, "<F5>");
     let edited = tm.capture(&pane);
     assert!(
         edited.contains("Inspect docs") && edited.contains(":ThreadNew"),
         "{edited}"
     );
-    tm.keys(&pane, &["u", "F3"]);
-    tm.shows(&pane, "F3 Vim");
+    assert!(!edited.contains('⣿'));
+    tm.keys(&pane, &["C-u"]);
+    tm.shows(&pane, "⣿⣿");
     let empty = tm.capture(&pane);
-    assert!(empty.contains("⣿⣿"), "{empty}");
     for line in ["Inspect docs", ":ThreadNew", "<F5>"] {
         assert!(!empty.contains(line), "{empty}");
     }
-    tm.keys(&pane, &["F3", "C-r", "A", "!"]);
+    tm.run(&["send-keys", "-t", &pane, "-l", &paste]);
+    tm.keys(&pane, &["!"]);
     tm.shows(&pane, "<F5>!");
     tm.keys(&pane, &["F5"]);
     tm.shows(&pane, "Run this thread on");
@@ -522,37 +507,23 @@ fn native_prompt_pastes_literally_and_parks_on_the_chosen_host_without_sending()
 }
 
 #[test]
-fn native_reply_owns_keys_over_commands_and_parks_without_running_them() {
+fn f3_keeps_the_command_picker_open_without_running_a_command() {
     let mut orb = Orb::new();
     orb.start();
     orb.run(&["say", "Open command session"]);
-    personal(
-        &orb,
-        &format!("{WAITING}\norb.keymap.set('<prefix>W', '<cmd>Waiting<cr>')"),
-    );
     let tm = plug::client(&orb, &orb.dir);
     let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
     tm.shows(&pane, "Turn finished");
-    tm.keys(&pane, &["/commands"]);
+    tm.keys(&pane, &["/comm", "F3", "ands"]);
+    tm.shows(&pane, "› /commands");
     tm.shows(&pane, "Tab complete");
-    tm.keys(&pane, &["F3"]);
-    tm.shows(&pane, "NORMAL");
-    tm.keys(&pane, &["Enter", "C-b", "W", "C-b", "c", "C-b", "d", "F5"]);
-    tm.shows(&pane, "Local draft");
-    tm.shows(&pane, "/commands");
-    tm.keys(&pane, &["i"]);
-    tm.shows(&pane, "Tab complete");
-    tm.keys(&pane, &["F3", "0", "x", "A", ":Waiting", "F5"]);
-    tm.shows(&pane, "commands:Waiting");
-    tm.shows(&pane, "Local draft");
-    tm.keys(&pane, &["i", "F3", "u", "u", "F3"]);
-    tm.shows(&pane, "Tab complete");
-    tm.shows(&pane, "/commands");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "i or Enter to reply");
     assert_eq!(orb.run(&["status"])["turns"].as_array().unwrap().len(), 1);
 }
 
 #[test]
-fn native_prompt_keeps_the_caret_in_the_last_row_when_a_notice_is_pending() {
+fn prompt_keeps_the_caret_in_the_last_row_when_a_notice_is_pending() {
     use std::time::{Duration, Instant};
 
     let mut orb = Orb::new();
@@ -560,8 +531,8 @@ fn native_prompt_keeps_the_caret_in_the_last_row_when_a_notice_is_pending() {
     let tm = plug::client(&orb, &orb.dir);
     let pane = tm.dashboard(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
-    tm.keys(&pane, &["n", "draft", "F3"]);
-    tm.shows(&pane, "NORMAL");
+    tm.keys(&pane, &["n", "draft"]);
+    tm.shows(&pane, "› draft");
     tm.run(&["resize-window", "-t", &pane, "-x", "40", "-y", "6"]);
     tm.keys(&pane, &["C-b", "%"]);
     tm.shows(&pane, "Pane too small to split");
@@ -578,7 +549,7 @@ fn native_prompt_keeps_the_caret_in_the_last_row_when_a_notice_is_pending() {
             &pane,
             "#{cursor_flag} #{cursor_y} #{cursor_x}",
         ]);
-        if frame == "draft" && cursor == "1 0 4" {
+        if frame == "› draft" && cursor == "1 0 7" {
             break;
         }
         assert!(Instant::now() < deadline, "{frame:?}, cursor {cursor}");
