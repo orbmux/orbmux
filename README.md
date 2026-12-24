@@ -34,11 +34,29 @@ In the composer or a parked draft, press **F2** to choose a provider. Use **Tab*
 
 The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbmux -c /path/to/orb.json` for another orb, `orbmux start` to start the daemon in the background, or `orbmux serve` to run it in the foreground. Background startup writes to `orb.log` beside the config. [Orb configuration](#run-a-thread-with-codex)
 
+The [Wayland watcher](docs/public-protocol.md#get-wayland-notifications) alerts once when an online thread needs you. It leaves focus in your current terminal. The [editor example](docs/public-protocol.md#pipe-an-editor-selection-into-a-draft) pipes selected text into a private draft from Vim, Neovim, Emacs or another editor.
+
+With the dashboard closed, a notification service can [find waiting threads in one workspace](docs/public-protocol.md#grant-access-to-one-workspace) and [follow changes](docs/public-protocol.md#follow-thread-events) with a read-only v1 grant. Try `orbmux events subscribe --snapshot` on the local orb. Editors can [prepare a private draft from stdin](docs/public-protocol.md#compose-from-stdin) with a separate grant. Issue a dedicated token with `orbmux integration grant` and remove access with `orbmux integration revoke`. Keep `orb.json` and its operator token private.
+
+To [share a thread across editors](docs/public-protocol.md#bind-a-checkout-to-a-thread), run `orbmux bindings set --project . --thread HOST/ID` in a Git checkout. Check the target with `orbmux bindings resolve --project .` before using `orbmux conversation --project .`. An editor can pin a different thread for one buffer. Linked worktrees have independent bindings.
+
+With a [public mesh](docs/public-protocol.md#connect-two-orbs), run `orbmux routes --host devbox` to see which path your local orb selected, then `orbmux conversation --thread devbox/main` to read through that path. Several paths to the same thread still produce one row in `orbmux threads list`. To connect directly through a configured loopback endpoint, use a [pinned profile](docs/public-protocol.md#connect-directly-with-a-profile). The dashboard and `orbmux hosts` continue to use the [operator host tree](#place-a-thread-on-a-descendant).
+
+To [retry a prompt safely](docs/public-protocol.md#retry-a-prompt-safely), supply `--operation-id UUID` on the first `compose` or `submit` and keep that ID with the exact input. If a relay loses the reply, the local orb can recover the receipt through one other authorized path without starting a second turn.
+
+To [queue work while offline](docs/public-protocol.md#queue-work-while-offline), use `orbmux queue add` for a remote thread your orb has already seen. By default, the local orb holds the submission until you run `orbmux queue release`, even if the destination reconnects. Failed submissions never enter the queue automatically.
+
 ### Back up or upgrade an orb
 
 Let active turns finish and stop the daemon before copying its configuration directory. Keep `state.json` and `state.wal` (when present) together. The snapshot contains the catalog. The journal holds recent streamed output, provider readings and teammate reports until the next snapshot. The daemon replays it on startup before recovering interrupted turns.
 
-The first startup upgrades older catalogs to version 10. Keep a private backup from before the upgrade if you need to roll back. Earlier binaries cannot read version 10. To see the latest state of a running orb, use `orbmux status`.
+If you include `private-drafts/` in a backup, close clients first and protect the backup like the original. It can contain unsent text or copies of drafts you later discarded.
+
+Restoring an old `integrations.json` can reactivate revoked grants. Before restarting, review `orbmux integration list` and the restored workspace memberships, then revoke any unwanted grants.
+
+The first startup upgrades older catalogs to **version 13** and replays journal entries from versions 10 through 12. Earlier binaries cannot read version 13. Keep a private backup from before the upgrade for rollback. Protect snapshots and backups because they can contain queued prompt text even after the live queue has cleared it. After restoring a backup, check each checkout's saved target with `orbmux bindings resolve --project .` before submitting work.
+
+**Restoring an old snapshot can bring back pending work** that you later cancelled or delivered. It also loses prompt operation records created since the backup. Before restarting a restored orb, set `offline.default` to `review` and remove any `auto` overrides in `offline.hosts`. Run `orbmux queue list` on the origin and check the execution threads before releasing or resubmitting work. To see the latest state of a running orb, use `orbmux status`.
 
 ## Split the Orbmux view
 
@@ -51,15 +69,29 @@ Press the prefix (standalone default `Ctrl+b`), release it, then press a key bel
 | Arrow key | Focus a neighboring pane |
 | `o` | Cycle through panes |
 | `z` | Zoom the focused pane or restore the layout |
-| `x` then `y` | Close the focused pane and discard its unsent edits |
+| `x` then `y` | Close the focused pane and keep its [private drafts](#recover-a-private-draft) |
 
-Each pane keeps its own selection, scroll position and unsent text. Closing a pane leaves its threads running. The last pane stays open. If the terminal shrinks too far, Orbmux shows just the focused pane until the layout fits again.
+Each pane keeps its own selection, caret and scroll position. Two panes editing the same reply share the text and undo history. Closing a pane leaves its threads running. The last pane stays open. If the terminal shrinks too far, Orbmux shows just the focused pane until the layout fits again.
 
 The layout belongs to this client and survives switching to tmux and back. Dedicated tmux thread tabs use tmux’s own pane commands.
+
+### Switch client tabs
+
+Run `:Tab new review` to open a second layout inside Orbmux. Use `:Tab prev` to return to your original selection and `:Tab next` to switch back. Each tab keeps its own splits, filters and zoom. Closing a tab with `:Tab close` and `y` leaves agents running and tmux windows unchanged. See [Switch client tabs](docs/plugins.md#switch-client-tabs) or run `:help tabs` for prefix mappings.
 
 ## Add a client command with Plug
 
 Run [`:help`](docs/plugins.md#find-help-offline) to search the plugin API offline. Try `:help statusline` or `:help literal search`, press `e` to read the bundled example and Esc to return to your draft. Help works with `orbmux --clean`.
+
+Run [`orbmux plug guide`](docs/plugin-authoring.md) to read the offline walkthrough. Start with `orbmux plug new my-board`, edit the board in the playground and replay an agent question. Use [`:checkhealth`](docs/plugins.md#check-plugin-health) to check command owners, approvals and available tools. The [Preferences example](docs/plugins.md#save-local-preferences) shows how to save a setting and follow changes from a second client. The [shared board example](docs/plugins.md#try-the-board) shows how to grant access to one workspace, follow edits from a second client and [keep edits during a disconnect](docs/plugins.md#edit-shared-records-offline). The [merge example](docs/plugins.md#compare-a-three-way-merge-with-manual-review) compares a Lua resolver with manual review of the same competing edits.
+
+Run [`:Inspect`](docs/plugins.md#trace-a-key-to-its-lua-registration) to find which Lua callback handles a key in the focused window. Enter opens a verified local source in your editor. Use [`:Messages level=warn`](docs/plugins.md#filter-logs-and-failures) to read warnings in this client.
+
+Try [`:lua =orb.api_version`](docs/plugins.md#try-lua-in-the-client) for a quick result. Open `:Lua` to edit with Vim keys. Press Enter to run a line or Visual selection, then `q` to return to your draft. See `:help console` for a bundled example.
+
+Use [`:Lua NAME`](docs/plugins.md#debug-a-live-plugin) to inspect or edit values that an approved local development plugin exposes with `orb.dev.expose`. Try the [Counter](examples/debug.orbmux/plugin/debug.lua) in the playground and reload it to undo a live edit.
+
+From the checkout, run `orbmux plug playground examples/kanban.orbmux --command Kanban` to [try the board with synthetic threads](docs/plugins.md#open-a-plugin-in-the-terminal-playground). Save a Lua edit to refresh the board, or [replay a question and a reconnect](docs/plugins.md#replay-a-question-and-a-reconnect) in the terminal and CI. Ctrl+C exits. In a live client, [`:Plug dev NAME`](docs/plugins.md#watch-a-local-plugin) watches an approved local plugin until you stop the watch or exit.
 
 Copy [waiting.lua](examples/waiting.orbmux/plugin/waiting.lua) to `~/.config/orbmux/plugin/waiting.lua`. In a dashboard list or reader in navigation mode, run `:Plug reload` and then `:Waiting` to see which threads need your input. Personal scripts run automatically, so review them before copying.
 
@@ -68,6 +100,32 @@ For a [scratchpad](docs/plugins.md#edit-a-scratchpad), copy [scratch.lua](exampl
 For notes with live agent counts, copy [worklog.lua](examples/worklog.orbmux/plugin/worklog.lua) to `~/.config/orbmux/plugin/worklog.lua`, run `:Plug reload` and type `:Worklog`. The [canvas](docs/plugins.md#draw-around-a-buffer) moves the counts from a column beside your notes into the heading as you narrow the pane. Press `!` in Normal mode to flag a line.
 
 For a [read-only agent board](docs/plugins.md#read-the-agent-board), copy [board.lua](examples/board.orbmux/plugin/board.lua) to `~/.config/orbmux/plugin/board.lua`, run `:Plug reload` and type `:AgentBoard`. The board shows live counts for eight thread states. Press `q` to close.
+
+To try [selectable rows and cards](docs/plugins.md#select-rows-and-cards), copy [regions.lua](examples/regions.orbmux/plugin/regions.lua) to `~/.config/orbmux/plugin/regions.lua`, run `:Plug reload` and type `:Steps`. The script defines how `j` and `k` move. Orbmux keeps the selected item in view. See `:help regions` for the API.
+
+Try the [Kanban board](docs/plugins.md#navigate-the-kanban-board) with `python3 examples/dashboard_demo.py --kanban` from the checkout. Run `:Kanban`, move between groups with `h/l`, select a card with `j/k` and filter with `/`. Press Enter to open a thread and Backspace in reader navigation mode to return. The demo uses a temporary copy of [kanban.lua](examples/kanban.orbmux/plugin/kanban.lua).
+
+The [default Lua dashboard](src/plugins/bundled/dashboard.lua) ships inside Orbmux. Run `:help bundled-dashboard` and press `e` to read it offline, or use `orbmux plug source dashboard` in a shell to [make your own copy](docs/plugins.md#customize-the-bundled-dashboard). Replacing the dashboard keeps your reader and composer unchanged.
+
+[Customize the conversation reader](docs/plugins.md#customize-the-conversation-reader) independently with `orbmux plug source reader`. The [bundled Lua reader](src/plugins/bundled/reader.lua) displays live replies without transcript access. Use `:help orb.ui.reader` for layout options and text permissions.
+
+[Customize the prompt composer](docs/plugins.md#customize-the-prompt-composer) with `orbmux plug source composer`. The [bundled composer](src/plugins/bundled/composer.lua) uses ordinary typing. A replacement can opt into native Vim editing and arrange controls around the private editor. Ctrl+G still opens your external editor for review.
+
+[Customize a view](docs/plugins.md#customize-a-view) in `init.lua` with `plug.style`. The [example](examples/interface-style/init.lua) changes dashboard colors, shows how many threads need your input and maps `b` to start a thread. Run `:Plug reload` and inspect the active keys with `:help bindings`.
+
+[Replace all three roles](docs/plugins.md#replace-all-three-roles) in a temporary profile. Start with the dashboard, then add a reader that follows your selection and a composer with compact controls. Open `:help interfaces` for the [configuration](examples/interfaces/init.lua) and the [personal script](examples/interfaces/plugin/route.lua) that returns you to the dashboard when a thread needs attention.
+
+To [try a different dashboard](docs/plugins.md#start-in-a-lua-dashboard), run `python3 examples/dashboard_demo.py --dashboard`. The demo selects [dashboard.lua](examples/dashboard.orbmux/plugin/dashboard.lua) in a temporary profile. Filter with `/`, move with `j/k`, open with Enter and press Backspace in reader navigation mode to return to the same selection.
+
+To [manage sessions from a Lua dashboard](docs/plugins.md#manage-sessions-from-a-lua-dashboard), try [actions.lua](examples/dashboard-actions.orbmux/plugin/actions.lua). Press `s` to name an empty session, select it with `j/k` and press `n` to compose. Orbmux keeps names, prompts and confirmations in its own forms.
+
+Try [three windows in one tmux pane](docs/plugins.md#arrange-windows) with `python3 examples/dashboard_demo.py --layout`. Press your prefix then `H`, `L` or `J` for threads, notes or activity. Use `:Window zoom` to zoom and restore, and `:help windows` for the layout configuration.
+
+Try [connecting independent plugins](docs/plugins.md#connect-plugin-views) with `python3 examples/dashboard_demo.py --connections`. Move with `j/k` to preview a thread and its session. Press Enter to open the reader beside the list and Backspace in navigation mode to return. Your [personal script](examples/connections/plugin/links.lua) chooses which windows follow the selection.
+
+The [live thread example](docs/plugins.md#open-a-thread-from-a-region) binds each row to a thread in your workspace. Press Enter to open the reader and Backspace in navigation mode to return to the same selection.
+
+[Filterable views](docs/plugins.md#filter-a-live-view) use `/` to search in place. Press Enter to apply or Esc to cancel. Trusted plugins can search [optional conversation excerpts](docs/plugins.md#allow-conversation-excerpts) with your permission. Unsent drafts stay private.
 
 Use [placement rules](docs/plugins.md#choose-where-a-plugin-opens) in `~/.config/orbmux/init.lua` to open Scratch in a popup or the board in a split beside a conversation. Run `:help placement` and press `e` for the example.
 
@@ -91,7 +149,7 @@ To share `:Waiting`, publish the same `plugin/waiting.lua` in a Git repository. 
 require("plug").setup({ "alice/waiting.orbmux" })
 ```
 
-Run `:Plug install` and review the source, commit and plugin access before confirming. `:Plug` manages local client extensions. In a Codex prompt, `/plugins` still browses the execution host’s plugins. Use `orbmux --clean` to start without user Lua. See [Writing and managing plugins](docs/plugins.md) for configuration, Lua APIs and recovery.
+Run `:Plug install` and review the source, commit and plugin access before confirming. `:Plug` manages local client extensions. In a Codex prompt, `/plugins` still browses the execution host’s plugins. Use `orbmux --clean` to open the recovery dashboard without running any Lua. See [Writing and managing plugins](docs/plugins.md) for configuration, Lua APIs and recovery.
 
 ## Use Orbmux with the tmux Plugin Manager
 
@@ -113,13 +171,15 @@ The plugin builds the client with Cargo. It requires Rust 1.89+ and tmux with `d
 
 1. In tmux, press **`prefix a`**. The terminal switches to the standalone Orbmux client. Tmux keeps its sessions, windows and panes.
 2. In Orbmux, select a thread and press `Enter` to read it. Press `i` to reply, `prefix c` to compose a new thread, `prefix s` to browse sessions, or `prefix w` to choose a workspace.
-3. Use **`prefix a`** to return to the tmux pane you left. Switching back to Orbmux restores that terminal’s reader, scroll position and unsent text.
+3. Use **`prefix a`** to return to the tmux pane you left. By default, switching back to Orbmux restores that terminal’s reader, scroll position and unsent text.
+
+To see the dashboard when an agent needs you, use the [two-file attachment example](docs/plugins.md#choose-what-opens-on-attachment) or run `:help attach`. A notification leaves you in tmux until you press `prefix a`. From the dashboard, `:Tab resume` brings back your suspended draft.
 
 Use ↑/↓ or `Page Up`/`Page Down` to scroll a thread. While scrolled up, press `Esc` to jump to the bottom and follow new output. At the bottom, `Esc` interrupts a running turn and keeps its partial reply. An open composer or menu handles `Esc` first.
 
 In the dashboard reader, `Backspace` returns to the list from any scroll position. Once the turn ends, `Esc` at the bottom also returns to the list.
 
-Press `F5` to keep a follow-up draft in the current client until you close it. Press `i` to resume editing or `Enter` to send it.
+**Esc now closes the composer and keeps the draft.** Press `i` in the same thread to continue. Use [`:Drafts`](#recover-a-private-draft) for a new prompt that has no thread yet. To erase a draft, close the composer and run `:DraftDiscard` from its reader. Confirm with `y` or cancel with `n`.
 
 When the reader shows **Turn finished**, press `i` or `Enter` to reply, type your message, then press `Enter` to send it in the same thread. This also works when the agent asks a question in its final message.
 
@@ -140,6 +200,24 @@ If detaching would destroy the source session through `destroy-unattached` or st
 Add `set -g @orbmux-thread-key T` to your tmux configuration before TPM loads to enable `prefix T`. Press a session’s displayed digit or select it with the arrows and `Enter`, then confirm the machine that will run its thread. The reader opens in a window in your current tmux session. Use `prefix` and the tmux window number to return to that tab, or `prefix ,` to rename it.
 
 When upgrading from `@orbmux-native-sessions on`, reload the plugin and restart the orb daemon with the updated binary. The upgrade moves empty sessions with a saved tmux registration to **Archived**. It preserves sessions with threads or checkouts and waits for offline descendants before checking their membership. You can restore an archived session with `r`. In catalogs that already discarded the registration, select any unwanted entry in **Sessions** and press `a` to archive it.
+
+### Recover a private draft
+
+Orbmux saves unsent text and the last active caret on this machine. Open the same reply in two windows or tabs of one client to edit one document with separate carets and scroll positions. Use the arrow keys, `Home` and `End` to move, `Alt+Enter` for a new line and `Ctrl+Z` / `Ctrl+Y` to undo or redo edits from either window. Undo history lasts until the client exits.
+
+| What you want to do | How |
+| --- | --- |
+| Continue after a restart | Reopen the thread and press `i`. For an answer, select the original question with `Tab` first. |
+| Recover a new prompt | Run `:Drafts` from the dashboard or reader. Use `j` / `k` to select a draft, `Enter` to review it with its saved session and provider, or `Esc` to go back. Opening it creates no thread. |
+| Park instead of sending | `F5` parks a new or first prompt on the daemon. For a follow-up or answer, `F5` keeps a local draft in the reader. Press `i` to edit it again. |
+| Discard one version | In `:Drafts`, press `D` and confirm with `y`. This clears the selected revision and its undo history across views. Parked prompts and separate external drafts remain intact. |
+| Retry a failed save | Keep the client open, correct the storage problem and press `r` in `:Drafts`. |
+
+If two clients edit the same saved revision, review both copies in `:Drafts`. **Check the thread before resending an uncertain submission.** Orbmux never retries it automatically. Answers to closed questions remain in the private list and cannot be sent to a new question.
+
+The client saves plaintext in `private-drafts/<host>+<id>.json` under the directory containing the local orb configuration. Only the owner can access the directory and file. See [draft recovery and plugin access](docs/plugins.md#recover-and-discard-private-drafts) or `:help drafts`.
+
+**Plugins have no draft access by default.** Try the [selection formatter](docs/plugins.md#grant-a-plugin-access-to-a-draft) with `read` and `edit` permission. Press `Ctrl+O` in the composer to open the command line. Review the plugin, its dependencies and the draft before granting access. The formatter can read the entire draft, even when you select one word. Sending requires a separate `submit` grant.
 
 ## Try one thread from draft to accepted result
 
@@ -191,6 +269,29 @@ Run `cargo test --locked` for the automated checks. Each feature also has a focu
 | ORB-35 · Draw around the native editor and test live counts, clipping and recovery | `cargo test --locked --bin orbmux --test plug_test --test plugin_buffers canvas_` |
 | ORB-36 · Place plugin buffers in panes, splits and popups in real tmux | `cargo test --locked --test plugin_placement` |
 | ORB-37 · Try the read-only board and Scratch at 50 and 120 columns | `cargo test --locked --test plugin_examples --test plug_test --test plug_client` |
+| ORB-42 · Navigate, filter and change Kanban in Lua | `cargo test --locked --test plugin_kanban --test plug_test` |
+| ORB-43 · Discover public operations and list active threads | `cargo test --locked --test public_protocol` |
+| ORB-44 · Grant, scope and revoke integration access | `cargo test --locked --test integration_permissions --test integration_scopes` |
+| ORB-45 · Use the scoped CLI, read conversations and prepare or submit prompts | `cargo test --locked --test universal_cli` |
+| ORB-46 · Subscribe to public thread events and resume after a disconnect | `cargo test --locked --test event_subscriptions --test event_cli` |
+| ORB-47 · Discover and inspect multiple paths, route a request and verify a direct profile | `cargo test --locked --test mesh_config --test mesh_routing --test mesh_cli` |
+| ORB-48 · Recover a lost prompt receipt through a second relay and verify one turn | `cargo test --locked --test prompt_operations --test operation_cli --test mesh_routing` |
+| ORB-49 · Review, release and cancel offline submissions across mesh reconnects | `cargo test --locked --test mesh_routing --test offline_cli --test queue_permissions` |
+| ORB-50 · Share a checkout binding across editors and override one buffer safely | `cargo test --locked --test project_bindings --test binding_cli` |
+| ORB-51 · [Run the desktop and editor examples across relay changes](docs/public-protocol.md#repeat-the-external-integration-checks) | `cargo test --locked --test external_examples` and `cargo test --locked --test mesh_routing external_integration_acceptance` |
+| ORB-52 · [Start in a Lua dashboard and return from a reader](docs/plugins.md#start-in-a-lua-dashboard) | `cargo test --locked --test plugin_dashboard --test terminal_switch` |
+| ORB-53 · [Arrange windows in one client](docs/plugins.md#arrange-windows) | `cargo test --locked --test window_layouts --test plugin_placement --test plugin_buffers --test terminal_switch` |
+| ORB-54 · [Switch client tabs and return from tmux](docs/plugins.md#switch-client-tabs) | `cargo test --locked --test client_tabs --test terminal_switch --test plugin_buffers --test plug_client` |
+| ORB-55 · [Connect independent plugin views](docs/plugins.md#connect-plugin-views) | `cargo test --locked --test plugin_connections --test connected_navigation --test plugin_live_regions --test plug_client --test plug_test` |
+| ORB-56 · [Choose what opens on attachment](docs/plugins.md#choose-what-opens-on-attachment) | `cargo test --locked --test client_attachment --test attachment_layouts --test terminal_switch --test tmux_roundtrip` |
+| ORB-57 · [Recover and discard private drafts](#recover-a-private-draft) | `cargo test --locked --test client_drafts --test thread_client --test terminal_switch --test plug_client` |
+| ORB-58 · [Grant a plugin access to one draft](docs/plugins.md#grant-a-plugin-access-to-a-draft) | `cargo test --locked --test plugin_draft_access --test plugin_draft_isolation --test plugin_buffers --test plugin_preview_access --test plug_client --test thread_client` |
+| ORB-59 · [Manage sessions from a Lua dashboard](docs/plugins.md#manage-sessions-from-a-lua-dashboard) | `cargo test --locked --test plugin_dashboard_actions --test plugin_dashboard_fixture --test plugin_dashboard_safety --test plugin_connections --test workspace_chooser --test archive_session --test delete_session --test pair_threads` |
+| ORB-60 · [Customize the bundled dashboard](docs/plugins.md#customize-the-bundled-dashboard) | `cargo test --locked --test bundled_dashboard --test plug_cli --test dashboard_rows --test thread_client --test plug_client --test terminal_switch` |
+| ORB-61 · [Customize the conversation reader](docs/plugins.md#customize-the-conversation-reader) | `cargo test --locked --test bundled_reader --test thread_client --test manual_review --test plugin_excerpts --test plugin_live_regions` |
+| ORB-62 · [Customize the prompt composer](docs/plugins.md#customize-the-prompt-composer) | `cargo test --locked --test bundled_composer --test composer_modes --test plug_client --test thread_client --test terminal_switch --test plugin_buffers` |
+| ORB-63 · [Customize a view](docs/plugins.md#customize-a-view) | `cargo test --locked --test interface_style --test plug_client --test plugin_placement --test plugin_examples` |
+| ORB-64 · [Repeat the author workflow](docs/decisions/interface-replacement.md) | `cargo test --locked --test interface_replacement --test plugin_examples --test plugin_kanban --test plug_test --test terminal_switch` |
 | Standalone daemon and terminal handoff with per-client drafts | `cargo test --locked --test terminal_switch` |
 | ORB-05 · Native keybindings, host confirmation, thread tabs and per-client pane return | `cargo test --locked --test tmux_roundtrip` |
 | ORB-06 · Remote placement, dashboard summaries and offline recovery | `cargo test --locked --test host_tree` |

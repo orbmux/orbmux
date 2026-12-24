@@ -53,6 +53,8 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 | [ORB-36](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | User-controlled placement | ORB-35 | `ultra` |
 | [ORB-37](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Test author workflows in tmux and document the examples | ORB-36 | `default` |
 
+The assignment queue continues with [interactive plugin views](../../tasks/programmable-orbmux.md#interactive-plugin-views) for ORB-38 through ORB-42, [public protocol and CLI](../../tasks/programmable-orbmux.md#public-protocol-and-cli) for ORB-43 through ORB-51, [replaceable interfaces](../../tasks/replaceable-interfaces.md) for ORB-52 through ORB-64 and [plugin development and storage](../../tasks/plugin-development.md) for ORB-65 through ORB-79. The roadmaps list dependencies and effort for each brief.
+
 **Copy into an agent session**, substituting any ready brief ID for ORB-01a.
 
 > Implement ORB-01a from `docs/superpowers/plans/2026-12-03-parallel-agent-tasks.md`. Read the shared contracts and your brief. Use its assigned files and start with its failing test. Coordinate shared wiring with the integration owner. Return the changed paths, exact test command and result, and the interface the next agent can use.
@@ -251,7 +253,7 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 
 The [programmable Orbmux backlog](../../tasks/programmable-orbmux.md) holds the briefs for ORB-20 through ORB-29. The [ORB-25 experiments](../../decisions/plugin-authoring.md) led to a [Lua status line](../../plugins.md#show-counts-while-reading), [callback diagnostics](../../plugins.md#debug-a-callback), [fixture tests](../../plugins.md#test-a-local-plugin-without-a-daemon) and [searchable offline help](../../plugins.md#find-help-offline) in ORB-26 through ORB-29.
 
-For ORB-30 onward, use the [native editing roadmap](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) to find the active OpenSpec change. Follow its proposal, spec, design and task list. Record implementation progress in that change.
+For ORB-30 onward, use the [phase roadmap](../../tasks/programmable-orbmux.md#roadmap) to find the active OpenSpec change. Follow its proposal, spec, design and task list. Record implementation progress in that change.
 
 ## Review focus
 
