@@ -15,13 +15,16 @@ impl View {
         let Some(register) = &buffer.unnamed else {
             return Ok(None);
         };
-        if register.text.is_empty()
-            || count == 0
-            || (count > 1 && count > MAX_REPEATED_BYTES / register.text.len())
-        {
+        if register.text.is_empty() || count == 0 {
             return Ok(None);
         }
-
+        // Check before allocating. replace() will also account for the range
+        // being overwritten and any added line separators.
+        let bytes = register.text.len().saturating_mul(count);
+        buffer.check_size(bytes)?;
+        if count > 1 && bytes > MAX_REPEATED_BYTES {
+            return Ok(None);
+        }
         let linewise = register.linewise;
         let mut text = register.text.repeat(count);
         let cursor = self.caret.position;

@@ -18,6 +18,13 @@ impl Document {
         }
     }
 
+    /// Start empty so every state reachable through undo also fits the limit.
+    pub fn bounded(max_bytes: usize) -> Self {
+        let mut document = Self::new(String::new());
+        document.buffer.max_bytes = Some(max_bytes);
+        document
+    }
+
     pub fn open(&mut self) -> u64 {
         self.next_id += 1;
         let view = View::new(&self.buffer, Caret::at(0, 0)).expect("every buffer has a first line");
@@ -46,6 +53,20 @@ impl Document {
             .line(self.view(id).caret.position.line)
             .unwrap()
             .1
+    }
+
+    /// Host commands must not interrupt typing or an unfinished Vim command.
+    pub fn selection_or_line(&self, id: u64) -> Result<Option<&str>> {
+        let view = self.view(id);
+        if !view.pending.idle() || view.mode == Mode::Insert {
+            return Ok(None);
+        }
+        let Some(range) = view.selection(&self.buffer)? else {
+            return Ok(Some(self.current_line(id)));
+        };
+        let start = self.buffer.byte_offset(range.start)?;
+        let end = self.buffer.byte_offset(range.end)?;
+        Ok(Some(&self.buffer.text()[start..end]))
     }
 
     pub fn input(&mut self, id: u64, key: Key<'_>) -> Result<()> {
@@ -97,18 +118,11 @@ impl Document {
         };
         let rebase = |byte| self.buffer.caret_after(change.rebase(byte)).position;
         for (other, cursor, anchor) in peers {
-            let view = self.views.get_mut(&other).unwrap();
-            // A vertical motion can have a goal beyond a short line.
-            view.caret.position = rebase(cursor);
-            if let Some(anchor) = anchor {
-                view.mode = Mode::Visual {
-                    anchor: rebase(anchor),
-                };
-            } else if view.mode == Mode::Normal {
-                view.caret = self.buffer.normal_cursor(view.caret);
-            }
-            view.insert = None;
-            view.observed = self.buffer.stamp();
+            self.views.get_mut(&other).unwrap().rebase(
+                &self.buffer,
+                rebase(cursor),
+                anchor.map(rebase),
+            );
         }
         Ok(())
     }

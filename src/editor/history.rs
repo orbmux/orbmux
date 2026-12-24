@@ -1,6 +1,6 @@
 //! Buffer-local history. The cursor in the deque separates undo from redo.
 
-use super::{Buffer, Caret, Change, Splice};
+use super::{Buffer, Caret, Change, EditRange, Splice};
 use std::collections::VecDeque;
 
 const MAX_STEPS: usize = 100;
@@ -24,6 +24,8 @@ pub(super) struct Stamp {
 
 struct Step {
     edit: Splice,
+    // Rebase other views through each part of a batch, including on undo.
+    ranges: Vec<EditRange>,
     before: Caret,
     after: Caret,
 }
@@ -120,6 +122,7 @@ impl Buffer {
         }
         history.steps.push_back(Step {
             edit: change.splice.clone(),
+            ranges: change.steps.clone(),
             before,
             after,
         });
@@ -148,7 +151,17 @@ impl Buffer {
             if !redo {
                 std::mem::swap(&mut edit.inserted, &mut edit.removed);
             }
-            if count > 1 {
+            if !step.ranges.is_empty() {
+                if redo {
+                    steps.extend_from_slice(&step.ranges);
+                } else {
+                    steps.extend(step.ranges.iter().rev().map(|range| EditRange {
+                        start: range.start,
+                        old_end: range.new_end,
+                        new_end: range.old_end,
+                    }));
+                }
+            } else if count > 1 {
                 steps.push(edit.extent());
             }
             self.text

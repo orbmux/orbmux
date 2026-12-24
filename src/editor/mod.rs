@@ -6,6 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
+pub(crate) mod composer;
 mod history;
 pub(crate) mod vim;
 
@@ -24,13 +25,6 @@ pub(crate) struct Caret {
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Vim jumps vertically by count instead of stepping line by line"
-    )
-)]
 pub(crate) enum Direction {
     Left,
     Right,
@@ -49,6 +43,7 @@ impl Caret {
 
 pub(crate) struct Buffer {
     text: String,
+    max_bytes: Option<usize>,
     id: Uuid,
     revision: u64,
     latest_edit: u64,
@@ -77,7 +72,7 @@ pub(crate) struct Change {
     predecessor: u64,
     before: Caret,
     splice: Splice,
-    // A counted undo or redo can span untouched text between edits.
+    // A batch or counted undo can span untouched text between edits.
     // Reversal uses the combined splice, peer cursors follow each step.
     steps: Vec<EditRange>,
 }
@@ -89,6 +84,7 @@ struct Splice {
     inserted: String,
 }
 
+#[derive(Clone, Copy)]
 struct EditRange {
     start: usize,
     old_end: usize,
@@ -128,6 +124,7 @@ impl Buffer {
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
+            max_bytes: None,
             id: Uuid::new_v4(),
             revision: 0,
             latest_edit: 0,
@@ -138,6 +135,13 @@ impl Buffer {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    fn check_size(&self, bytes: usize) -> Result<()> {
+        if let Some(limit) = self.max_bytes {
+            ensure!(bytes <= limit, "Buffer limit exceeded ({limit} bytes)");
+        }
+        Ok(())
     }
 
     pub fn revision(&self) -> u64 {
@@ -255,6 +259,13 @@ impl Buffer {
         Some((start, self.text[start..].lines().next().unwrap_or_default()))
     }
 
+    fn line_end(&self, line: usize) -> Position {
+        Position {
+            line,
+            grapheme: self.line(line).unwrap().1.graphemes(true).count(),
+        }
+    }
+
     fn byte_offset(&self, position: Position) -> Result<usize> {
         let (start, line) = self.line(position.line).context("line out of bounds")?;
         let offset = line
@@ -308,6 +319,7 @@ impl Buffer {
             self.byte_offset(range.end)?
         };
         ensure!(start <= end, "reversed edit range");
+        self.check_size((self.text.len() - (end - start)).saturating_add(text.len()))?;
         if caret.position != range.start && caret.position != range.end {
             self.byte_offset(caret.position)?;
         }

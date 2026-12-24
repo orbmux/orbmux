@@ -72,13 +72,6 @@ impl Buffer {
         self.text().matches('\n').count()
     }
 
-    fn line_end(&self, line: usize) -> Position {
-        Position {
-            line,
-            grapheme: self.line(line).unwrap().1.graphemes(true).count(),
-        }
-    }
-
     fn first_nonblank(&self, line: usize) -> Position {
         let grapheme = self
             .line(line)
@@ -132,6 +125,39 @@ impl View {
         self.caret
     }
 
+    /// Host edits and formatter selections arrive as half-open ranges.
+    /// An external edit ends the previous Insert group but keeps typing active.
+    pub(super) fn place(&mut self, buffer: &Buffer, range: Range<Position>) -> Result<()> {
+        self.pending = Pending::default();
+        self.insert = None;
+        self.observed = buffer.stamp();
+        let mut caret = Caret::at(range.end.line, range.end.grapheme);
+        if !range.is_empty() {
+            buffer.move_caret(&mut caret, Direction::Left)?;
+            self.mode = Mode::Visual {
+                anchor: range.start,
+            };
+        } else if self.mode != Mode::Insert {
+            self.mode = Mode::Normal;
+            caret = buffer.normal_cursor(caret);
+        }
+        self.caret = caret;
+        Ok(())
+    }
+
+    /// A peer changed the document. Preserve the view's vertical goal and
+    /// rebase both inclusive Visual endpoints against the new buffer.
+    pub(super) fn rebase(&mut self, buffer: &Buffer, position: Position, anchor: Option<Position>) {
+        self.caret.position = position;
+        if let Some(anchor) = anchor {
+            self.mode = Mode::Visual { anchor };
+        } else if self.mode == Mode::Normal {
+            self.caret = buffer.normal_cursor(self.caret);
+        }
+        self.insert = None;
+        self.observed = buffer.stamp();
+    }
+
     /// Visual endpoints are inclusive, including a selected line break.
     pub fn selection(&self, buffer: &Buffer) -> Result<Option<Range<Position>>> {
         let Mode::Visual { anchor } = self.mode else {
@@ -178,7 +204,11 @@ impl View {
             let Some(count) = self.pending.history_count() else {
                 return Ok(None);
             };
-            return Ok(buffer.traverse(&mut self.caret, matches!(key, Key::CtrlR), count));
+            let change = buffer.traverse(&mut self.caret, matches!(key, Key::CtrlR), count);
+            // A standard composer sharing this buffer can record an insertion
+            // point past the last character, which is not a Normal cursor.
+            self.caret = buffer.normal_cursor(self.caret);
+            return Ok(change);
         }
         let run = self.insert;
         let paste = matches!(key, Key::Paste(_));
