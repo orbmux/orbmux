@@ -32,7 +32,7 @@ fn empty_sessions_keep_their_identity_when_threads_join_after_restart() {
     fs::write(&path, previous.to_string()).unwrap();
     orb.start();
     let upgraded: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-    assert_eq!(upgraded["version"], 10);
+    assert_eq!(upgraded["version"], 13);
     assert!(upgraded.get("native_sessions").is_none());
     assert!(upgraded.get("pending_tmux_imports").is_none());
     assert_eq!(orb.run(&["list-sessions"]).as_array().unwrap().len(), 3);
