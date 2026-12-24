@@ -405,6 +405,124 @@ fn thread_new_opens_the_same_empty_composer_as_the_prefix_in_clean_mode() {
 }
 
 #[test]
+fn plugin_title_unchanged_rename_form_cannot_republish_a_stale_draft() {
+    let mut orb = Orb::new();
+    orb.start();
+    fs::write(plug::config(&orb.dir).join("plugin/finder.lua"), FINDER).unwrap();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "ThreadNew");
+    tm.shows(&pane, "New thread / default");
+    tm.keys(&pane, &["PRIVATE_TITLE", "F5"]);
+    tm.shows_row(&pane, "PRIVATE_TITLE Parked");
+    tm.keys(&pane, &["C-b", ","]);
+    tm.shows(&pane, "Rename thread");
+    tm.shows(&pane, "› PRIVATE_TITLE");
+
+    let rows = orb.run(&["list"]);
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["thread_name"] == "PRIVATE_TITLE")
+        .unwrap();
+    let key = format!("devbox/{}", row["thread_id"].as_str().unwrap());
+    orb.run(&["--thread", &key, "rename-thread", "Shared"]);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "n new thread");
+    tm.command(&pane, "Find");
+    tm.shows(&pane, "1 / 2");
+    let frame = tm.capture(&pane);
+    assert!(!frame.contains("PRIVATE_TITLE"), "{frame}");
+    assert!(frame.contains("Shared · devbox"), "{frame}");
+}
+
+#[test]
+fn plugin_title_stays_private_across_reload_and_send_until_renamed() {
+    let mut orb = Orb::new();
+    orb.start();
+    fs::write(plug::config(&orb.dir).join("plugin/finder.lua"), FINDER).unwrap();
+    personal(
+        &orb,
+        r#"
+        local event = "None"
+        orb.on("ThreadEnter", function(t) event = "Entered " .. t.thread_name end)
+        orb.on("ThreadStatusChanged", function(t)
+            if t.status == "turn_finished" then event = "Finished " .. t.thread_name end
+        end)
+        orb.command("Seen", function()
+            orb.ui.threads({title = event, filter = function(t)
+                return t.thread_id ~= "default" and t.thread_name == "Thread " .. t.thread_id:sub(1, 8)
+            end})
+        end)
+        "#,
+    );
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "ThreadNew");
+    tm.shows(&pane, "New thread / default");
+    tm.keys(&pane, &["SYNTHETIC_38", "F5"]);
+    tm.shows_row(&pane, "SYNTHETIC_38 Parked");
+    let rows = orb.run(&["list"]);
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["thread_name"] == "SYNTHETIC_38")
+        .unwrap();
+    let id = row["thread_id"].as_str().unwrap();
+    let key = format!("devbox/{id}");
+    let label = format!("Thread {:.8}", id);
+    for reload in [false, true] {
+        if reload {
+            tm.command(&pane, "Plug reload");
+            tm.shows(&pane, "Reloaded");
+        }
+        tm.command(&pane, "Find");
+        tm.shows(&pane, "1 / 2");
+        let frame = tm.capture(&pane);
+        assert!(!frame.contains("SYNTHETIC_38"), "{frame}");
+        tm.keys(&pane, &[&id[..8]]);
+        tm.shows(&pane, &format!("› {label} · devbox"));
+        tm.keys(&pane, &["Enter"]);
+        tm.shows(&pane, "SYNTHETIC_38 / default");
+        tm.shows(&pane, "Enter send draft");
+        tm.command(&pane, "Seen");
+        tm.shows(&pane, &format!("Entered {label} · 1"));
+        tm.shows(&pane, &key);
+        tm.keys(&pane, &["q", "BSpace"]);
+        tm.shows_row(&pane, "SYNTHETIC_38 Parked");
+    }
+    let parked = orb.run(&["--thread", &key, "status"]);
+    assert_eq!(parked["draft"], "SYNTHETIC_38");
+    assert_eq!(parked["turns"], serde_json::json!([]));
+
+    // Replace the saved prompt without changing the original generated title.
+    orb.stop();
+    let path = orb.dir.join("state.json");
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    saved["threads"][&key]["draft"] = serde_json::json!("Open command session");
+    fs::write(path, saved.to_string()).unwrap();
+    orb.start();
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows_row(&pane, "SYNTHETIC_38 Parked");
+    tm.command(&pane, "Seen");
+    tm.shows(&pane, "None · 1");
+    tm.keys(&pane, &["q"]);
+    orb.run(&["--thread", &key, "send"]);
+    tm.shows_row(&pane, "SYNTHETIC_38 Turn finished");
+    tm.command(&pane, "Seen");
+    tm.shows(&pane, &format!("Finished {label} · 1"));
+    tm.keys(&pane, &["q"]);
+    orb.run(&["--thread", &key, "rename-thread", "Public title"]);
+    tm.shows_row(&pane, "Public title Turn finished");
+    tm.command(&pane, "Find");
+    tm.shows(&pane, "Public title · devbox");
+}
+
+#[test]
 fn f3_leaves_the_prompt_in_the_composer_and_ctrl_g_edits_without_sending() {
     let mut orb = Orb::new();
     orb.start();
@@ -910,6 +1028,148 @@ fn commands_in_a_narrow_clean_reader_preserves_the_literal_prompt() {
     tm.shows(&pane, "No other threads waiting for you");
     tm.shows(&pane, "keep :Commands");
     assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
+}
+
+#[test]
+fn a_failed_reader_cannot_edit_the_hidden_reply_and_backspace_keeps_it() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["say", "Run both suites"]);
+    let dir = plug::config(&orb.dir);
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Turn finished");
+    tm.keys(&pane, &["i", "original"]);
+    tm.shows(&pane, "› original");
+    fs::write(
+        dir.join("init.lua"),
+        "require('plug').reader({plugin='bad.lua',view='book'})",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("plugin/bad.lua"),
+        r#"orb.ui.reader("book", function(v)
+              if #v.entries > 0 then error("cannot render") end
+              return {"transcript"}
+            end)"#,
+    )
+    .unwrap();
+    tm.keys(&pane, &["C-o", "Plug reload", "Enter"]);
+    tm.shows(&pane, "Reader callback failed");
+    tm.run(&["send-keys", "-t", &pane, "-l", "\x1b[200~PASTED\x1b[201~"]);
+    tm.keys(&pane, &["HIDDEN", "BSpace"]);
+    tm.shows(&pane, "n new thread");
+    fs::write(dir.join("init.lua"), "").unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "› original");
+    let output = tm.capture(&pane);
+    assert!(
+        !output.contains("PASTED") && !output.contains("HIDDE"),
+        "{output}"
+    );
+}
+
+#[test]
+fn an_unavailable_tmux_reader_cannot_submit_its_automatic_first_prompt() {
+    let mut orb = Orb::new();
+    orb.start();
+    let init = plug::config(&orb.dir).join("init.lua");
+    fs::write(&init, "require('plug').reader(false)").unwrap();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.run(&[
+        "new-window",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        env!("CARGO_BIN_EXE_orbmux"),
+        "-c",
+        orb.config.to_str().unwrap(),
+        "tmux",
+        "read",
+        "devbox/default",
+        "--compose",
+    ]);
+    tm.shows(&pane, "Reader disabled");
+    tm.run(&["send-keys", "-t", &pane, "-l", "\x1b[200~PASTED\x1b[201~"]);
+    tm.keys(&pane, &["HIDDEN", "Enter", "?"]);
+    tm.shows(&pane, "Keyboard shortcuts");
+    let state = orb.run(&["status"]);
+    assert!(state["draft"].is_null());
+    assert_eq!(state["turns"], serde_json::json!([]));
+    assert_eq!(state["inbox"], serde_json::json!([]));
+    tm.keys(&pane, &["?"]);
+    fs::write(&init, "").unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Enter send");
+    let output = tm.capture(&pane);
+    assert!(
+        !output.contains("PASTED") && !output.contains("HIDDEN"),
+        "{output}"
+    );
+}
+
+#[test]
+fn disabling_the_reader_cannot_send_a_hidden_parked_reply() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["say", "Run both suites"]);
+    let init = plug::config(&orb.dir).join("init.lua");
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Turn finished");
+    tm.keys(&pane, &["i", "private reply", "F5"]);
+    tm.shows(&pane, "Local draft");
+    fs::write(&init, "require('plug').reader(false)").unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reader disabled");
+    tm.keys(&pane, &["Enter", "?"]);
+    tm.shows(&pane, "Keyboard shortcuts");
+    let status = orb.run(&["status"]);
+    assert_eq!(status["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(status["inbox"], serde_json::json!([]));
+    tm.keys(&pane, &["?"]);
+    fs::write(&init, "").unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "private reply");
+    tm.shows(&pane, "Local draft");
+}
+
+#[test]
+fn enter_queued_behind_a_plugin_jump_does_not_accept_the_destination_result() {
+    let mut orb = hosts::orb("devbox", &[]);
+    orb.start();
+    personal(
+        &orb,
+        r#"
+        orb.command("SlowReview", function()
+          local n=0 for i=1,1000000 do n=n+i end
+          orb.thread.next({status="ready_for_review"})
+        end)
+        "#,
+    );
+    let row = orb.run(&[
+        "park",
+        "Submit",
+        "--name",
+        "Alpha",
+        "--session",
+        "devbox/main",
+    ]);
+    let key = format!("devbox/{}", row["thread_id"].as_str().unwrap());
+    orb.run(&["--thread", &key, "send"]);
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows_row(&pane, "[0] Alpha Ready for review");
+    tm.keys(&pane, &["1"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &[":SlowReview", "Enter", "Enter", "?"]);
+    tm.shows(&pane, "Keyboard shortcuts");
+    assert!(orb.run(&["--thread", &key, "status"])["accepted_result_id"].is_null());
+    tm.keys(&pane, &["?"]);
+    tm.shows(&pane, "Alpha / main");
+    tm.shows(&pane, "[Accept]");
 }
 
 #[test]

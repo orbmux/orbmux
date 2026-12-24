@@ -326,6 +326,90 @@ async fn dashboard_summaries_do_not_include_teammate_discovery_cursors() {
 }
 
 #[tokio::test]
+async fn plugin_title_discovery_keeps_remote_draft_names_private_until_renamed() {
+    let (laptop, mut build, mut dev) = chain();
+    let cfg = config(&laptop);
+    let root = format!("http://{}", cfg["listen"].as_str().unwrap());
+    let token = cfg["control_token"].as_str().unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let public = key(&laptop.run(&draft_args("devbox", "Unsent body")));
+    // A placement without an explicit public name must default to private.
+    let draft: Value = client
+        .post(format!("{root}/threads?host=devbox"))
+        .bearer_auth(token)
+        .json(&json!({"session": SESSION, "name": "SYNTHETIC_38", "text": "SYNTHETIC_38\nBody"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(draft["thread_name"], "SYNTHETIC_38");
+    let private = key(&draft);
+    laptop.run(&["--thread", &private, "rename-thread", "SYNTHETIC_38"]);
+    rejected(&laptop, &["--thread", &private, "rename-thread", " "]);
+
+    // The CLI's JSON contract stays independent of plugin discovery metadata.
+    for args in [&["hosts"][..], &["hosts", "--all"]] {
+        let rows = laptop.run(args);
+        assert!(
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p.get("public_thread_names").is_none())
+        );
+    }
+    let remote_panel = async |summary_only: bool| {
+        let panels: Vec<Value> = client
+            .get(format!("{root}/hosts"))
+            .bearer_auth(token)
+            .query(&[("plugin_names", true), ("summary_only", summary_only)])
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        panels.into_iter().find(|p| p["host"] == "devbox").unwrap()
+    };
+    for remote in [remote_panel(true).await, remote_panel(false).await] {
+        assert!(remote["threads"].as_array().unwrap().contains(&draft));
+        assert_eq!(remote["public_thread_names"][&public], "Callback");
+        assert!(remote["public_thread_names"].get(&private).is_none());
+    }
+
+    laptop.run(&["--thread", &private, "rename-thread", "Released"]);
+    dev.stop();
+    dev.start();
+    let refreshed = remote_panel(false).await;
+    assert_eq!(refreshed["public_thread_names"][&private], "Released");
+    assert_eq!(refreshed["public_thread_names"][&public], "Callback");
+    client
+        .post(format!("{root}/commands"))
+        .bearer_auth(token)
+        .query(&[("thread", private.as_str()), ("session", SESSION)])
+        .json(&json!({"provider":"codex","name":"rename","arguments":"Codex title"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let refreshed = remote_panel(false).await;
+    assert_eq!(refreshed["public_thread_names"][&private], "Codex title");
+    build.stop();
+    let cached = remote_panel(false).await;
+    assert_eq!(cached["online"], false);
+    assert_eq!(
+        cached["public_thread_names"],
+        refreshed["public_thread_names"]
+    );
+}
+
+#[tokio::test]
 async fn remote_command_menu_uses_the_execution_host_and_only_changes_the_addressed_thread() {
     let (laptop, _build, dev) = chain();
     let root = config(&laptop);

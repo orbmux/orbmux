@@ -13,7 +13,7 @@ use tmux::Tmux;
 fn setup() -> (Orb, Tmux) {
     let mut orb = Orb::new();
     let scripts = plug::config(&orb.dir).join("plugin");
-    for name in ["board", "scratch"] {
+    for name in ["board", "scratch", "regions"] {
         let path = format!("examples/{name}.orbmux/plugin/{name}.lua");
         fs::copy(&path, scripts.join(format!("{name}.lua"))).expect(&path);
     }
@@ -21,6 +21,34 @@ fn setup() -> (Orb, Tmux) {
     let tm = plug::client(&orb, &orb.dir);
     tm.run(&["set", "-g", "prefix", "C-a"]);
     (orb, tm)
+}
+
+#[test]
+fn steps_uses_the_users_popup_and_stops_at_the_first_and_last_row() {
+    let (orb, tm) = setup();
+    fs::write(
+        plug::config(&orb.dir).join("init.lua"),
+        r#"require("plug").place({ ["regions.lua"] = "popup" })"#,
+    )
+    .unwrap();
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.command(&pane, "help regions");
+    tm.shows(&pane, "canvas:region");
+    tm.keys(&pane, &["e"]);
+    tm.shows(&pane, "orb.command(\"Steps\"");
+    tm.keys(&pane, &["Escape"]);
+    tm.command(&pane, "Steps");
+    tm.shows(&pane, "┌");
+    tm.shows(&pane, "> Plan");
+    tm.keys(&pane, &["kkj"]);
+    tm.shows(&pane, "> Implement");
+    tm.keys(&pane, &["jjj"]);
+    tm.shows(&pane, "> Review");
+    tm.keys(&pane, &["k"]);
+    tm.shows(&pane, "> Implement");
+    tm.keys(&pane, &["q"]);
+    tm.shows(&pane, "n new thread");
 }
 
 #[test]
