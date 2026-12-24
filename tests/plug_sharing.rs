@@ -193,6 +193,42 @@ fn lock(orb: &Orb) -> serde_json::Value {
 }
 
 #[test]
+fn generated_board_installs_in_a_second_profile_at_the_reviewed_commit() {
+    let author = Orb::new();
+    let project = author.dir.join("work/my-board");
+    let out = plug::shell(&author)
+        .args(["plug", "new", "my-board"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let repo = Repo::new();
+    for file in ["plugin/my_board.lua", "lua/my_board/init.lua"] {
+        repo.commit(file, &fs::read_to_string(project.join(file)).unwrap());
+    }
+    let commit = repo.git(&["rev-parse", "HEAD"]);
+    repo.commit("plugin/my_board.lua", "error('newer revision')");
+    let mut tester = Orb::new();
+    setup(&tester, &format!("{{'alice/my-board', commit='{commit}'}}"));
+    let tm = remote(&tester, &repo);
+    let approvals = tester.dir.join("state/orbmux/plug/approvals.json");
+    let pane = tm.review("install");
+    tm.shows(&pane, &commit);
+    assert!(!approvals.exists());
+    tm.answer(&pane, "y", true);
+    assert_eq!(lock(&tester)["plugins"]["my-board"]["commit"], commit);
+    assert!(approvals.is_file());
+    assert!(!author.dir.join("state/orbmux/plug/approvals.json").exists());
+    tester.start();
+    let pane = tm.dashboard(&tester, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "MyBoard");
+    tm.shows(&pane, "MyBoard");
+    tm.command(&pane, "checkhealth");
+    tm.shows(&pane, "my-board · Git · approved");
+    tm.shows(&pane, ":MyBoard · my-board");
+}
+
+#[test]
 fn reviewed_commit_wins() {
     let repo = Repo::new();
     let first = repo.commit("plugin/waiting.lua", WAITING);

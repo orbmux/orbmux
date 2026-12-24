@@ -121,6 +121,460 @@ fn canvas_rejects_bad_regions_highlights_and_unbounded_work() {
 }
 
 #[test]
+fn region_fixture_selects_the_first_declaration_and_never_invokes_mappings() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("board.lua");
+    fs::write(
+        &script,
+        r#"
+        orb.command("Board", function()
+          local b = orb.buf.get_or_create("board", {editable=false, text="fallback"})
+          orb.keymap.set("j", function() error("mapping ran") end, {buffer=b, desc="Next"})
+          orb.view.open(b, {regions=function(c, ...)
+            assert(c.width == 12 and c.height == 3 and select('#', ...) == 0)
+            assert(c.thread == nil)
+            assert(c.line == nil and c.draft == nil)
+            c:text(1,1,"Heading", "Title")
+            assert(c:region("遠",65534,65533,3,2))
+            c:text(65534,65533,"A界B", "Accent")
+            assert(c:region("near/1",2,1,6,2,"Warning") == false)
+            c:text(2,1,"B\27\n")
+          end})
+        end)
+        orb.command("Empty", function()
+          local b = orb.buf.get_or_create("empty", {editable=false})
+          orb.view.open(b, {regions=function(c) end})
+        end)
+    "#,
+    )
+    .unwrap();
+    let fixture =
+        json!({"width":80, "height":4, "threads":[{"execution_host":"a","thread_id":"x"}]});
+    let result = report(run(
+        home.path(),
+        &script,
+        &fixture,
+        &["--command", "Board", "--width", "12"],
+    ));
+    assert_eq!(
+        result,
+        json!({
+            "kind":"buffer", "name":"board", "editable":false, "text":"fallback",
+            "mappings":{"j":"Next"},
+            "regions":{
+                "width":12, "height":3, "selected":"遠",
+                "regions":[
+                    {"id":"遠","row":65534,"column":65533,"width":3,"height":2,"highlight":"Visual"},
+                    {"id":"near/1","row":2,"column":1,"width":6,"height":2,"highlight":"Warning"}
+                ],
+                "drawings":[
+                    {"row":1,"column":1,"text":"Heading","highlight":"Title"},
+                    {"row":65534,"column":65533,"text":"A界","highlight":"Accent"},
+                    {"row":2,"column":1,"text":"B  ","highlight":"Normal"}
+                ]
+            }
+        })
+    );
+    let empty = report(run(home.path(), &script, &fixture, &["--command", "Empty"]));
+    assert_eq!(
+        empty["regions"],
+        json!({"width":80,"height":3,"selected":null,"regions":[],"drawings":[]})
+    );
+}
+
+#[test]
+fn live_region_fixture_reports_original_thread_indices_and_full_addresses() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("live.lua");
+    fs::write(
+        &script,
+        r#"
+        orb.command("Live", function()
+          local b = orb.buf.get_or_create("board", {editable=false})
+          orb.keymap.set("j", function() error("mapping ran") end, {buffer=b})
+          orb.view.open(b, {threads=true, regions=function(c, threads)
+            if #threads == 0 then return end
+            assert(threads[2].workspace_name == "Work" and not threads[2].online)
+            threads[2].execution_host = "changed"
+            threads[1], threads[2] = threads[2], threads[1]
+            assert(c:thread(2,1,1,4,2,"Warning"))
+            assert(not c:thread(1,1,5,4,2))
+            assert(not c:region("other",3,1,8,1))
+          end})
+        end)
+    "#,
+    )
+    .unwrap();
+    let draw = |input: &Value| report(run(home.path(), &script, input, &["--command", "Live"]));
+    let host = "a".repeat(100);
+    let id = "b".repeat(100);
+    let result = draw(&json!({"threads":[
+        {"execution_host":"laptop","thread_id":id},
+        {"execution_host":host,"thread_id":id,"workspace_name":"Work","online":false}
+    ]}));
+    assert_eq!(result["kind"], "buffer");
+    assert_eq!(result["regions"]["selected"], format!("{host}/{id}"));
+    assert_eq!(
+        result["regions"]["regions"],
+        json!([
+            {"id":format!("{host}/{id}"),"thread":2,"row":1,"column":1,"width":4,"height":2,"highlight":"Warning"},
+            {"id":format!("laptop/{id}"),"thread":1,"row":1,"column":5,"width":4,"height":2,"highlight":"Visual"},
+            {"id":"other","row":3,"column":1,"width":8,"height":1,"highlight":"Visual"}
+        ])
+    );
+    assert_eq!(draw(&json!({}))["regions"]["regions"], json!([]));
+}
+
+#[test]
+fn dashboard_fixture_selects_the_named_factory_and_validates_its_view() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("home.lua");
+    fs::write(
+        &script,
+        r#"
+        orb.command("home", function() error("command ran") end)
+        orb.ui.dashboard("home", function()
+          return orb.buf.get_or_create("home", {text="Start here"})
+        end)
+        orb.ui.dashboard("broken", function()
+          return orb.buf.get_or_create("bad"), {threads=true}
+        end)
+    "#,
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| run(home.path(), &script, &json!({}), args);
+    let result = report(invoke(&["--dashboard", "home"]));
+    assert_eq!(
+        result,
+        json!({"kind":"buffer", "name":"home", "editable":true, "text":"Start here", "mappings":{}})
+    );
+    assert!(error(invoke(&["--dashboard", "broken"])).contains("threads require regions"));
+    assert!(error(invoke(&["--dashboard", "missing"])).contains("missing"));
+    assert!(
+        error(invoke(&["--dashboard", "home", "--statusline"])).contains("cannot be used with")
+    );
+}
+
+#[test]
+fn reader_fixture_checks_only_the_named_layout_without_history_or_grants() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("reader.lua");
+    fs::write(
+        &script,
+        r#"
+        orb.command("Reader", function() error("command ran") end)
+        orb.on("ThreadEnter", function(row) error(row.thread_name) end)
+        orb.ui.reader("other", function() error("other reader ran") end)
+        orb.ui.reader("reader", function(view)
+          assert(view.address == "fixture/thread" and view.following)
+          assert(view.width == 80 and view.height == 24)
+          assert(not view.anchor and not view.pending and not view.review)
+          assert(#view.entries == 0 and view.text("unknown") == nil)
+          return {"header", {text="private annotation"}, "transcript", "status"}
+        end)
+        "#,
+    )
+    .unwrap();
+    let input = json!({
+        "previews": true,
+        "threads": [{
+            "execution_host": "private", "thread_id": "id",
+            "thread_name": "private title", "last_user_message": "private preview"
+        }],
+        "events": [{"name": "ThreadEnter", "index": 1}]
+    });
+    let output = run(home.path(), &script, &input, &["--reader", "reader"]);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(report(output), json!({"kind": "reader"}));
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn reader_fixture_rejects_bad_layouts_and_never_echoes_callback_output() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("reader.lua");
+    fs::write(
+        &script,
+        r#"
+        orb.ui.reader("broken", function() error("private error") end)
+        orb.ui.reader("unsafe", function() return {"transcript", "private output"} end)
+        orb.ui.reader("empty", function() return {} end)
+        orb.ui.reader("twice", function() return {"transcript", "transcript"} end)
+        orb.ui.reader("sparse", function() return {[2]="transcript"} end)
+        orb.ui.reader("large", function()
+          local rows = {"transcript"}
+          for i = 2, 13 do rows[i] = {text="row"} end
+          return rows
+        end)
+        "#,
+    )
+    .unwrap();
+    let invoke = |args: &[&str]| run(home.path(), &script, &json!({}), args);
+    for name in [
+        "missing", "broken", "unsafe", "empty", "twice", "sparse", "large",
+    ] {
+        let message = error(invoke(&["--reader", name]));
+        assert!(
+            message.contains("reader") && !message.contains("private"),
+            "{message}"
+        );
+    }
+    let conflict = error(invoke(&["--reader", "broken", "--dashboard", "home"]));
+    assert!(conflict.contains("cannot be used with"), "{conflict}");
+    let malformed =
+        json!({"threads":[{"execution_host":"a","thread_id":"x","status":"private history"}]});
+    let message = error(run(
+        home.path(),
+        &script,
+        &malformed,
+        &["--reader", "broken"],
+    ));
+    assert!(
+        message.contains("fixture") && !message.contains("private"),
+        "{message}"
+    );
+}
+
+#[test]
+fn published_interface_providers_work_independently_without_a_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let fixture = Path::new("examples/interfaces/pane.json");
+    assert!(fixture.is_file(), "missing public interface fixture");
+    let input = serde_json::from_slice(&fs::read(fixture).unwrap()).unwrap();
+    for width in ["50", "120"] {
+        let check = |plugin: &str, action: &str, view: &str| {
+            report(run(
+                home.path(),
+                &example(plugin),
+                &input,
+                &[action, view, "--width", width],
+            ))
+        };
+        let inbox = check("dashboard", "--dashboard", "home");
+        assert_eq!(inbox["regions"]["selected"], "devbox/main");
+        assert_eq!(inbox["regions"]["regions"][0]["thread"], 2);
+        assert!(
+            inbox["regions"]["drawings"]
+                .to_string()
+                .contains("question")
+        );
+        assert_eq!(
+            check("reading", "--reader", "live"),
+            json!({"kind":"reader"})
+        );
+        assert_eq!(
+            check("reply", "--composer", "draft"),
+            json!({"kind":"composer"})
+        );
+    }
+}
+
+#[test]
+fn dashboard_example_filters_by_title_or_address_and_keeps_original_bindings() {
+    let home = tempfile::tempdir().unwrap();
+    let input = serde_json::from_str(include_str!("../examples/fixtures/pane.json")).unwrap();
+    let draw = |flags: &[&str]| {
+        let args = [&["--dashboard", "home"][..], flags].concat();
+        report(run(home.path(), &example("dashboard"), &input, &args))
+    };
+    let dashboard = draw(&[]);
+    assert_eq!(dashboard["kind"], "buffer");
+    assert_eq!(dashboard["editable"], false);
+    assert_eq!(dashboard["mappings"], json!({"j":"next", "k":"previous"}));
+    let layout = &dashboard["regions"];
+    assert_eq!(layout["selected"], "devbox/review");
+    assert_eq!(layout["regions"].as_array().unwrap().len(), 1);
+    assert_eq!(layout["regions"][0]["thread"], 2);
+    assert!(layout["drawings"].to_string().contains("approval"));
+    let all = draw(&["--query", "", "--width", "120"]);
+    assert_eq!(all["regions"]["regions"].as_array().unwrap().len(), 4);
+    assert_eq!(all["regions"]["regions"][3]["width"], 120);
+    assert!(all["regions"]["drawings"].to_string().contains("offline"));
+    let local = draw(&["--query", "LAPTOP/review"]);
+    assert_eq!(local["regions"]["selected"], "laptop/review");
+    let empty = draw(&["--query", "nothing"]);
+    assert_eq!(empty["regions"]["regions"], json!([]));
+    assert!(empty["regions"]["selected"].is_null());
+}
+
+#[test]
+fn region_fixture_accepts_a_query_and_only_exposes_opted_in_synthetic_excerpts() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("filter.lua");
+    fs::write(
+        &script,
+        r#"
+        local function check(rows)
+          assert(not rows[2].last_user_message and not rows[2].last_agent_message)
+          if rows[1].last_user_message then
+            assert(rows[1].last_user_message == string.rep("界",255))
+            assert(rows[1].last_agent_message == "reply tail")
+          else
+            assert(not rows[1].last_agent_message)
+          end
+        end
+        orb.command("Board", function()
+          local b = orb.buf.get_or_create("board", {editable=false})
+          orb.view.open(b, {threads=true, filter=true, regions=function(c, rows, q)
+            check(rows)
+            c:text(1,1,"filter=" .. q)
+            local row = 2
+            for i, t in ipairs(rows) do
+              local text = table.concat({t.workspace_name,t.session_name,t.provider,
+                t.last_user_message or "",t.last_agent_message or ""}, " ")
+              for pos = 1, #text - #q + 1 do
+                if text:sub(pos,pos+#q-1) == q then
+                  c:thread(i,row,1,10,1)
+                  row = row + 1
+                  break
+                end
+              end
+            end
+          end})
+        end)
+        orb.command("Picker", function()
+          orb.ui.thread_picker({title="Pick",items=function(rows)
+            check(rows)
+            return {{index=1, label=rows[1].last_agent_message or "metadata"}}
+          end})
+        end)
+        orb.command("Threads", function()
+          orb.ui.threads({title="Static",filter=function(row)
+            assert(not row.last_user_message and not row.last_agent_message)
+            return true
+          end})
+        end)
+        orb.command("Broken", function()
+          local b = orb.buf.get_or_create("broken", {editable=false})
+          orb.view.open(b, {threads=true, regions=function(_, rows)
+            error(rows[1].last_agent_message)
+          end})
+        end)
+    "#,
+    )
+    .unwrap();
+    let mut input = json!({"query":"reply", "threads":[
+        {"execution_host":"a","thread_id":"review","provider":"codex","workspace_name":"Studio",
+         "last_user_message":"e\u{301}".to_owned()+&"界".repeat(255),"last_agent_message":"reply\ntail"},
+        {"execution_host":"b","thread_id":"review","provider":"other","online":false,
+         "last_user_message":"offline prompt","last_agent_message":"offline reply"}
+    ]});
+    let board = |input: &Value, flags: &[&str]| {
+        let args = [&["--command", "Board"][..], flags].concat();
+        report(run(home.path(), &script, input, &args))["regions"].take()
+    };
+    let picker = |input: &Value| report(run(home.path(), &script, input, &["--command", "Picker"]));
+    assert_eq!(board(&input, &[])["regions"], json!([]));
+    assert_eq!(picker(&input)["rows"][0]["label"], "metadata");
+    assert_eq!(board(&input, &["--query", "other"])["selected"], "b/review");
+    assert_eq!(
+        board(&input, &["--query", "Studio"])["selected"],
+        "a/review"
+    );
+    input["previews"] = json!(true);
+    let layout = board(&input, &[]);
+    assert_eq!(layout["selected"], "a/review");
+    assert_eq!(layout["drawings"][0]["text"], "filter=reply");
+    assert_eq!(picker(&input)["rows"][0]["label"], "reply tail");
+    let threads = report(run(home.path(), &script, &input, &["--command", "Threads"]));
+    assert_eq!(threads["rows"], json!(["a/review", "b/review"]));
+    let message = error(run(home.path(), &script, &input, &["--command", "Broken"]));
+    assert!(!message.contains("reply tail"), "{message}");
+    input["query"] = Value::Null;
+    assert_eq!(board(&input, &[])["regions"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn live_region_fixture_rejects_invalid_bindings_and_reserved_ids() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("invalid.lua");
+    let fixture = json!({"threads":[{"execution_host":"a","thread_id":"x"}]});
+    for (drawing, expected) in [
+        ("c:thread(0,1,1,1,1)", "positive integer"),
+        ("c:thread(1.5,1,1,1,1)", "positive integer"),
+        ("c:thread('1',1,1,1,1)", "positive integer"),
+        ("c:thread(2,1,1,1,1)", "out of bounds"),
+        ("c:thread(1,1,1,1,1) c:thread(1,2,1,1,1)", "duplicate"),
+        ("c:thread(1,1,1,1,1) c:region('other',1,1,1,1)", "overlap"),
+        ("c:thread(1,1,1,1,0)", "positive integer"),
+        ("c:thread(1,1,1,1,1,'Unknown')", "highlight"),
+        ("c:region('absent/target',1,1,1,1)", "ID"),
+        ("orb.thread.compose()", "only commands"),
+    ] {
+        fs::write(
+            &script,
+            format!(
+                r#"
+                orb.command("Bad", function()
+                  local b = orb.buf.get_or_create("n", {{editable=false}})
+                  orb.view.open(b, {{threads=true, regions=function(c) {drawing} end}})
+                end)
+                "#
+            ),
+        )
+        .unwrap();
+        let message = error(run(home.path(), &script, &fixture, &["--command", "Bad"]));
+        assert!(
+            message.contains("regions") && message.contains(expected),
+            "{drawing}: {message}"
+        );
+    }
+}
+
+#[test]
+fn region_fixture_rejects_bad_ids_extents_overlaps_and_excess_work() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("bad.lua");
+    for (drawing, expected) in [
+        ("c:region('a',1,1,1,1) c:region('a',2,1,1,1)", "duplicate"),
+        ("c:region('a',1,2,4,2) c:region('b',2,1,2,2)", "overlap"),
+        ("c:region('a',1,2,4,2) c:region('b',2,3,1,1)", "overlap"),
+        ("c:region('  ',1,1,1,1)", "ID"),
+        (r"c:region('a\27',1,1,1,1)", "ID"),
+        ("c:region(string.rep('é',65),1,1,1,1)", "ID"),
+        ("c:region(string.char(255),1,1,1,1)", "utf-8"),
+        ("c:region(12,1,1,1,1)", "string"),
+        ("c:region('a',0,1,1,1)", "positive integer"),
+        ("c:region('a',1,1.5,1,1)", "positive integer"),
+        ("c:region('a',1,1,1,0)", "positive integer"),
+        ("c:region('a',1,65535,2,1)", "65535"),
+        ("c:region('a',65535,1,1,2)", "65535"),
+        ("c:region('a',1,1,1,1,'Unknown')", "highlight"),
+        ("c:text(65536,1,'x')", "65535"),
+        ("c:buffer(1,1,1,1)", "buffer"),
+        ("orb.thread.compose()", "only commands"),
+        ("orb.buf.get_or_create('n')", "only commands"),
+        (
+            "for i=1,257 do c:region(tostring(i),i,1,1,1) end",
+            "too many",
+        ),
+        ("for i=1,257 do c:text(100,1,'') end", "too many"),
+        (
+            "for i=1,2 do c:text(1,1,string.rep('x',33000)) end",
+            "too large",
+        ),
+    ] {
+        fs::write(
+            &script,
+            format!(
+                r#"
+          orb.command("Bad", function()
+            local b = orb.buf.get_or_create("n", {{editable=false}})
+            orb.view.open(b, {{regions=function(c) {drawing} end}})
+          end)
+        "#
+            ),
+        )
+        .unwrap();
+        let message = error(run(home.path(), &script, &json!({}), &["--command", "Bad"]));
+        assert!(
+            message.contains("regions") && message.contains(expected),
+            "{drawing}: {message}"
+        );
+    }
+}
+
+#[test]
 fn worklog_canvas_uses_the_fixture_height_and_responsive_layout() {
     let home = tempfile::tempdir().unwrap();
     let plugin = example("worklog");
@@ -577,4 +1031,291 @@ fn selected_entry_cannot_redirect_loading_outside_the_plugin() {
         message.contains("escapes plugin root") && !message.contains("executed outside"),
         "{message}"
     );
+}
+
+#[test]
+fn kanban_binds_two_line_cards_across_layouts_and_searches_only_available_fields() {
+    let home = tempfile::tempdir().unwrap();
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("../examples/fixtures/kanban.json")).unwrap();
+    let draw = |input: &Value, width: &str, query: &str| {
+        report(run(
+            home.path(),
+            &example("kanban"),
+            input,
+            &["--command", "Kanban", "--width", width, "--query", query],
+        ))
+    };
+    for width in ["50", "120"] {
+        let board = draw(&fixture, width, "");
+        assert_eq!(board["editable"], false);
+        assert_eq!(board["mappings"].as_object().unwrap().len(), 4);
+        let layout = &board["regions"];
+        let cards = layout["regions"].as_array().unwrap();
+        assert_eq!(layout["selected"], "devbox/review");
+        assert_eq!(cards.len(), 8);
+        assert_eq!(cards[0]["thread"], 2);
+        assert_eq!(cards[1]["id"], "laptop/review");
+        assert_eq!(cards[1]["thread"], 1);
+        assert_eq!(cards.last().unwrap()["id"], "relay/deploy");
+        assert!(cards.iter().all(|card| card["height"] == 2));
+        if width == "50" {
+            assert!(cards.iter().all(|card| card["column"] == 1));
+            assert!(cards[1]["row"].as_u64() > cards[0]["row"].as_u64());
+        } else {
+            assert_eq!(cards[0]["row"], cards[1]["row"]);
+            assert!(cards[1]["column"].as_u64() > cards[0]["column"].as_u64());
+        }
+        let text = layout["drawings"].to_string();
+        for word in [
+            "Waiting", "Working", "Review", "Other", "approval", "offline", "東京",
+        ] {
+            assert!(text.contains(word), "{word} in {text}");
+        }
+        assert!(!text.contains("redirect") && !text.contains("staging"));
+    }
+    let pane = serde_json::from_str(include_str!("../examples/fixtures/pane.json")).unwrap();
+    assert_eq!(
+        draw(&pane, "50", "v1.2")["regions"]["selected"],
+        "devbox/review"
+    );
+    for (query, selected) in [
+        ("studio", "devbox/review"),
+        ("Launch", "devbox/review"),
+        ("DEPLOY", "relay/deploy"),
+        ("pi", "builder/linux"),
+        ("東京", "devbox/locales"),
+        ("laptop/review", "laptop/review"),
+        ("redirect", "devbox/review"),
+        ("STAGING", "devbox/review"),
+    ] {
+        assert_eq!(
+            draw(&fixture, "120", query)["regions"]["selected"],
+            selected,
+            "{query}"
+        );
+    }
+    fixture["previews"] = json!(false);
+    for query in ["redirect", "staging"] {
+        let empty = draw(&fixture, "50", query);
+        assert!(empty["regions"]["selected"].is_null());
+        assert_eq!(empty["regions"]["regions"], json!([]));
+        assert!(
+            empty["regions"]["drawings"]
+                .to_string()
+                .contains("No matches")
+        );
+    }
+}
+
+#[test]
+fn kanban_bounds_drawings_and_can_filter_to_cards_beyond_the_limit() {
+    let home = tempfile::tempdir().unwrap();
+    let threads: Vec<_> = (0..100)
+        .map(|i| {
+            json!({
+                "execution_host":"a".repeat(100),
+                "thread_id":format!("{}thread-{i}", "b".repeat(91)),
+                "thread_name":"界".repeat(85),
+                "status":"working",
+            })
+        })
+        .collect();
+    let pane = json!({"threads":threads});
+    for width in ["1", "50", "120"] {
+        let draw = |query: &str| {
+            report(run(
+                home.path(),
+                &example("kanban"),
+                &pane,
+                &["--command", "Kanban", "--query", query, "--width", width],
+            ))
+        };
+        let result = draw("");
+        assert_eq!(result["regions"]["regions"].as_array().unwrap().len(), 60);
+        assert!(
+            result["regions"]["drawings"]
+                .to_string()
+                .contains("60 of 100")
+        );
+        assert_eq!(draw("thread-99")["regions"]["regions"][0]["thread"], 100);
+    }
+}
+
+#[test]
+fn scoped_fixture_replays_safe_identity_events_and_preserves_thread_enter() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("links.lua");
+    fs::write(
+        &script,
+        r#"
+        local log = ""
+        orb.on("WindowFocused", function(e) log = e.tab .. "/" .. e.window end)
+        orb.on("ThreadSelected", function(e)
+          assert(not e.thread.last_user_message)
+          log = log .. " " .. e.thread.execution_host
+          orb.emit("links.lua:Pick", {id=e.thread.thread_id})
+        end)
+        orb.on("links.lua:Pick", function(e) log = log .. "/" .. e.data.id end)
+        orb.on("BufferChanged", function(e)
+          assert(not e.text)
+          log = log .. " " .. e.buffer .. "@" .. e.revision
+        end)
+        orb.on("ThreadEnter", function(row)
+          assert(not row.thread and not row.last_user_message)
+          log = log .. " opened " .. row.execution_host .. "/" .. row.thread_id
+        end)
+        orb.ui.statusline(function() return log end)
+    "#,
+    )
+    .unwrap();
+    let mut fixture = json!({"previews":true, "threads":[
+        {"execution_host":"a","thread_id":"x"},
+        {"execution_host":"b","thread_id":"x","last_user_message":"secret"}
+    ], "events":[
+        {"name":"WindowFocused","tab":"review","window":"source"},
+        {"name":"ThreadSelected","window":"source","index":2},
+        {"name":"BufferChanged","window":"notes","buffer":"Todo","revision":4},
+        {"name":"ThreadEnter","index":2}
+    ]});
+    let action = &["--statusline"];
+    let result = report(run(home.path(), &script, &fixture, action));
+    assert_eq!(result["text"], "review/source b/x Todo@4 opened b/x");
+    fixture["events"][1]["index"] = json!(3);
+    assert!(error(run(home.path(), &script, &fixture, action)).contains("index"));
+}
+
+#[test]
+fn scoped_callbacks_reject_host_event_forgery_impersonation_and_navigation() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("links.lua");
+    let fixture = json!({"events":[{"name":"WindowFocused","window":"notes"}]});
+    for (body, expected) in [
+        ("orb.emit('ThreadSelected', {})", "namespace"),
+        ("orb.emit('other.lua:Pick', {})", "namespace"),
+        ("orb.thread.compose()", "commands and keys"),
+        ("orb.emit('links.lua:Loop', {})", "cycle"),
+    ] {
+        fs::write(
+            &script,
+            format!(
+                r#"
+            orb.on("WindowFocused", function() {body} end)
+            orb.on("links.lua:Loop", function() orb.emit("links.lua:Loop", {{}}) end)
+            orb.ui.statusline(function() return "done" end)
+        "#
+            ),
+        )
+        .unwrap();
+        let message = error(run(home.path(), &script, &fixture, &["--statusline"]));
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[test]
+fn a_wide_or_deep_fanout_is_bounded_even_without_a_cycle() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("links.lua");
+    let fixture = json!({"events":[{"name":"WindowFocused","window":"notes"}]});
+    for (body, expected) in [
+        (
+            "orb.on('WindowFocused',function() for i=1,33 do orb.emit('links.lua:Change',i) end end)",
+            "queue",
+        ),
+        (
+            r#"
+            orb.on('WindowFocused',function() orb.emit('links.lua:Go1') end)
+            for i=1,12 do
+              local nextEvent = 'links.lua:Go'..(i+1)
+              orb.on('links.lua:Go'..i, function() orb.emit(nextEvent) end)
+            end
+        "#,
+            "depth",
+        ),
+    ] {
+        fs::write(
+            &script,
+            format!("{body}\norb.ui.statusline(function() return 'done' end)"),
+        )
+        .unwrap();
+        let message = error(run(home.path(), &script, &fixture, &["--statusline"]));
+        assert!(message.contains(expected), "{message}");
+    }
+}
+
+#[test]
+fn composer_fixture_checks_all_editor_contexts_without_inputs_or_events() {
+    let home = tempfile::tempdir().unwrap();
+    let script = home.path().join("composer.lua");
+    fs::write(&script,r#"
+        orb.on("ThreadEnter", function() error("private event") end)
+        orb.ui.composer("safe", function(v)
+            for k in pairs(v) do assert(k=="kind" or k=="width" or k=="height") end
+            assert(v.width == 42 and v.height == 12)
+            assert(v.kind and not v.text and not v.key and not v.registers)
+            return {vim=true,rows={{text="private row"}, "editor", {control="external"}, "controls"}}
+        end)
+        orb.ui.composer("fail",function(v)
+            if v.kind == "answer" then error("private message") end
+            return {rows={"editor"}}
+        end)
+        orb.ui.composer("missing",function() return {rows={"controls"}} end)
+        orb.ui.composer("duplicate",function() return {rows={"editor","editor"}} end)
+        orb.ui.composer("sparse",function() return {rows={[2]="editor"}} end)
+        orb.ui.composer("badmode",function() return {vim=1,rows={"editor"}} end)
+        orb.ui.composer("sends",function() return {rows={"editor"},send=true} end)
+        orb.ui.composer("key",function() return {rows={"editor",{key="F3"}}} end)
+        orb.ui.composer("unsafe",function() return {rows={"editor",{control="private"}}} end)
+    "#).unwrap();
+    let fixture = json!({"width":42,"height":12,"previews":true,"threads":[{"execution_host":"dev","thread_id":"a"}],"events":[{"name":"ThreadEnter","index":1}]});
+    let check = |name| run(home.path(), &script, &fixture, &["--composer", name]);
+    assert_eq!(report(check("safe")), json!({"kind":"composer"}));
+    for name in [
+        "fail",
+        "missing",
+        "duplicate",
+        "sparse",
+        "badmode",
+        "sends",
+        "key",
+        "unsafe",
+        "unknown",
+    ] {
+        let message = error(check(name));
+        assert!(
+            message.contains("composer") && !message.contains("private"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn playground_accepts_one_optional_entry_point_and_never_opens_a_profile_for_help() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_orbmux"))
+            .env_clear()
+            .env("HOME", home.path())
+            .current_dir(home.path())
+            .args(["plug", "playground"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let help = run(&["--help"]);
+    let text = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help.status.success()
+            && text.contains("--fixture")
+            && text.contains("--dashboard")
+            && text.contains("--dependency"),
+        "{text}"
+    );
+    assert!(
+        error(run(&[".", "--command", "Open", "--composer", "edit"]))
+            .contains("cannot be used with")
+    );
+    let missing = run(&[".", "--fixture", "missing.json"]);
+    assert!(error(missing).contains("fixture"));
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
 }
