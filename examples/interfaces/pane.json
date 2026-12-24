@@ -1,0 +1,9 @@
+{
+  "width": 50,
+  "height": 32,
+  "query": "devbox/main",
+  "threads": [
+    { "execution_host": "laptop", "thread_id": "main", "thread_name": "Build", "status": "working" },
+    { "execution_host": "devbox", "thread_id": "main", "thread_name": "Release", "status": "waiting_for_you", "pending_request": "question" }
+  ]
+}
