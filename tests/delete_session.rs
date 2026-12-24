@@ -3,6 +3,8 @@ mod common;
 #[allow(dead_code)]
 #[path = "common/hosts.rs"]
 mod hosts;
+#[path = "common/plug.rs"]
+mod plug;
 #[path = "common/tmux.rs"]
 mod tmux;
 
@@ -343,6 +345,73 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dashboard_retry_after_remote_cleanup_is_interrupted_starts_on_cancel() {
+    let (parent, mut owner, remote) = private_chain();
+    let link = fault_link(&mut owner, &remote).await;
+    owner.run(&["create-session", FEATURE, "OAuth"]);
+    park(&owner, "buildbox", FEATURE);
+    let away = park(&owner, "devbox", FEATURE);
+    let pid = running_agent(&remote, &away);
+    parent.run(&["archive-session", FEATURE]);
+
+    let dir = plug::config(&parent.dir);
+    fs::write(
+        dir.join("init.lua"),
+        r#"require("plug").dashboard({plugin="review.lua",view="sessions"})"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("plugin/review.lua"),
+        r#"
+        local function feature()
+          for _, s in ipairs(orb.dashboard.snapshot("archived").sessions) do
+            if s.session_host == "buildbox" and s.session_id == "a-feature" then return s end
+          end
+        end
+        orb.ui.dashboard("sessions", function()
+          local buf = orb.buf.get_or_create("home", {editable=false})
+          return buf, {threads=true, regions=function(c)
+            local s = feature()
+            c:text(1, 1, s and (s.deletion_pending and "Cleanup pending" or "Archived OAuth") or "No feature")
+          end}
+        end)
+        orb.command("DeleteFeature", function()
+          orb.dashboard.request("session.delete", feature())
+        end)
+        "#,
+    )
+    .unwrap();
+    let tm = plug::client(&parent, &parent.dir);
+    let pane = tm.dashboard(&parent, &[]);
+    tm.shows(&pane, "Archived OAuth");
+    tm.command(&pane, "DeleteFeature");
+    tm.shows(&pane, "Delete session OAuth on buildbox?");
+    tm.shows(&pane, "› Cancel");
+    link.store(CUT_AT_DELIVERY, Ordering::SeqCst);
+    tm.keys(&pane, &["Right", "Enter"]);
+    tm.shows(&pane, "r review retry");
+    tm.shows(&pane, "buildbox · 1 thread · complete");
+    tm.shows(&pane, "devbox · 1 thread · pending");
+
+    link.store(CONNECTED, Ordering::SeqCst);
+    tm.keys(&pane, &["r"]);
+    tm.shows(&pane, "› Cancel");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Cleanup pending");
+    assert!(alive(&pid));
+    assert_eq!(
+        owner.run(&["session", FEATURE])["deletion_pending"],
+        json!(["devbox"])
+    );
+    tm.command(&pane, "DeleteFeature");
+    tm.shows(&pane, "› Cancel");
+    tm.keys(&pane, &["Right", "Enter"]);
+    tm.shows(&pane, "No feature");
+    wait_for(|| !alive(&pid));
+    rejected(&remote, &["--thread", &away, "status"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_after_partial_deletion_requires_review_and_survives_a_lost_execution_receipt() {
     let (parent, mut owner, remote) = private_chain();
     let link = fault_link(&mut owner, &remote).await;
@@ -578,7 +647,7 @@ fn deleting_the_configured_thread_survives_restart_and_an_old_delivery() {
     fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     start_private(&mut orb);
     let upgraded: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    assert_eq!(upgraded["version"], 10);
+    assert_eq!(upgraded["version"], 13);
     let default = "devbox/default";
     let old = preview(&orb, default);
     assert_eq!(old["members"]["devbox"], json!([default]));

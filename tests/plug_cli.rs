@@ -10,6 +10,75 @@ use common::Orb;
 use std::fs;
 
 #[test]
+fn source_exports_standalone_plugins_without_a_profile_or_git() {
+    let home = tempfile::tempdir().unwrap();
+    let plug = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_orbmux"))
+            .env_clear()
+            .env("PATH", home.path())
+            .current_dir(home.path())
+            .arg("plug")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let export = |role: &str| {
+        let output = plug(&["source", role]);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            output.stdout,
+            fs::read(format!("src/plugins/bundled/{role}.lua")).unwrap()
+        );
+        output.stdout
+    };
+    let dashboard = export("dashboard");
+    let reader = export("reader");
+    let composer = export("composer");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+    fs::write(home.path().join("mine.lua"), dashboard).unwrap();
+    fs::write(home.path().join("reader.lua"), reader).unwrap();
+    fs::write(home.path().join("composer.lua"), composer).unwrap();
+    fs::write(home.path().join("sample.json"), r#"{"dashboard":{}}"#).unwrap();
+    let test = plug(&[
+        "test",
+        "mine.lua",
+        "--fixture",
+        "sample.json",
+        "--dashboard",
+        "dashboard",
+    ]);
+    assert!(test.status.success(), "{test:?}");
+    let report: serde_json::Value = serde_json::from_slice(&test.stdout).unwrap();
+    assert_eq!(
+        report["panels"]["members"]["active"]["empty_session"],
+        "No threads"
+    );
+    let test = plug(&[
+        "test",
+        "reader.lua",
+        "--fixture",
+        "sample.json",
+        "--reader",
+        "reader",
+    ]);
+    assert!(test.status.success(), "{test:?}");
+    let report: serde_json::Value = serde_json::from_slice(&test.stdout).unwrap();
+    assert_eq!(report, serde_json::json!({"kind": "reader"}));
+    let test = plug(&[
+        "test",
+        "composer.lua",
+        "--fixture",
+        "sample.json",
+        "--composer",
+        "composer",
+    ]);
+    assert!(test.status.success(), "{test:?}");
+    let report: serde_json::Value = serde_json::from_slice(&test.stdout).unwrap();
+    assert_eq!(report, serde_json::json!({"kind":"composer"}));
+}
+
+#[test]
 fn health_without_orb() {
     let orb = Orb::new();
     fs::write(&orb.config, "malformed").unwrap();
@@ -42,6 +111,18 @@ fn clean_skips_config() {
     let tm = plug::client(&orb, &orb.dir);
     let pane = tm.dashboard(&orb, &["--clean"]);
     tm.shows(&pane, "[0] default");
+    for role in ["dashboard", "reader", "composer"] {
+        tm.command(&pane, &format!("help bundled-{role}"));
+        tm.shows(&pane, &format!("orbmux plug source {role}"));
+        tm.keys(&pane, &["e"]);
+        tm.shows(&pane, "Backspace back");
+        tm.shows(&pane, &format!("{role}.lua"));
+        if role != "dashboard" {
+            tm.shows(&pane, &format!("orb.ui.{role}"));
+        }
+        tm.keys(&pane, &["Escape"]);
+        tm.shows(&pane, "[0] default");
+    }
     tm.command(&pane, "Plug health");
     tm.shows(&pane, "Clean mode");
     assert!(!tm.capture(&pane).contains("bad config"));

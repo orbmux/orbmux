@@ -1462,6 +1462,146 @@ fn scrolling_a_live_stream_and_reopening_at_the_request_result_and_latest_update
 }
 
 #[test]
+fn an_unfocused_reader_cannot_accept_a_result() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    orb.run(&["say", "Submit"]);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Revised result");
+    tm.shows(&pane, "[Accept]");
+    tm.run(&["send-keys", "-t", &pane, "-l", "\x1b[O"]);
+    tm.keys(&pane, &["Enter"]);
+    tm.run(&["send-keys", "-t", &pane, "-l", "\x1b[I"]);
+    tm.keys(&pane, &["?"]);
+    tm.shows(&pane, "Keyboard shortcuts");
+    assert!(orb.run(&["status"])["accepted_result_id"].is_null());
+    tm.keys(&pane, &["?"]);
+    tm.shows(&pane, "[Accept]");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Done");
+}
+
+#[test]
+fn a_refocused_result_cannot_accept_a_new_revision_on_the_next_enter() {
+    let mut orb = Orb::new();
+    let mut config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    config["worker"] = json!([
+        "python3",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/manual_review_worker.py"
+        )
+    ]);
+    fs::write(&orb.config, config.to_string()).unwrap();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    orb.run(&["say", "Review while reading"]);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "[Accept]");
+    tm.keys(&pane, &["PPage"; 6]);
+    tm.shows(&pane, "History 00");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "[Accept]");
+    let first = orb.run(&["status"])["result_id"].clone();
+
+    fs::write(orb.dir.join("work/revise"), "").unwrap();
+    tm.shows(&pane, "Revised");
+    let latest = orb.run(&["status"])["result_id"].clone();
+    assert_ne!(first, latest);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Result changed");
+    assert!(orb.run(&["status"])["accepted_result_id"].is_null());
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Done");
+    assert_eq!(orb.run(&["status"])["accepted_result_id"], latest);
+}
+
+#[test]
+fn a_refocused_approval_cannot_grant_a_later_request() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    orb.run(&["say", "Stream and review"]);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.run(&["resize-window", "-t", &pane, "-x", "100", "-y", "52"]);
+    tm.shows(&pane, "Stream line 59");
+    let state = orb.run(&["status"]);
+    orb.run(&["stop", state["active"]["id"].as_str().unwrap()]);
+    orb.run(&["say", "Permission scope"]);
+    tm.shows(&pane, "Which suite?");
+    let state = orb.run(&["status"]);
+    let turn = state["active"]["id"].as_str().unwrap();
+    orb.run(&["answer", turn, "-4", "unit"]);
+    tm.shows(&pane, "1 Allow once");
+    tm.keys(&pane, &["PPage"; 6]);
+    tm.shows(&pane, "Stream line 00");
+    tm.keys(&pane, &["1"]);
+    tm.shows(&pane, "1 Allow once");
+
+    orb.run(&["approve", turn, "allow"]);
+    tm.shows(&pane, "You allowed this request once.");
+    tm.keys(&pane, &["1"]);
+    tm.shows(&pane, "Request changed");
+    assert_eq!(
+        orb.run(&["status"])["summary"]["pending_request"]["id"],
+        "deny"
+    );
+    tm.keys(&pane, &["2", "2"]);
+    wait_status(&orb, "devbox/default", "turn_finished");
+}
+
+#[test]
+fn a_refocused_question_cannot_start_an_answer_to_its_replacement() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    orb.run(&["say", "Overlapping questions"]);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Question 2/2");
+    tm.keys(&pane, &["Tab"]);
+    tm.shows(&pane, "Question 1/2");
+    fs::write(orb.dir.join("work/step-permissions"), "").unwrap();
+    tm.shows(&pane, "Question 1/3");
+    let state = orb.run(&["status"]);
+    let turn = state["active"]["id"].as_str().unwrap();
+    let id = state["turns"][0]["requests"][0]["id"].as_str().unwrap();
+    orb.run(&["answer", turn, id, "No thanks"]);
+    tm.shows(&pane, "Question 2/2");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Request changed");
+    assert!(!tm.capture(&pane).contains("Enter send"));
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter send");
+    tm.type_text(&pane, "None");
+    tm.keys(&pane, &["Enter"]);
+    let done = wait_status(&orb, "devbox/default", "turn_finished");
+    assert_eq!(done["turns"][0]["requests"][2]["state"], "resolved");
+}
+
+#[test]
+fn a_refocused_turn_cannot_interrupt_a_new_turn() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    orb.run(&["say", "Stream and review"]);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Stream line 59");
+    tm.keys(&pane, &["PPage"]);
+    tm.shows(&pane, "Esc to bottom");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Esc interrupt");
+    let state = orb.run(&["status"]);
+    orb.run(&["stop", state["active"]["id"].as_str().unwrap()]);
+    orb.run(&["say", "Async question"]);
+    tm.shows(&pane, "Before question 59");
+    let next = orb.run(&["status"])["active"]["id"].clone();
+    assert_ne!(state["active"]["id"], next);
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Turn changed");
+    assert_eq!(orb.run(&["status"])["active"]["id"], next);
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "You interrupted this turn.");
+    assert!(orb.run(&["status"])["active"].is_null());
+}
+
+#[test]
 fn escape_follows_the_stream_before_it_can_interrupt_or_leave_the_thread() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
@@ -1716,6 +1856,8 @@ fn an_answer_in_progress_stays_visible_and_bound_to_its_request_when_another_rea
     let second = tm.dashboard(&orb, &["--thread", &key]);
     tm.shows(&second, "Which suite?");
     tm.keys(&second, &["i"]);
+    tm.shows(&second, "› Unsent answer");
+    tm.keys(&second, &["C-u"]);
     tm.type_text(&second, "unit");
     tm.keys(&second, &["Enter"]);
     tm.shows(&second, "1 Allow once");
@@ -1896,6 +2038,7 @@ fn reopening_the_dashboard_shows_background_states_on_their_session_and_host_row
     tm.keys(&pane, &["BSpace"]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["Down", "Enter"]);
+    tm.shows(&pane, "Broken suite / OAuth");
     tm.shows(&pane, "Fixture failure");
     assert!(tm.capture(&pane).lines().any(|l| l.trim() == "Failed"));
     tm.shows(&pane, "First");

@@ -21,7 +21,9 @@ request = json.load(sys.stdin)
 prompt = request["input"]["text"]
 if request["input"]["source"] == "autopilot":
     prompt = request["autopilot"]["goal"]
-if prompt == "Revise the submission":
+if prompt in ("Revise the submission", "Review while reading"):
+    if prompt == "Review while reading":
+        emit(event="text_delta", text="\n".join(f"History {i:02}" for i in range(60)))
     emit(event="submitted", key="v1", text="First")
     emit(event="submitted", key="v1", text="First")
     wait_for("revise")

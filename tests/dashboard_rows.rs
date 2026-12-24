@@ -1345,3 +1345,182 @@ fn command_approvals_show_the_operation_and_retain_unfamiliar_permission_fields(
         assert_eq!(screen.contains("additionalPermissions"), extended);
     }
 }
+
+#[test]
+fn independent_reader_layouts_keep_a_history_anchor_when_new_entries_precede_it() {
+    use thread::{ReaderLayout, Region};
+    let summary = callback(Status::Working);
+    let mut entries = filler(48);
+    let mut reading = ThreadView::default();
+    let following = ThreadView::default();
+    let custom = ReaderLayout {
+        above: vec![Region::Text("Book".into())],
+        below: vec![Region::Divider, Region::Header],
+    };
+    let render = |view: &ThreadView, log: &[Entry]| {
+        view.render_layout(
+            &summary,
+            log,
+            (50, 16),
+            Theme::default(),
+            &[],
+            (None, Some(&custom)),
+        )
+    };
+    let first = render(&reading, &entries);
+    reading.scroll_by(&first, -16);
+    let frozen = render(&reading, &entries);
+    let (entry, line) = reading.scroll_anchor().unwrap();
+    entries.insert(0, Entry::Notice("New delivery".into()));
+    reading.remap(|i| Some(i + 1));
+    assert_eq!(reading.scroll_anchor(), Some((entry + 1, line)));
+    for i in 1..=4 {
+        if let Some(Entry::Agent(text)) = entries.last_mut() {
+            text.push_str(&format!("\nDelta {i}"));
+        }
+        let tail = render(&following, &entries);
+        assert!(tail.at_bottom() && tail.lines.join("\n").contains(&format!("Delta {i}")));
+        let older = render(&reading, &entries);
+        assert_eq!(older.lines, frozen.lines);
+        assert!(older.lines[0].contains("Book"));
+        assert!(!older.at_bottom());
+    }
+}
+
+#[test]
+fn short_reader_yields_decorations_to_host_decisions() {
+    use thread::{ReaderLayout, Region};
+    let mut summary = callback(Status::WaitingForYou);
+    summary.pending_request = Some(PendingRequest {
+        kind: RequestKind::Question,
+        turn_id: "turn3".into(),
+        id: RequestId::Text("suite".into()),
+        text: "Which suite?\n- Unit\n- Integration".into(),
+        approval_choices: Default::default(),
+    });
+    let rows = ReaderLayout {
+        above: vec![Region::Text("Custom".into()); 7],
+        below: vec![Region::Text("More".into()); 4],
+    };
+    let view = ThreadView::default();
+    let frame = view.render_layout(
+        &summary,
+        &[],
+        (36, 8),
+        Theme::default(),
+        &[],
+        (None, Some(&rows)),
+    );
+    let text = frame.lines.join("\n");
+    assert!(
+        text.contains("Which suite?")
+            && text.contains("- Integration")
+            && text.contains("i or Enter to answer"),
+        "{text}"
+    );
+    assert!(matches!(frame.anchor, Anchor::Request(_)));
+    for height in 1..=5 {
+        let tiny = view.render_layout(
+            &summary,
+            &[],
+            (36, height),
+            Theme::default(),
+            &[],
+            (None, Some(&rows)),
+        );
+        if !tiny.lines.join("\n").contains("Which suite?") {
+            assert!(matches!(tiny.anchor, Anchor::Offscreen));
+        }
+    }
+}
+
+#[test]
+fn custom_reader_and_composer_keep_the_destination_and_private_caret_on_resize() {
+    use thread::{ComposerRow, ReaderLayout, Region};
+    let summary = callback(Status::TurnFinished);
+    let reader = ReaderLayout {
+        above: vec![Region::Text("Book".into())],
+        below: vec![Region::Divider],
+    };
+    let mut view = ThreadView::default();
+    view.draft = Some("first\n界here\nlast".into());
+    view.draft_caret = Some("first\n界".len());
+    view.composer.rows = vec![
+        ComposerRow::Text("My reply".into()),
+        ComposerRow::Control("external"),
+        ComposerRow::Editor,
+        ComposerRow::Control("draft"),
+    ];
+    for width in [36, 72] {
+        for height in 1..=18 {
+            let frame = view.render_layout(
+                &summary,
+                &[],
+                (width, height),
+                color_theme(),
+                &[],
+                (None, Some(&reader)),
+            );
+            let text = plain(&frame.lines.join("\n"));
+            let (row, col) = frame.cursor.unwrap();
+            assert_eq!(frame.lines.len(), height);
+            assert_eq!(plain(&frame.lines[row]).trim(), "界here", "{text}");
+            assert_eq!(col, layout::gutter(width) + "界".width(), "{text}");
+            if height >= 2 {
+                assert_eq!(text.matches("OAuth callback").count(), 1, "{text}");
+                assert!(text.contains("devbox"), "{text}");
+            }
+            if height <= 2 {
+                assert!(
+                    !text.contains("My reply") && !text.contains("Book"),
+                    "{text}"
+                );
+            }
+            if height == 18 {
+                let mut rows = text.lines();
+                for label in ["Book", "My reply", "Ctrl+G editor", "界here", "F5 draft"] {
+                    assert!(rows.any(|r| r.contains(label)), "{label} in {text}");
+                }
+                assert!(!text.contains("Enter send"), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn individual_composer_controls_follow_the_current_host_actions() {
+    use thread::ComposerRow;
+    let summary = callback(Status::Parked);
+    let mut view = ThreadView::default();
+    view.draft = Some("text".into());
+    view.draft_caret = Some(0);
+    view.composer.vim = true;
+    view.composer.rows = vec![
+        ComposerRow::Editor,
+        ComposerRow::Control("provider"),
+        ComposerRow::Control("send"),
+        ComposerRow::Control("close"),
+    ];
+    let render = |v: &ThreadView| {
+        plain(
+            &v.render(&summary, &[], 48, 16, Theme::default(), &[])
+                .lines
+                .join("\n"),
+        )
+    };
+    view.mode = Some("INSERT");
+    let insert = render(&view);
+    assert!(
+        insert.contains("INSERT") && insert.contains("Enter newline"),
+        "{insert}"
+    );
+    for unavailable in ["Enter send", "Esc keep", "F2 provider"] {
+        assert!(!insert.contains(unavailable), "{insert}");
+    }
+    view.mode = Some("NORMAL");
+    view.can_configure = true;
+    let normal = render(&view);
+    for action in ["NORMAL", "Enter send", "Esc keep", "F2 provider"] {
+        assert_eq!(normal.matches(action).count(), 1, "{action} in {normal}");
+    }
+}

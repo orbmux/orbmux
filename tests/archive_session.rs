@@ -285,6 +285,52 @@ fn archived_members_keep_their_processes_and_live_history_across_dashboard_reope
 }
 
 #[test]
+fn multi_hop_rename_updates_only_the_owner_and_never_falls_back_to_references() {
+    let (parent, relay, mut owner) = chain();
+    let key = "devbox/review";
+    owner.run(&["create-session", key, "Original"]);
+    let member = park(&owner, "devbox", key, "Review");
+    for orb in [&parent, &relay] {
+        orb.run(&["create-session", key, "Local reference"]);
+    }
+
+    parent.run(&["rename-session", key, "Updated"]);
+    assert_eq!(owner.run(&["session", key])["session_name"], "Updated");
+    assert_eq!(
+        owner.run(&["--thread", &member, "status"])["summary"]["session_name"],
+        "Updated"
+    );
+    owner.stop();
+    let retry = parent
+        .command()
+        .args(["rename-session", key, "Offline edit"])
+        .output()
+        .unwrap();
+    assert!(!retry.status.success());
+    for orb in [&parent, &relay] {
+        assert_eq!(
+            orb.run(&["session", key])["session_name"],
+            "Local reference"
+        );
+        let panels = orb.run(&["hosts", "--all"]);
+        let cached = panels
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["host"] == "devbox")
+            .unwrap();
+        assert_eq!(cached["online"], false);
+        assert!(
+            cached["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| { s["session_id"] == "review" && s["session_name"] == "Updated" })
+        );
+    }
+}
+
+#[test]
 fn empty_session_archive_is_durable_idempotent_and_only_the_owner_can_change_it() {
     let (parent, relay, mut owner) = chain();
     let key = "devbox/empty";

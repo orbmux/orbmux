@@ -1,7 +1,12 @@
 mod common;
+#[allow(dead_code)]
+#[path = "common/hosts.rs"]
+mod hosts;
 #[path = "common/native.rs"]
 #[allow(dead_code)]
 mod native;
+#[path = "common/plug.rs"]
+mod plug;
 #[path = "common/tmux.rs"]
 #[allow(dead_code)]
 mod tmux;
@@ -9,6 +14,284 @@ mod tmux;
 use common::Orb;
 use native::Rig;
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+fn plugin_profile(rig: &Rig, orb: &Orb) {
+    for (name, dir) in [
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+        ("XDG_DATA_HOME", "data"),
+    ] {
+        rig.terminals.run(&[
+            "set-environment",
+            "-g",
+            name,
+            orb.dir.join(dir).to_str().unwrap(),
+        ]);
+    }
+}
+
+#[test]
+fn lua_dashboard_owns_the_first_frame_and_returns_to_the_same_tmux_pane() {
+    let mut laptop = hosts::orb("laptop", &[]);
+    let mut dev = hosts::orb("devbox", &["laptop"]);
+    hosts::link(&laptop, &dev);
+    dev.start();
+    laptop.start();
+    dev.run(&["say", "Permission scope"]);
+
+    let config = plug::config(&laptop.dir);
+    fs::write(
+        config.join("init.lua"),
+        r#"require("plug").dashboard({ plugin = "home.lua", view = "inbox" })"#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("plugin/home.lua"),
+        r#"
+        orb.ui.dashboard("inbox", function()
+          local buf = orb.buf.get_or_create("inbox", {editable=false})
+          orb.keymap.set("j", function(ctx) return ctx.regions[2].id end, {buffer=buf})
+          local function draw(c, threads, query)
+            c:region("summary", 1, 1, c.width, 1)
+            c:text(1, 1, "My Lua dashboard [" .. query .. "]")
+            local row = 2
+            for i, t in ipairs(threads) do
+              if t.execution_host:sub(1, #query) == query then
+                local active = c:thread(i, row, 1, c.width, 1)
+                local status = t.online and (t.pending_request or t.status) or "offline"
+                c:text(row, 1, (active and "> " or "  ") ..
+                  t.execution_host .. "/" .. t.thread_id .. " " .. status)
+                row = row + 1
+              end
+            end
+          end
+          return buf, {regions=draw, threads=true, filter=true}
+        end)
+        "#,
+    )
+    .unwrap();
+
+    let rig = Rig::start(&laptop);
+    let tm = &rig.terminals;
+    plugin_profile(&rig, &laptop);
+    rig.server.run(&["set", "-g", "prefix", "C-a"]);
+    rig.server.run(&["set", "-g", "@orbmux-key", "F2"]);
+    rig.install();
+    let source = rig
+        .server
+        .run(&["split-window", "-P", "-F", "#{pane_id}", "/bin/sh"]);
+    let client = rig.attach("plain");
+    client.at(&source);
+
+    // A final capture cannot detect a native dashboard painted for just one frame.
+    let trace = laptop.dir.join("frames");
+    tm.run(&[
+        "pipe-pane",
+        "-t",
+        &client.pane,
+        &format!("cat > '{}'", trace.display()),
+    ]);
+    client.keys(&["C-a", "F2"]);
+    // Terminal::draw clears each changed row and ends the frame by hiding
+    // or showing the caret. Ignore the preceding tmux detach sequence.
+    let first = native::until(
+        || {
+            let output = fs::read_to_string(&trace).ok()?;
+            let (_, rows) = output.split_once("\x1b[1;1H\x1b[2K")?;
+            let (first, _) = rows.split_once("\x1b[?25")?;
+            Some(first.to_owned())
+        },
+        Option::is_some,
+    )
+    .unwrap();
+    tm.run(&["pipe-pane", "-t", &client.pane]);
+    assert!(first.contains("My Lua dashboard []"), "{first:?}");
+    assert!(!first.contains("[0] main"), "{first:?}");
+
+    client.shows("My Lua dashboard []");
+    client.keys(&["q"]);
+    client.shows("Ctrl+a F2 return to tmux");
+    client.shows("laptop/main");
+    client.shows("devbox/main question");
+    client.keys(&["/dev", "Enter"]);
+    client.shows("My Lua dashboard [dev]");
+    assert!(!tm.capture(&client.pane).contains("laptop/main"));
+    // Choose a noninitial region so Backspace cannot pass by rebuilding the view.
+    client.keys(&["j"]);
+    client.shows("> devbox/main question");
+    let before = dev.run(&["status"]);
+    assert!(!before["summary"]["pending_request"].is_null());
+    client.keys(&["Enter"]);
+    client.shows("Question on devbox");
+    client.keys(&["BSpace"]);
+    client.shows("My Lua dashboard [dev]");
+    client.shows("> devbox/main question");
+    let after = dev.run(&["status"]);
+    assert_eq!(
+        after["summary"]["pending_request"],
+        before["summary"]["pending_request"]
+    );
+    assert_eq!(after["turns"], before["turns"]);
+
+    dev.stop();
+    client.shows("> devbox/main offline");
+    client.keys(&["Enter"]);
+    client.shows("devbox is offline");
+    assert_eq!(laptop.run(&["status"])["turns"], serde_json::json!([]));
+    client.keys(&["C-a", "F2"]);
+    client.at(&source);
+    assert_eq!(rig.windows("plain"), 1);
+}
+
+#[test]
+fn client_tabs_keep_workspace_selection_and_zoom_across_tmux_handoff() {
+    let mut orb = Orb::new();
+    orb.start();
+    for (session, name) in [("devbox/build", "Build"), ("devbox/release", "Release")] {
+        orb.run(&["create-session", session, name]);
+        orb.run(&["park", "Review", "--session", session, "--name", name]);
+    }
+    let workspaces = orb.dir.join("workspaces.json");
+    let groups = r#"{"Atlas":["devbox/build"],"Billing":["devbox/release"]}"#;
+    fs::write(&workspaces, groups).unwrap();
+    let config = plug::config(&orb.dir);
+    fs::write(
+        config.join("init.lua"),
+        r#"
+        local plug = require('plug')
+        plug.dashboard({plugin='inbox.lua',view='home'})
+        plug.tabs({keys={['<prefix>N']='next'}})
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        config.join("plugin/inbox.lua"),
+        r#"
+        orb.ui.dashboard("home", function()
+          local b = orb.buf.get_or_create("inbox", {editable=false})
+          orb.keymap.set("j", function(ctx) return ctx.regions[2].id end, {buffer=b})
+          local function draw(c, threads, query)
+            c:region("header", 1, 1, c.width, 1)
+            c:text(1, 1, "Inbox [" .. query .. "] " .. #threads)
+            for i, t in ipairs(threads) do
+              local chosen = c:thread(i, i + 1, 1, c.width, 1)
+              c:text(i + 1, 1, (chosen and "> " or "  ") .. t.thread_name)
+            end
+          end
+          return b, {threads=true, filter=true, regions=draw}
+        end)
+        "#,
+    )
+    .unwrap();
+
+    let rig = Rig::start(&orb);
+    plugin_profile(&rig, &orb);
+    rig.server.run(&["set", "-g", "prefix", "C-a"]);
+    rig.install();
+    let source = rig
+        .server
+        .run(&["split-window", "-P", "-F", "#{pane_id}", "/bin/sh"]);
+    let client = rig.attach("plain");
+    client.at(&source);
+    let geometry = || {
+        rig.server.run(&[
+            "list-panes",
+            "-a",
+            "-F",
+            "#{window_id} #{window_layout} #{pane_id}",
+        ])
+    };
+    let original = geometry();
+    let command = |cmd| rig.terminals.command(&client.pane, cmd);
+    client.keys(&["C-a", "a"]);
+    client.shows("Inbox [] 3");
+    client.keys(&["C-a", "%"]);
+    client.shows("▶ Pane 2");
+    client.keys(&["C-a", "w"]);
+    client.shows("[2] Atlas");
+    client.keys(&["2"]);
+    client.shows("Inbox [] 1");
+    client.keys(&["/first", "Enter", "C-a", "z"]);
+    client.shows("Inbox [first] 1");
+    client.keys(&["j"]);
+    client.shows("> Build");
+
+    command("Tab new review");
+    client.shows("Tab 2 · review");
+    client.shows("Inbox [] 1");
+    client.keys(&["C-a", "w"]);
+    client.shows("[3] Billing");
+    client.keys(&["3"]);
+    client.shows("  Release");
+    client.keys(&["/second", "Enter"]);
+    client.shows("Inbox [second] 1");
+    client.keys(&["C-a", "a"]);
+    client.at(&source);
+    assert_eq!(geometry(), original);
+
+    client.keys(&["C-a", "a"]);
+    client.shows("Tab 2 · review");
+    client.shows("Inbox [second] 1");
+    client.keys(&["j"]);
+    client.shows("> Release");
+    command("Tab prev");
+    client.shows("Tab 1 · main");
+    client.shows("▶ Pane 2 · zoom");
+    client.shows("Inbox [first] 1");
+    client.shows("> Build");
+    client.keys(&["C-a", "N"]);
+    client.shows("Tab 2 · review");
+    client.shows("Inbox [second] 1");
+    client.shows("> Release");
+    assert!(!rig.terminals.capture(&client.pane).contains("Pane 2"));
+    client.keys(&["C-a", "a"]);
+    client.at(&source);
+    assert_eq!(geometry(), original);
+    assert_eq!(fs::read_to_string(workspaces).unwrap(), groups);
+}
+
+#[test]
+fn slow_tab_chord_restores_the_original_reader_and_updates_hidden_prefixes() {
+    let mut orb = Orb::new();
+    orb.start();
+    fs::write(
+        plug::config(&orb.dir).join("init.lua"),
+        r#"require('plug').tabs({keys={['<prefix>T']='new review', ['<prefix>N']='next'}})"#,
+    )
+    .unwrap();
+    let rig = Rig::start(&orb);
+    plugin_profile(&rig, &orb);
+    rig.install();
+    let client = rig.attach("plain");
+    let source = client.where_am_i();
+    client.keys(&["C-b", "a"]);
+    client.shows("Enter open");
+    client.keys(&["Enter", "i"]);
+    client.text("in progress");
+    client.shows("› in progress");
+
+    // Let the prefix show the session list before completing the chord.
+    // That temporary list still belongs to the reader in the first tab.
+    client.keys(&["C-b"]);
+    client.shows("[0] default");
+    client.keys(&["T"]);
+    client.shows("Tab 2 · review");
+    client.shows("Enter open");
+    assert!(!rig.terminals.capture(&client.pane).contains("in progress"));
+    client.keys(&["C-b", "a"]);
+    client.at(&source);
+    rig.server.run(&["set", "-g", "prefix", "C-a"]);
+    client.keys(&["C-a", "a"]);
+    client.shows("Tab 2 · review");
+    client.keys(&["C-a", "N"]);
+    client.shows("Tab 1 · main");
+    client.shows("› in progress");
+    client.text("!");
+    client.shows("› in progress!");
+    client.keys(&["C-a", "N"]);
+    client.shows("Tab 2 · review");
+    assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
+}
 
 #[test]
 fn parallax_matches_the_standalone_preview_and_yields_even_to_whitespace() {
@@ -349,12 +632,14 @@ fn numbers_open_sessions_and_threads_with_the_viewing_sessions_base_index() {
     client.shows("Archived sessions");
     client.keys(&["Tab", "2"]);
     client.shows("[1] default");
-    client.keys(&["1", "i", "123"]);
-    client.shows("› 123");
+    client.keys(&["1", "i"]);
+    client.shows("› 4");
+    client.keys(&["123"]);
+    client.shows("› 4123");
     client.keys(&["C-g", "s", "1", "2"]);
     client.shows("Check invoices");
     client.keys(&["C-g", "s", "2", "1"]);
-    client.shows("› 123");
+    client.shows("› 4123");
 }
 
 #[test]
@@ -775,8 +1060,17 @@ fn ctrl_g_reply_survives_split_resize_zoom_and_tmux_handoff() {
     client.keys(&["C-a", "%"]);
     client.shows("▶ Pane 2");
     client.keys(&["Enter", "i"]);
-    client.text("other draft");
-    client.shows("› other draft");
+    // Both panes now edit the same document. Inserting before the first
+    // pane's caret should leave it after the line returned by Ctrl+G.
+    client.keys(&["Home"]);
+    client.text("shared ");
+    let shared = |line: &str| {
+        native::until(
+            || rig.terminals.capture(&client.pane),
+            |frame| frame.matches(line).count() == 2,
+        );
+    };
+    shared("shared 界new");
     client.keys(&["C-a", "Left"]);
     client.shows("▶ Pane 1");
     let resize = |width| {
@@ -785,9 +1079,9 @@ fn ctrl_g_reply_survives_split_resize_zoom_and_tmux_handoff() {
     };
     resize("42");
     client.shows("small terminal");
-    client.shows("界new");
+    client.shows("shared 界new");
     resize("50");
-    client.shows("› other draft");
+    shared("shared 界new");
     client.keys(&["C-a", "z"]);
     client.shows("▶ Pane 1 · zoom");
     client.keys(&["C-a", "a"]);
@@ -796,11 +1090,10 @@ fn ctrl_g_reply_survives_split_resize_zoom_and_tmux_handoff() {
     client.shows("▶ Pane 1 · zoom");
     client.shows("› keep this");
     client.text("!");
-    client.shows("界new!");
+    client.shows("shared 界new!");
     client.keys(&["C-a", "z"]);
     client.shows("› keep this");
-    client.shows("界new!");
-    client.shows("› other draft");
+    shared("shared 界new!");
     assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
 }
 
@@ -825,7 +1118,10 @@ fn nested_splits_route_input_and_keep_drafts_across_zoom_and_handoff() {
     client.keys(&["%"]);
     client.shows("▶ Pane 2");
     assert!(capture().lines().next().unwrap().contains("Pane 1"));
-    client.keys(&["Enter", "i"]);
+    // Open an independent, uncreated prompt. Reopening the same thread
+    // would show the first pane's draft in both places.
+    client.keys(&["C-b", "c"]);
+    client.shows("New thread / default");
     client.text("right");
     client.shows("› right");
     let resize = |width| {
