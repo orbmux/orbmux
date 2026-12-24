@@ -304,6 +304,9 @@ fn buildbox_editor_follows_one_devbox_thread_from_draft_to_acceptance() {
     client.shows("12.5% used");
     assert_eq!(rig.windows("plain"), 1);
     client.shows("Callback route found");
+    client.keys(&["i"]);
+    client.shows("› unsent question");
+    client.keys(&["C-u", "Escape"]);
     reply(&client, "Run the callback check");
     client.shows("Preparing the check");
     client.keys(&["C-b", "a"]);
