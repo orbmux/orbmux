@@ -1,0 +1,6 @@
+{
+  "threads": [
+    { "execution_host": "demo", "thread_id": "review", "thread_name": "Review changes", "status": "ready_for_review" },
+    { "execution_host": "demo", "thread_id": "build", "thread_name": "Run tests", "status": "working" }
+  ]
+}

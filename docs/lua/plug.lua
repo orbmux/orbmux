@@ -1,0 +1,85 @@
+---@meta
+
+---Configuration for the interface examples. Available in init.lua only.
+local plug = {}
+
+---@class OrbPluginSpec
+---@field dir? string Relative to the config directory, or an absolute path.
+---@field name? string Local alias used by roles and Plug.
+---@field dev? boolean Watch Lua edits in an approved local dir. Defaults to false. See :help dev.
+---@field [string] any Other options are described in the plugin guide.
+
+---@param plugins string|(string|OrbPluginSpec)[]
+function plug.setup(plugins) end
+
+---@class OrbProvider
+---@field plugin string Plug name or personal script filename.
+---@field view string Name registered by this plugin.
+
+---@param role OrbProvider|false
+function plug.dashboard(role) end
+
+---@param role OrbProvider|false
+function plug.reader(role) end
+
+---@param role OrbProvider|false
+function plug.composer(role) end
+
+---@class OrbWindow: OrbProvider
+---@field name string Unique within a layout.
+---@field size? integer
+
+---@class OrbSplit
+---@field rows? (OrbWindow|OrbSplit)[]
+---@field columns? (OrbWindow|OrbSplit)[]
+---@field size? integer
+
+---@class OrbLayout: OrbSplit
+---@field focus? string Initial window.
+---@field keys? table<string,string> Prefix chords and window actions.
+
+---@param layout OrbLayout|OrbWindow
+function plug.layout(layout) end
+
+---@param rules table<string, "current"|"split"|"vsplit"|"popup">
+function plug.place(rules) end
+
+---@param tabs { name?: string, keys?: table<string,string> }
+function plug.tabs(tabs) end
+
+---@alias OrbStatusSegment string|{ count: OrbStatus }|{ formatter: true }
+
+---@class OrbRoleStyle
+---@field highlights? table<"Title"|"Accent"|"StatusLine",string>
+---@field statusline? OrbStatusSegment[]|false
+
+---@class OrbWindowStyle
+---@field highlights? table<OrbHighlight|"StatusLine",string>
+---@field statusline? OrbStatusSegment[]|false
+---@field keys? table<string,string|false> Map a character to an original key, or false to unmap it.
+
+---@class OrbInterfaceStyle
+---@field dashboard? OrbWindowStyle
+---@field windows? table<string,OrbWindowStyle>
+---@field reader? OrbRoleStyle
+---@field composer? OrbRoleStyle
+
+---@param styles OrbInterfaceStyle
+function plug.style(styles) end
+
+---@class OrbConnections
+---@field script string Personal script filename under plugin/.
+---@field reader? string Window that follows committed opens.
+---@field allow? table<string,string[]>
+
+---@param connections OrbConnections
+function plug.connect(connections) end
+
+---@class OrbAttachment
+---@field script string Personal script filename under plugin/.
+---@field layouts? table<string,OrbLayout|OrbWindow>
+
+---@param policy OrbAttachment
+function plug.attach(policy) end
+
+return plug

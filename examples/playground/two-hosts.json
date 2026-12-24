@@ -1,0 +1,6 @@
+{
+  "threads": [
+    { "execution_host": "devbox", "thread_id": "main", "thread_name": "Release", "status": "parked" },
+    { "execution_host": "laptop", "thread_id": "main", "thread_name": "Build", "status": "parked" }
+  ]
+}

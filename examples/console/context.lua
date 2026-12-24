@@ -1,0 +1,5 @@
+local windows = orb.context.windows()
+local threads = orb.context.threads()
+print("API", orb.api_version)
+print("Windows", #windows)
+print("Threads", #threads)
