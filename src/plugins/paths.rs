@@ -9,6 +9,11 @@ pub struct Roots {
 }
 
 impl Roots {
+    // Keep source data out of Plug's managed snapshot tree.
+    pub(super) fn plugin_data(&self) -> PathBuf {
+        self.data.with_file_name("plugin-data")
+    }
+
     pub fn discover() -> Result<Self> {
         fn root(var: &str, default: &str) -> Result<PathBuf> {
             let path = |key: &str| {

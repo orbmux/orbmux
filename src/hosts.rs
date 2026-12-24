@@ -1,10 +1,11 @@
 //! Parent-to-child discovery and operator routing over configured loopback links.
 use crate::{
-    catalog::{ParkDraft, Session, SessionName},
+    catalog::{Catalog, ParkDraft, Session, SessionName},
     config::{Config, address_parts, valid_id},
+    events::Events,
     model::{StatusReferences, ThreadSummary, now},
     runtime::Runtime,
-    server::{HttpError, authenticate, http_client, http_error},
+    server::{HttpError, RENAME_SESSION_PATH, authenticate, http_client, http_error},
     sessions::archive,
     store::write_snapshot,
 };
@@ -69,6 +70,9 @@ pub struct HostPanel {
     #[serde(flatten)]
     pub info: HostInfo,
     pub threads: Vec<ThreadSummary>,
+    /// Full thread address to the exact name approved for plugin summaries.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub public_thread_names: BTreeMap<String, String>,
     /// Discovery cursors are independent of the operator's thread summary.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub task_refs: BTreeMap<String, StatusReferences>,
@@ -88,6 +92,7 @@ impl HostPanel {
                 last_contact: None,
             },
             threads: vec![],
+            public_thread_names: BTreeMap::new(),
             task_refs: BTreeMap::new(),
             sessions: vec![],
         }
@@ -97,6 +102,7 @@ impl HostPanel {
 type Branches = BTreeMap<String, Vec<HostPanel>>;
 
 pub struct HostTree {
+    events: Arc<Events>,
     pub(crate) client: Client,
     // Serialize observations of each branch, including placement and reader replies.
     observing: BTreeMap<String, tokio::sync::Mutex<()>>,
@@ -155,7 +161,7 @@ impl HostTree {
         Ok(())
     }
 
-    pub fn open(config: &Config) -> Result<Self> {
+    pub fn open(config: &Config, events: Arc<Events>) -> Result<Self> {
         let mut branches: Branches = match fs::read(config.directory.join("host-cache.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("reading cached host summaries")?,
             Err(e) if e.kind() == ErrorKind::NotFound => BTreeMap::new(),
@@ -179,7 +185,9 @@ impl HostTree {
             .iter()
             .map(|c| (c.host.clone(), Default::default()))
             .collect();
+        events.descendants(configured.values().flatten());
         Ok(Self {
+            events,
             client: http_client()?,
             observing,
             branches: Mutex::new(configured),
@@ -214,6 +222,7 @@ impl HostTree {
         let mut branch: Vec<HostPanel> = self
             .request(config, child, Method::GET, "/hosts")
             .query(&[("wait_ms", child_budget as u64)])
+            .query(&[("plugin_names", true)])
             .timeout(wait)
             .send()
             .await?
@@ -284,6 +293,7 @@ impl HostTree {
                 &next,
             )?;
             *branches = next;
+            self.events.descendants(branches.values().flatten());
         }
         Ok(())
     }
@@ -312,6 +322,11 @@ impl HostTree {
                 .context("execution host disappeared during placement or read")?;
             panel.info.last_contact = Some(now());
             panel.info.online = true;
+            // A reader or placement reply contains an operator title only.
+            let key = format!("{}/{}", row.execution_host, row.thread_id);
+            if panel.public_thread_names.get(&key) != Some(&row.thread_name) {
+                panel.public_thread_names.remove(&key);
+            }
             if let Some(saved) = panel
                 .threads
                 .iter_mut()
@@ -391,23 +406,43 @@ impl Runtime {
     }
 
     pub async fn host_panels(&self, budget: Duration) -> Result<Vec<HostPanel>, HttpError> {
-        self.collect_panels(budget, true).await
+        self.collect_panels(budget, &HostQuery::default()).await
     }
 
     pub async fn host_summaries(&self, budget: Duration) -> Result<Vec<HostPanel>, HttpError> {
-        self.collect_panels(budget, false).await
+        self.collect_panels(
+            budget,
+            &HostQuery {
+                summary_only: true,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     async fn collect_panels(
         &self,
         budget: Duration,
-        include_refs: bool,
+        query: &HostQuery,
     ) -> Result<Vec<HostPanel>, HttpError> {
         self.hosts
             .refresh(&self.config, budget, true)
             .await
             .map_err(http_error)?;
         let branches = self.hosts.branches.lock().expect("host cache poisoned");
+        let mut panels = self.snapshot_branches(&branches, query)?;
+        let mut threads = self.lock();
+        archive::reconcile_members(&mut threads.store, self.config.host(), &panels[1..])
+            .map_err(http_error)?;
+        self.fill_local_panel(&mut panels[0], &threads.store.data, query);
+        Ok(panels)
+    }
+
+    fn snapshot_branches(
+        &self,
+        branches: &Branches,
+        query: &HostQuery,
+    ) -> Result<Vec<HostPanel>, HttpError> {
         let mut local = HostPanel::unseen(
             self.config.host(),
             self.config
@@ -429,40 +464,47 @@ impl Runtime {
                         format!("multiple parent links to {}", panel.info.host),
                     ));
                 }
-                panels.push(if include_refs {
-                    panel.clone()
-                } else {
-                    HostPanel {
-                        info: panel.info.clone(),
-                        threads: panel.threads.clone(),
-                        sessions: panel.sessions.clone(),
-                        task_refs: BTreeMap::new(),
-                    }
+                panels.push(HostPanel {
+                    info: panel.info.clone(),
+                    threads: panel.threads.clone(),
+                    sessions: panel.sessions.clone(),
+                    public_thread_names: if query.plugin_names {
+                        panel.public_thread_names.clone()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    task_refs: if query.summary_only {
+                        BTreeMap::new()
+                    } else {
+                        panel.task_refs.clone()
+                    },
                 });
             }
         }
-        let mut threads = self.lock();
-        let owner = self.config.host();
-        archive::reconcile_members(&mut threads.store, owner, &panels[1..]).map_err(http_error)?;
-        let catalog = &threads.store.data;
-        panels[0].threads = catalog
+        Ok(panels)
+    }
+
+    fn fill_local_panel(&self, local: &mut HostPanel, catalog: &Catalog, query: &HostQuery) {
+        local.threads = catalog
             .threads
             .values()
             .map(crate::catalog::operator_summary)
             .collect();
-        if include_refs {
-            panels[0].task_refs = catalog
+        if query.plugin_names {
+            local.public_thread_names = catalog.public_thread_names.clone();
+        }
+        if !query.summary_only {
+            local.task_refs = catalog
                 .threads
                 .iter()
                 .map(|(address, thread)| (address.clone(), thread.status_references()))
                 .collect();
         }
-        panels[0].sessions = catalog
+        local.sessions = catalog
             .sessions()
-            .filter(|s| s.session_host == owner)
+            .filter(|s| s.session_host == self.config.host())
             .cloned()
             .collect();
-        Ok(panels)
     }
 
     pub(crate) async fn route(
@@ -534,6 +576,8 @@ pub struct HostQuery {
     online_only: bool,
     #[serde(default)]
     summary_only: bool,
+    #[serde(default)]
+    plugin_names: bool,
 }
 
 pub async fn panels(
@@ -547,7 +591,7 @@ pub async fn panels(
         .map(Duration::from_millis)
         .unwrap_or(DISCOVERY_TIME)
         .min(DISCOVERY_TIME);
-    let mut panels = orb.collect_panels(budget, !query.summary_only).await?;
+    let mut panels = orb.collect_panels(budget, &query).await?;
     if query.online_only {
         panels.retain(|p| p.info.online);
     }
@@ -559,6 +603,9 @@ pub struct Placement {
     pub host: Option<String>,
     pub request_id: Option<Uuid>,
     pub empty_thread_id: Option<Uuid>,
+    /// Old clients and draft-derived titles have no permission to publish the name.
+    #[serde(default)]
+    pub public_name: bool,
 }
 
 impl Placement {
@@ -596,18 +643,42 @@ impl Runtime {
         owner: &str,
         change: &archive::Change,
     ) -> Result<Session, HttpError> {
+        self.forward_session_change(owner, archive::PATH, change, |session| {
+            session.key() == change.session && session.archived == change.archived
+        })
+        .await
+    }
+
+    pub async fn forward_rename(
+        &self,
+        owner: &str,
+        rename: &SessionName,
+    ) -> Result<Session, HttpError> {
+        self.forward_session_change(owner, RENAME_SESSION_PATH, rename, |session| {
+            session.key() == rename.session && session.session_name == rename.name
+        })
+        .await
+    }
+
+    async fn forward_session_change(
+        &self,
+        owner: &str,
+        path: &str,
+        change: &impl Serialize,
+        matches: impl FnOnce(&Session) -> bool,
+    ) -> Result<Session, HttpError> {
         let (child, _) = self.route(owner, None).await?;
         let _observation = self.hosts.observing[&child.host].lock().await;
         let request = self
             .hosts
-            .request(&self.config, child, Method::POST, archive::PATH)
+            .request(&self.config, child, Method::POST, path)
             .json(change);
         let (_, bytes) = exchange(request, owner).await?;
         let session: Session = serde_json::from_slice(&bytes).map_err(|_| unavailable(owner))?;
-        if session.key() != change.session || session.archived != change.archived {
+        if !matches(&session) {
             return Err((
                 StatusCode::BAD_GATEWAY,
-                "unexpected session archive reply".into(),
+                "unexpected session change reply".into(),
             ));
         }
         self.hosts
@@ -615,7 +686,7 @@ impl Runtime {
                 let panel = branch
                     .iter_mut()
                     .find(|p| p.info.host == owner)
-                    .context("session owner disappeared during archive update")?;
+                    .context("session owner disappeared during update")?;
                 panel.info.online = true;
                 panel.info.last_contact = Some(now());
                 if let Some(saved) = panel

@@ -10,4 +10,4 @@ mod prompt_editor;
 mod provider;
 mod sessions;
 pub(crate) mod terminal;
-mod thread;
+pub(crate) mod thread;

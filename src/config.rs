@@ -25,6 +25,9 @@ pub struct Config {
     pub parent: Option<ParentLink>,
     #[serde(default)]
     pub children: Vec<ChildLink>,
+    pub mesh: Option<crate::mesh::MeshConfig>,
+    #[serde(default)]
+    pub offline: crate::offline::Settings,
     #[serde(default = "default_workspace")]
     pub workspace: PathBuf,
     #[serde(default)]
@@ -109,7 +112,7 @@ impl Config {
         Ok(argv.iter().map(|arg| (*arg).to_owned()).collect())
     }
 
-    /// Serialize workspace edits and native reader allocation across terminal clients.
+    /// Serialize workspace edits, grant updates and reader allocation across clients.
     pub fn lock_navigation(&self) -> Result<fs::File> {
         let directory = fs::File::open(&self.directory)?;
         directory.lock()?;
@@ -133,7 +136,9 @@ impl Config {
         path
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
+    /// Validate the local orb identity and credentials without requiring a
+    /// functioning worker or checkout. Revocation must survive a moved checkout.
+    pub(crate) fn load_identity(path: &Path) -> Result<Self> {
         let path = path
             .canonicalize()
             .with_context(|| format!("locating orb config at {}", path.display()))?;
@@ -143,7 +148,10 @@ impl Config {
             .to_owned();
         let mut config: Self =
             serde_json::from_slice(&fs::read(&path)?).context("reading orb config")?;
-        address_parts(&config.thread)?;
+        let (host, _) = address_parts(&config.thread)?;
+        if let Some(mesh) = &mut config.mesh {
+            mesh.prepare(host, config.listen, &config.children, &directory)?;
+        }
         let mut addresses = vec![config.listen];
         let mut tokens = vec![&config.control_token];
         if let Some(peer) = &config.peer {
@@ -211,10 +219,20 @@ impl Config {
         }
         for token in tokens {
             ensure!(
+                !crate::integrations::is_token(token),
+                "integration credentials cannot be used for operator, reviewer, peer or host access"
+            );
+            ensure!(
                 token.len() >= 16 && token.bytes().all(|c| c.is_ascii_graphic()),
                 "use a token of at least 16 printable, non-space ASCII characters"
             );
         }
+        config.directory = directory;
+        Ok(config)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut config = Self::load_identity(path)?;
         config.worker = config.worker_for(config.provider)?;
         ensure!(
             config.worker.first().is_some_and(|s| !s.is_empty()),
@@ -226,7 +244,8 @@ impl Config {
                 .context("set HOME or configure workspace in orb.json")?;
             config.workspace = PathBuf::from(home).join(relative);
         }
-        config.workspace = directory
+        config.workspace = config
+            .directory
             .join(&config.workspace)
             .canonicalize()
             .context("locating worker workspace")?;
@@ -234,7 +253,6 @@ impl Config {
             config.workspace.is_dir(),
             "worker workspace must be a directory"
         );
-        config.directory = directory;
         Ok(config)
     }
 }

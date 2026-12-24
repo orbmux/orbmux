@@ -1,14 +1,28 @@
 mod a2a;
 mod api;
+mod bindings;
 mod catalog;
 mod config;
 mod daemon;
 mod editor;
+mod events;
 mod hosts;
+mod integrations;
+mod mesh;
+mod offline;
 use orbmux_core as model;
 mod plugins {
+    pub const API_VERSION: u32 = 1;
+    pub const BUNDLED_DASHBOARD_ID: &str = "bundled/dashboard";
+    pub const BUNDLED_DASHBOARD: &str = include_str!("plugins/bundled/dashboard.lua");
+    pub const BUNDLED_READER_ID: &str = "bundled/reader";
+    pub const BUNDLED_READER: &str = include_str!("plugins/bundled/reader.lua");
+    pub const BUNDLED_COMPOSER_ID: &str = "bundled/composer";
+    pub const BUNDLED_COMPOSER: &str = include_str!("plugins/bundled/composer.lua");
+
     pub mod cli;
     pub mod config;
+    pub(crate) mod console;
     pub mod events;
     pub mod git;
     pub mod graph;
@@ -22,6 +36,7 @@ mod plugins {
     pub mod trust;
 }
 mod provider;
+mod public_cli;
 mod runtime;
 mod server;
 mod sessions {
@@ -56,7 +71,7 @@ struct Cli {
     clean: bool,
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
-    /// Select a thread by its stable execution address (defaults to the configured thread).
+    /// Select a thread by its stable address, overriding buffer and project bindings.
     #[arg(long, global = true, value_name = "ORB/ID")]
     thread: Option<String>,
     #[command(subcommand)]
@@ -84,8 +99,13 @@ impl RequestTarget {
 
 #[derive(Subcommand)]
 enum Action {
+    #[command(flatten)]
+    Public(public_cli::Command),
     /// Manage local Orbmux client plugins.
     Plug(plugins::cli::PlugArgs),
+    /// Manage scoped credentials for the public API on this machine.
+    #[command(subcommand)]
+    Integration(integrations::Command),
     #[command(hide = true)]
     Tmux {
         #[command(subcommand)]
@@ -195,6 +215,12 @@ enum Action {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Action::Dashboard { directory: None });
+    if let Action::Public(action) = command {
+        return match public_cli::run(action, cli.config, cli.thread).await {
+            Ok(()) => Ok(()),
+            Err(error) => error.exit(),
+        };
+    }
     if let Action::Plug(args) = command {
         ensure!(cli.thread.is_none(), "--thread does not apply to plug");
         return plugins::cli::run(args);
@@ -209,6 +235,7 @@ async fn main() -> Result<()> {
                 command,
                 Action::Serve
                     | Action::Start
+                    | Action::Integration(_)
                     | Action::Tmux { .. }
                     | Action::List
                     | Action::Hosts { .. }
@@ -224,13 +251,16 @@ async fn main() -> Result<()> {
             "--thread applies to actions on an existing thread"
         );
     }
+    if let Action::Integration(action) = command {
+        return integrations::run(&Config::load_identity(&path)?, action);
+    }
     let config = Config::load(&path)?;
     if matches!(command, Action::Serve) {
         return server::serve(config).await;
     }
     let api = api::Api::new(&config)?;
     let request = match command {
-        Action::Plug(_) => unreachable!(),
+        Action::Public(_) | Action::Plug(_) | Action::Integration(_) => unreachable!(),
         Action::Tmux { action } => return tmux::run(action, &api, &config, &path).await,
         Action::Start => return daemon::start(&path, &config, &api).await,
         Action::Dashboard { directory } => {
@@ -250,6 +280,7 @@ async fn main() -> Result<()> {
                 host,
                 request_id,
                 empty_thread_id: None,
+                public_name: true, // Explicit park --name.
             })
             .json(&draft),
         Action::Checkout(command) => api

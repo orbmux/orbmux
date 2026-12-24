@@ -7,6 +7,10 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+mod messages;
+pub use messages::Message;
+pub(super) use messages::{History, install, mark_input, private_input, restricted};
+
 const LIMIT: usize = 32;
 
 struct Failure {
@@ -18,7 +22,10 @@ struct Failure {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct CallbackErrors(Arc<Mutex<VecDeque<Failure>>>);
+pub(super) struct CallbackErrors {
+    failures: Arc<Mutex<VecDeque<Failure>>>,
+    pub messages: History,
+}
 
 impl CallbackErrors {
     pub fn capture(
@@ -29,7 +36,29 @@ impl CallbackErrors {
         error: anyhow::Error,
         query: Option<&str>,
     ) -> anyhow::Error {
-        let (location, message) = describe(callback, &format!("{error:#}"), query);
+        self.messages.callback(plugin, name, callback);
+        // A VM can repeat earlier input in a later failure, including in
+        // a forged source location. The current input can only be masked
+        // while it is still known to the host.
+        let private = super::payload::private(plugin);
+        let retained = super::debug::evaluated(&plugin.lua)
+            || (private_input(&plugin.lua) && query.is_none_or(str::is_empty));
+        let (location, message) =
+            if plugin.previews.granted() || plugin.previews.retired() || private {
+                let (location, _) = describe(callback, "", None);
+                (location, "details hidden for preview access".to_owned())
+            } else if retained {
+                let (location, _) = describe(callback, "", None);
+                (location, "details hidden after private input".to_owned())
+            } else {
+                describe(callback, &format!("{error:#}"), query)
+            };
+        // A message or export name can itself be derived from an excerpt.
+        let name = if private || retained {
+            "callback"
+        } else {
+            name
+        };
         let notice = anyhow::anyhow!("{} {name}: {location}: {message}", plugin.name);
         self.record(Failure {
             instance: plugin.order,
@@ -42,7 +71,7 @@ impl CallbackErrors {
     }
 
     fn record(&self, mut failure: Failure) {
-        let mut history = self.0.lock().unwrap();
+        let mut history = self.failures.lock().unwrap();
         if let Some(index) = history.iter().position(|old| {
             old.instance == failure.instance
                 && old.title == failure.title
@@ -57,7 +86,7 @@ impl CallbackErrors {
     pub fn retain_active(&self, instances: &Instances) {
         // Load order uniquely identifies a VM, including a previous working
         // one retained when a replacement group fails to load.
-        self.0.lock().unwrap().retain(|failure| {
+        self.failures.lock().unwrap().retain(|failure| {
             instances.entries.values().any(|entry| {
                 entry
                     .plugin
@@ -68,7 +97,7 @@ impl CallbackErrors {
     }
 
     pub fn report(&self) -> Vec<String> {
-        let history = self.0.lock().unwrap();
+        let history = self.failures.lock().unwrap();
         if history.is_empty() {
             return vec![];
         }
@@ -111,7 +140,14 @@ fn describe(callback: &Callback, error: &str, query: Option<&str>) -> (String, S
     let first = first.strip_prefix("runtime error: ").unwrap_or(first);
     let origin = source_line(first);
     let message = origin.map_or(first, |(_, _, text)| text);
-    let location = match origin.or_else(|| lines.find_map(source_line)) {
+    // error(query .. ".lua:3: ...", 0) can forge a filename. With typed
+    // input in scope only trust a path confirmed by the Lua callback.
+    let reported = origin
+        .or_else(|| lines.find_map(source_line))
+        .filter(|(path, _, _)| {
+            query.is_none_or(str::is_empty) || info.short_src.as_deref() == Some(*path)
+        });
+    let location = match reported {
         Some((path, line, _)) => {
             let file = source
                 .filter(|_| info.short_src.as_deref() == Some(path))
@@ -123,7 +159,8 @@ fn describe(callback: &Callback, error: &str, query: Option<&str>) -> (String, S
             (Some(file), Some(line)) => format!("{file}:{line} (definition)"),
             _ => callback
                 .registration
-                .clone()
+                .as_ref()
+                .map(|site| format!("{site} (registration)"))
                 .unwrap_or_else(|| "native callback".into()),
         },
     };

@@ -10,8 +10,8 @@ use super::{
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
-    process::Command,
 };
 use tempfile::TempDir;
 
@@ -240,22 +240,127 @@ fn selected(graph: &Graph, name: Option<&str>) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
+// Inspect PATH without executing a tool, its wrappers or its startup files.
+pub fn tools() -> Vec<String> {
+    let path = std::env::var_os("PATH");
+    [
+        (
+            "git",
+            "install Git to share plugins",
+            "check with git version",
+        ),
+        (
+            "lua-language-server",
+            "install LuaLS for completion",
+            "Lua completion",
+        ),
+        ("nvim", "use any text editor", "optional editor"),
+        (
+            "tmux",
+            "use a standalone terminal",
+            "optional terminal integration",
+        ),
+    ]
+    .map(|(name, remedy, usage)| {
+        let found = path.as_ref().is_some_and(|path| {
+            std::env::split_paths(path).any(|dir| {
+                dir.join(name)
+                    .metadata()
+                    .is_ok_and(|file| file.is_file() && file.permissions().mode() & 0o111 != 0)
+            })
+        });
+        if found {
+            format!("{name} available · {usage}")
+        } else {
+            format!("{name} unavailable · {remedy}")
+        }
+    })
+    .into()
+}
+
+fn source_status(
+    roots: &Roots,
+    node: &Node,
+    lock: &Lock,
+    approvals: &BTreeSet<Identity>,
+) -> &'static str {
+    let entry = lock.plugins.get(&node.name);
+    match &node.source {
+        Source::Bundled => "bundled",
+        Source::Personal(_) => "personal script · automatic",
+        Source::Local(_) if entry.is_some() => "replacement pending · :Plug install",
+        Source::Local(path) => match trust::local(roots, path) {
+            Err(_) => {
+                "local source unavailable · restore the directory or fix dir, then :Plug reload"
+            }
+            Ok(path) => {
+                if approvals.contains(&Identity::Local(path)) {
+                    "local · approved"
+                } else {
+                    "local approval required · :Plug install"
+                }
+            }
+        },
+        Source::Git(source) => {
+            let Some(entry) = entry else {
+                return "Git · missing · :Plug install";
+            };
+            if entry.source != *source || entry.requested != node.requested {
+                "Git · replacement pending · :Plug install"
+            } else if !approvals.contains(&Identity::Git {
+                source: source.clone(),
+                commit: entry.commit.clone(),
+            }) {
+                "Git · approval required · :Plug install"
+            } else if !store::directory(roots, entry).is_dir() {
+                "Git · missing snapshot · :Plug install"
+            } else {
+                "Git · approved"
+            }
+        }
+    }
+}
+
 pub fn health(roots: &Roots) -> Vec<String> {
     let mut lines = vec![
         format!("Config  {}", roots.config.display()),
         format!("Data    {}", roots.data.display()),
         format!("State   {}", roots.state.display()),
     ];
-    lines.push(match Command::new("git").arg("--version").output() {
-        Ok(out) if out.status.success() => git::plain(&String::from_utf8_lossy(&out.stdout), 128),
-        _ => "git unavailable".into(),
-    });
-    match config::read(roots) {
-        Ok(input) => lines.extend(graph::resolve(&input).diagnostics),
-        Err(error) => lines.push(format!("Config error: {error:#}")),
+    lines.extend(tools());
+    let lock = store::read(roots).map_err(config::profile_error);
+    if let Err(error) = &lock {
+        lines.push(format!(
+            "Lock error: {error:#} · restore a valid plug-lock.json"
+        ));
     }
-    if let Err(error) = store::read(roots) {
-        lines.push(format!("Lock error: {error:#}"));
+    let approvals = trust::read(roots);
+    if approvals.is_err() {
+        lines.push("Cannot read approvals.json · check the file and permissions in State".into());
+    }
+    match config::read(roots).map_err(config::profile_error) {
+        Ok(input) => {
+            let graph = graph::resolve(&input);
+            if !graph.diagnostics.is_empty() {
+                lines.extend(graph.diagnostics);
+                lines.push("Fix the declarations in init.lua, then :Plug reload".into());
+            }
+            if let (Ok(lock), Ok(approvals)) = (lock, approvals) {
+                for node in graph.nodes {
+                    let state = if !node.enabled {
+                        "disabled"
+                    } else if node.error.is_some() {
+                        "blocked · fix the declaration and :Plug reload"
+                    } else {
+                        source_status(roots, &node, &lock, &approvals)
+                    };
+                    lines.push(format!("{} · {state}", node.name));
+                }
+            }
+        }
+        Err(error) => lines.push(format!(
+            "Config error: {error:#} · fix init.lua and :Plug reload"
+        )),
     }
     lines
         .into_iter()

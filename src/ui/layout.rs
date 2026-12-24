@@ -1,5 +1,6 @@
 //! Cell-based layout shared by the Orbmux screens and tmux popups.
 use clap::builder::styling::Style;
+use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -66,11 +67,23 @@ pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 pub(crate) fn wrap_lines(text: &str, width: usize, word_wrap: bool) -> Vec<String> {
+    wrap_with_breaks(text, width, word_wrap, |_| {})
+}
+
+fn wrap_with_breaks(
+    text: &str,
+    width: usize,
+    word_wrap: bool,
+    mut line_break: impl FnMut(usize),
+) -> Vec<String> {
     let mut lines = Vec::new();
     if width == 0 {
         return lines;
     }
     for paragraph in text.split('\n') {
+        if !lines.is_empty() {
+            line_break(lines.len() - 1);
+        }
         let clean = inline(&paragraph.replace('\t', "    "));
         if clean.width() <= width {
             lines.push(clean);
@@ -254,36 +267,143 @@ pub(crate) fn prompt_band(
     room: usize,
     theme: Theme,
 ) -> (Vec<String>, Option<(usize, usize)>) {
+    if editing {
+        prompt_band_at(text, text.len(), width, room, theme)
+    } else {
+        prompt_rows(text, None, 0..0, width, room, theme)
+    }
+}
+
+pub(crate) fn prompt_band_at(
+    text: &str,
+    byte: usize,
+    width: usize,
+    room: usize,
+    theme: Theme,
+) -> (Vec<String>, Option<(usize, usize)>) {
+    prompt_band_selected(text, byte, 0..0, width, room, theme)
+}
+
+pub(crate) fn prompt_band_selected(
+    text: &str,
+    byte: usize,
+    selection: Range<usize>,
+    width: usize,
+    room: usize,
+    theme: Theme,
+) -> (Vec<String>, Option<(usize, usize)>) {
+    prompt_rows(text, Some(byte), selection, width, room, theme)
+}
+
+fn prompt_rows(
+    text: &str,
+    caret: Option<usize>,
+    selection: Range<usize>,
+    width: usize,
+    room: usize,
+    theme: Theme,
+) -> (Vec<String>, Option<(usize, usize)>) {
     if width == 0 || room == 0 {
         return (vec![], None);
     }
-    let mut rows = wrap_lines(&format!("› {text}"), width, !editing);
-    let mut col = rows.last().map_or(0, |s| s.width());
-    if editing && col == width {
-        rows.push(String::new());
-        col = 0;
+    let mut breaks = Vec::new();
+    let mut rows = wrap_with_breaks(&format!("› {text}"), width, caret.is_none(), |i| {
+        if !selection.is_empty() {
+            breaks.push(i);
+        }
+    });
+    let mut row = rows.len() - 1;
+    let mut col = rows[row].width();
+    let mut extra_row = None;
+    if let Some(byte) = caret {
+        let (before, after) = text.split_at_checked(byte).unwrap_or((text, ""));
+        if !after.is_empty() {
+            // Use the same tab, control and grapheme rules as the full input.
+            let prefix = wrap_lines(&format!("› {before}"), width, false);
+            row = prefix.len() - 1;
+            col = prefix[row].width();
+        }
+        if col == width {
+            row += 1;
+            if row == rows.len() || after.starts_with('\n') {
+                rows.insert(row, String::new());
+                extra_row = Some(row);
+                for end in &mut breaks {
+                    if *end >= row - 1 {
+                        *end += 1;
+                    }
+                }
+            }
+            col = 0;
+        } else if col > 0
+            && after
+                .graphemes(true)
+                .next()
+                .is_some_and(|g| g.width() > width - col)
+        {
+            // A wide grapheme wrapped before using the last cell.
+            row += 1;
+            col = 0;
+        }
     }
+    // Measure both ends in the sanitized, wrapped text. Source byte
+    // offsets cannot index rows after expanding tabs or replacing controls.
+    let endpoint = |byte: usize| {
+        let prefix = wrap_lines(&format!("› {}", &text[..byte]), width, false);
+        let row = prefix.len() - 1;
+        (
+            row + usize::from(extra_row.is_some_and(|extra| extra <= row)),
+            prefix[row].len(),
+        )
+    };
+    let selected = (!selection.is_empty() && text.get(selection.clone()).is_some())
+        .then(|| endpoint(selection.start)..endpoint(selection.end));
     let ruled = room >= 3 && width >= 20;
     let available = room - 2 * usize::from(ruled);
-    let skip = rows.len().saturating_sub(available);
+    let skip = row
+        .saturating_sub(available / 2)
+        .min(rows.len().saturating_sub(available));
     let mut lines = Vec::new();
     if ruled {
         lines.push(paint(&"─".repeat(width), theme.prompt));
     }
-    for (i, line) in rows.into_iter().enumerate().skip(skip) {
+    for (i, line) in rows.into_iter().enumerate().skip(skip).take(available) {
         let row = padded(&line, width);
+        let mut start = 0;
+        let mut painted = String::new();
         if i == 0 {
             let accent = theme.on_surface(theme.prompt);
-            lines.push(format!(
-                "{}{}",
-                paint("›", accent.bold()),
-                paint(&row["›".len()..], theme.surface)
-            ));
-        } else {
-            lines.push(paint(&row, theme.surface));
+            painted = paint("›", accent.bold());
+            start = "›".len();
         }
+        if let Some(bounds) = &selected
+            && (bounds.start.0..=bounds.end.0).contains(&i)
+        {
+            let from = if i == bounds.start.0 {
+                bounds.start.1
+            } else {
+                start
+            };
+            // Invert the first padding cell for a selected line break.
+            let to = if i == bounds.end.0 {
+                bounds.end.1
+            } else if breaks.binary_search(&i).is_ok() {
+                (line.len() + 1).min(row.len())
+            } else {
+                line.len()
+            };
+            if from < to
+                && let Some(part) = row.get(from..to)
+            {
+                painted.push_str(&paint(&row[start..from], theme.surface));
+                painted.push_str(&paint(part, theme.surface.invert()));
+                start = to;
+            }
+        }
+        painted.push_str(&paint(&row[start..], theme.surface));
+        lines.push(painted);
     }
-    let cursor = editing.then_some((lines.len() - 1, col));
+    let cursor = caret.map(|_| (usize::from(ruled) + row - skip, col));
     if ruled {
         lines.push(muted(&"─".repeat(width)));
     }
@@ -327,4 +447,99 @@ pub(crate) fn age(at: u64, now: u64) -> String {
         _ => (seconds / 86400, "d"),
     };
     format!("{amount}{unit} ago")
+}
+
+#[cfg(test)]
+mod prompt_tests {
+    use super::*;
+
+    #[test]
+    fn prompt_selection_tracks_sanitized_cells_and_wraps_without_moving_the_caret() {
+        let text = "a\t界e\u{301}\x1b[2J\nnext";
+        let end = "a\t界e\u{301}\x1b".len();
+        let (rows, cursor) = prompt_band_selected(text, end, 1..end, 7, 4, Theme::default());
+        assert_eq!(cursor, prompt_band_at(text, end, 7, 4, Theme::default()).1);
+        assert!(rows[0].ends_with(&highlight("", 4)));
+        assert!(rows[1].starts_with(&highlight("界e\u{301} ", 4)));
+        assert!(!rows.iter().any(|line| line.contains("\x1b[2J")));
+        assert!(!rows[2].contains("\x1b"));
+    }
+
+    #[test]
+    fn selection_highlights_newlines_and_scrolls_with_the_active_end() {
+        let text = "abcd\nx\nlast";
+        let (rows, cursor) = prompt_band_selected(text, 4, 4..7, 6, 3, Theme::default());
+        assert_eq!(cursor, Some((1, 0)));
+        assert!(rows[1].starts_with(&highlight(" ", 1)));
+        assert!(rows[2].starts_with(&highlight("x ", 2)));
+        let (rows, cursor) = prompt_band_selected(text, 7, 4..7, 6, 1, Theme::default());
+        assert_eq!(cursor, Some((0, 0)));
+        assert_eq!(rows, ["last  "]);
+    }
+
+    #[test]
+    fn cursor_stays_inside_short_panes_on_every_grapheme_boundary() {
+        for text in [
+            "a\u{200b}b\t👩‍💻\n",
+            "ab\u{200b}",
+            "لام\r\n界e\u{301}",
+            "\x1b[2J\n\nend",
+        ] {
+            for byte in text.grapheme_indices(true).map(|p| p.0).chain([text.len()]) {
+                for width in 1..=12 {
+                    for room in 1..=4 {
+                        let (rows, cursor) =
+                            prompt_band_at(text, byte, width, room, Theme::default());
+                        let (row, col) = cursor.unwrap();
+                        assert!(
+                            row < rows.len() && col < width,
+                            "{text:?} {byte} {width} {room} {cursor:?}"
+                        );
+                        assert!(!rows[row].contains("\x1b[2J"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_scrolls_to_the_selected_line_and_measurements_use_terminal_cells() {
+        let text = "top\n界e\u{301}\tX\nmiddle\nbottom";
+        let (rows, cursor) =
+            prompt_band_at(text, "top\n界e\u{301}\t".len(), 20, 3, Theme::default());
+        assert_eq!(cursor, Some((1, 7)));
+        assert_eq!(rows[1].trim_end(), "界e\u{301}    X");
+        let (rows, cursor) = prompt_band_at(text, 0, 20, 3, Theme::default());
+        assert_eq!(cursor, Some((1, 2)));
+        assert!(rows[1].contains("top"));
+    }
+
+    #[test]
+    fn a_caret_before_a_wrapped_wide_character_follows_that_character() {
+        let text = "ab界text";
+        let (rows, cursor) = prompt_band_at(text, 2, 5, 1, Theme::default());
+        assert_eq!(cursor, Some((0, 0)));
+        assert!(rows[0].starts_with("界"));
+        let (_, cursor) = prompt_band_at(text, 2, 6, 3, Theme::default());
+        assert_eq!(cursor, Some((0, 4)));
+    }
+
+    #[test]
+    fn selecting_only_a_wrapped_wide_character_does_not_invert_the_preceding_gap() {
+        let text = "ab界text";
+        let (rows, _) = prompt_band_selected(text, 2, 2..5, 5, 3, Theme::default());
+        assert_eq!(
+            rows[0],
+            prompt_band_at(text, 2, 5, 3, Theme::default()).0[0]
+        );
+        assert!(rows[1].starts_with(&highlight("界", 2)));
+    }
+
+    #[test]
+    fn full_input_rows_leave_a_cursor_cell_before_the_line_break() {
+        let (rows, cursor) = prompt_band_at("ab\ny", 2, 4, 3, Theme::default());
+        assert_eq!(cursor, Some((1, 0)));
+        assert_eq!(rows[1].trim(), "");
+        assert_eq!(rows[2].trim(), "y");
+    }
 }

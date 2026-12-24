@@ -1,6 +1,6 @@
 use super::{CommandContext, Connection, Invocation};
 use crate::{
-    model::{CodexCommand, Control, Provider, ReviewTarget, UserCommand},
+    model::{CodexCommand, Provider, ReviewTarget, UserCommand},
     runtime::Runtime,
     worktrees::git,
 };
@@ -129,17 +129,18 @@ impl Runtime {
             _ => {}
         }
 
-        self.lock().store.edit_thread(key, |state| {
-            ensure!(
-                CommandContext::new(state, self.config.provider) == *context,
-                "reopen /commands to use the updated thread settings"
-            );
+        let store = &mut self.lock().store;
+        ensure!(
+            CommandContext::new(store.data.thread(key)?, self.config.provider) == *context,
+            "reopen /commands to use the updated thread settings"
+        );
+        if name == "rename" {
+            ensure!(!args.is_empty(), "enter /rename followed by a thread name");
+            store.edit(|catalog| catalog.rename_thread(key, args))?;
+            return Ok(format!("Renamed thread to {args}"));
+        }
+        store.edit_thread(key, |state| {
             let command = match name {
-                "rename" => {
-                    ensure!(!args.is_empty(), "enter /rename followed by a thread name");
-                    state.control(Control::RenameThread { name: args.into() })?;
-                    return Ok(format!("Renamed thread to {args}"));
-                }
                 "plan" => {
                     let enabled = args != "off";
                     state.codex_plan_mode = Some(enabled);

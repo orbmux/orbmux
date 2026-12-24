@@ -52,6 +52,7 @@ enum Page {
 }
 
 pub(super) struct Help {
+    bindings: Vec<String>,
     query: Query,
     matches: Vec<&'static Topic>,
     selected: usize,
@@ -63,6 +64,7 @@ pub(super) struct Help {
 impl Help {
     pub fn new(input: &str) -> Self {
         let mut help = Self {
+            bindings: Vec::new(),
             query: Query::default(),
             matches: Vec::new(),
             selected: 0,
@@ -80,6 +82,59 @@ impl Help {
                     .is_some_and(|t| rank(t, &normalize(input)) == Some(0)))
         {
             help.page = Page::Topic;
+        }
+        help
+    }
+
+    pub(super) fn for_window(input: &str, app: &ClientWindow) -> Self {
+        let mut help = Self::new(input);
+        let state = &app.plug;
+        let dashboard = state.at_dashboard()
+            || (matches!(app.screen, Screen::Home) && state.panels().is_some() && !state.overlay());
+        let style = dashboard
+            .then(|| state.home_style(&state.registry.styles))
+            .flatten();
+        let owner = if state.buffer_open() {
+            state.buffer.as_ref().map(|b| b.owner.as_str())
+        } else if dashboard {
+            state.home(&state.registry).map(|d| d.plugin.as_str())
+        } else {
+            None
+        };
+        if let Some(owner) = owner {
+            let name = if dashboard {
+                state.layout_window.as_deref().unwrap_or("dashboard")
+            } else {
+                "buffer"
+            };
+            help.bindings.push(format!("{name} · {owner}"));
+            let keys = if state.buffer_open() {
+                state
+                    .buffer
+                    .as_ref()
+                    .unwrap()
+                    .mappings
+                    .iter()
+                    .map(|(key, desc)| format!("{key} {desc}"))
+                    .collect()
+            } else {
+                app.panel_help()
+            };
+            for binding in keys {
+                let lhs = binding.split_whitespace().next().unwrap_or_default();
+                let target = lhs
+                    .parse::<char>()
+                    .ok()
+                    .and_then(|c| style?.keys.get(&c).copied().flatten());
+                let label = match target {
+                    Some(key) => format!("{binding} · plug.style from {key}"),
+                    None => binding,
+                };
+                help.bindings.push(label);
+            }
+        } else {
+            help.bindings
+                .push("Host input · no dashboard mappings active".into())
         }
         help
     }
@@ -125,7 +180,11 @@ impl Help {
         }
         match key.code {
             Key::Char('q') => return true,
-            Key::Char('/') => *self = Self::new(""),
+            Key::Char('/') => {
+                self.query = Query::default();
+                self.filter();
+                self.show(Page::Search);
+            }
             Key::Backspace if self.page == Page::Example => self.show(Page::Topic),
             Key::Backspace => self.show(Page::Search),
             Key::Char('e') if self.page == Page::Topic => self.show(Page::Example),
@@ -219,6 +278,12 @@ impl Help {
                 .map(|s| layout::muted(s))
                 .collect();
             rows.push(String::new());
+            if topic.name == "bindings" {
+                for binding in &self.bindings {
+                    rows.extend(layout::wrap(binding, width));
+                }
+                rows.push(String::new());
+            }
             rows.extend(layout::wrap(topic.body, width));
             rows
         };
@@ -269,6 +334,156 @@ impl Help {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dev_help_uses_columns_and_documents_the_local_luals_flag() {
+        let help = Help::new(":Plug dev");
+        assert!(help.page == Page::Topic);
+        let topic = help.matches[0];
+        assert_eq!(topic.name, "dev");
+        assert_eq!(
+            topic.example.path,
+            "examples/columns.orbmux/plugin/columns.lua"
+        );
+        assert_eq!(completion("watch"), Some("dev"));
+        let guide = include_str!("../../../../docs/plugins.md");
+        let config = include_str!("../../../../docs/lua/plug.lua");
+        assert!(config.contains("---@field dev? boolean"));
+        for token in [
+            "dev = true",
+            ":Plug dev columns off",
+            ":Plug health",
+            ":Plug reload columns",
+        ] {
+            assert!(
+                topic.body.contains(token) && guide.contains(token),
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn authoring_guide_and_generated_plugin_use_only_documented_apis() {
+        let guide = include_str!("../../../../docs/plugin-authoring.md");
+        let api = include_str!("../../../../docs/lua/orb.lua");
+        let config = include_str!("../../../../docs/lua/plug.lua");
+        let help = Help::new("authoring");
+        assert_eq!(help.matches[0].body, guide);
+        for tag in guide
+            .split('`')
+            .filter_map(|s| s.strip_prefix(":help "))
+            .chain(["checkhealth", "Plug health"])
+        {
+            let help = Help::new(tag);
+            assert!(
+                help.page == Page::Topic
+                    && tags(help.matches[0]).any(|t| t.eq_ignore_ascii_case(tag)),
+                "{tag}"
+            );
+        }
+        for source in [
+            include_str!("../../../plugins/templates/plugin.lua"),
+            include_str!("../../../plugins/templates/module.lua"),
+            include_str!("../../../plugins/templates/setup.lua"),
+            guide,
+        ] {
+            let source = source.replace(r#"require("plug")."#, "plug.");
+            for (i, _) in source.match_indices('(') {
+                let name = source[..i]
+                    .trim_end()
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.' | ':'))
+                    .next()
+                    .unwrap();
+                if let Some(method) = name.strip_prefix("canvas:") {
+                    assert!(api.contains(&format!("---@field {method} fun(")), "{name}");
+                } else if name.starts_with("orb.") || name.starts_with("plug.") {
+                    let definitions = if name.starts_with("orb.") {
+                        api
+                    } else {
+                        config
+                    };
+                    assert!(definitions.contains(&format!("function {name}(")), "{name}");
+                } else {
+                    continue;
+                }
+                assert!(guide.contains(name), "{name}");
+                let help = Help::new(name);
+                assert!(
+                    help.page == Page::Topic && tags(help.matches[0]).any(|tag| tag == name),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interface_examples_use_documented_calls_and_ship_offline() {
+        let guide = include_str!("../../../../docs/plugins.md");
+        let api = include_str!("../../../../docs/lua/orb.lua");
+        let config = include_str!("../../../../docs/lua/plug.lua");
+        let check_help = |token: &str| {
+            let help = Help::new(token);
+            assert!(
+                help.page == Page::Topic && tags(help.matches[0]).any(|t| t == token),
+                "missing help for {token}"
+            );
+            assert!(guide.contains(token), "missing guide entry for {token}");
+        };
+        for token in ["canvas:text", "canvas:thread", "view.text"] {
+            let field = token.split_once([':', '.']).unwrap().1;
+            assert!(
+                api.contains(&format!("---@field {field} fun(")),
+                "missing type for {token}"
+            );
+            check_help(token);
+        }
+        for event in ["ThreadSelected", "OrbAttached"] {
+            assert!(api.contains(&format!("fun(event: \"{event}\"")));
+            check_help(event);
+        }
+        for path in [
+            "examples/layout/init.lua",
+            "examples/placement/init.lua",
+            "examples/tabs/init.lua",
+            "examples/interface-style/init.lua",
+            "examples/interfaces/init.lua",
+            "examples/interfaces/dashboard.lua",
+            "examples/interfaces/plugin/route.lua",
+            "examples/columns.orbmux/plugin/columns.lua",
+            "examples/dashboard.orbmux/plugin/dashboard.lua",
+            "examples/reading.orbmux/plugin/reading.lua",
+            "examples/reply.orbmux/plugin/reply.lua",
+        ] {
+            let topic = TOPICS
+                .iter()
+                .find(|t| t.example.path == path)
+                .unwrap_or_else(|| panic!("no offline example for {path}"));
+            // These examples use direct calls on orb and plug. Catch a new
+            // API used in a sample before its help and type stub are added.
+            let source = topic.example.text.replace(r#"require("plug")."#, "plug.");
+            for line in source.lines() {
+                for token in line
+                    .split("--")
+                    .next()
+                    .unwrap()
+                    .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '.'))
+                {
+                    let definitions = if token.starts_with("orb.") {
+                        api
+                    } else if token.starts_with("plug.") {
+                        config
+                    } else {
+                        continue;
+                    };
+                    assert!(
+                        definitions.contains(&format!("function {token}(")),
+                        "{path}: missing type for {token}"
+                    );
+                    check_help(token);
+                }
+            }
+        }
+    }
 
     #[test]
     fn plugin_help_resolves_every_tag_and_covers_the_luals_api() {

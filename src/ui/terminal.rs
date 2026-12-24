@@ -4,7 +4,10 @@ use anyhow::{Result, ensure};
 use clap::builder::styling::{Ansi256Color, Color, RgbColor, Style};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+        KeyCode, KeyEvent, KeyModifiers,
+    },
     execute, queue,
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
@@ -31,6 +34,7 @@ impl Terminal {
             term.out,
             EnterAlternateScreen,
             EnableBracketedPaste,
+            EnableFocusChange,
             Hide,
             Clear(ClearType::All)
         )?;
@@ -71,7 +75,13 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = execute!(self.out, DisableBracketedPaste, Show, LeaveAlternateScreen);
+        let _ = execute!(
+            self.out,
+            DisableFocusChange,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -104,6 +114,23 @@ pub fn theme(settings: &Settings) -> Theme {
         surface,
         status_colors: true,
     }
+}
+
+/// Configuration is strict, while tmux can supply additional attributes
+/// that Orbmux has always ignored.
+pub(crate) fn checked_style(value: &str) -> Option<Style> {
+    for item in value.split(',') {
+        match item {
+            "bold" | "italics" | "underscore" | "reverse" => {}
+            _ => {
+                color(
+                    item.strip_prefix("fg=")
+                        .or_else(|| item.strip_prefix("bg="))?,
+                )?;
+            }
+        }
+    }
+    Some(tmux_style(value))
 }
 
 pub(super) fn tmux_style(value: &str) -> Style {

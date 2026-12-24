@@ -1,5 +1,22 @@
 //! Evaluate only the user's declarations. Save every input for review-time
 //! drift checks, including files that currently return an empty list.
+mod attachment;
+mod connections;
+mod layout;
+mod style;
+mod tab;
+mod window;
+
+pub use attachment::Attachment;
+pub use connections::Connections;
+pub use layout::{
+    Layout, LayoutKind, LayoutNode, MAX_SPLIT_DEPTH, MAX_WINDOWS, MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_WIDTH,
+};
+pub use style::{Segment, Styles, ViewStyle};
+pub use tab::{TabAction, TabConfig};
+pub use window::WindowAction;
+
 use super::{
     graph::{Key, Node, Source},
     lua,
@@ -20,14 +37,68 @@ pub enum Placement {
     Popup,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dashboard {
+    pub plugin: String,
+    pub view: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProviderChoice {
+    Plugin(Dashboard),
+    Disabled,
+}
+
+impl ProviderChoice {
+    fn read(lua: &Lua, role: &'static str) -> Result<Option<Self>> {
+        match lua.named_registry_value::<Value>(role)? {
+            Value::Table(spec) => {
+                fields(&spec, &["plugin", "view"], 0)?;
+                Ok(Some(Self::Plugin(Dashboard::parse(&spec, role)?)))
+            }
+            Value::Boolean(false) => Ok(Some(Self::Disabled)),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl Dashboard {
+    fn parse(spec: &Table, role: &str) -> Result<Self> {
+        let plugin = field(spec, "plugin")?.with_context(|| format!("missing {role} plugin"))?;
+        ensure!(valid_owner(&plugin), "invalid {role} plugin name");
+        let view = field(spec, "view")?.with_context(|| format!("missing {role} view"))?;
+        view_name(&view, role)?;
+        Ok(Self { plugin, view })
+    }
+}
+
+// Identify a failed home declaration in diagnostics even when init.lua
+// fails before returning the configuration.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InvalidHome(pub &'static str);
+
+impl std::fmt::Display for InvalidHome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "plug.{}", self.0)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Declarations {
     pub(super) specs: Vec<Spec>,
     pub(super) diagnostics: Vec<String>,
     pub(super) placements: BTreeMap<String, Placement>,
+    pub(super) dashboard: Option<ProviderChoice>,
+    pub(super) reader: Option<ProviderChoice>,
+    pub(super) composer: Option<ProviderChoice>,
+    pub(super) layout: Option<Layout>,
+    pub(super) styles: Styles,
+    pub(super) tabs: TabConfig,
+    pub(super) connections: Option<Connections>,
+    pub(super) attachment: Option<Attachment>,
     files: BTreeMap<PathBuf, (PathBuf, Vec<u8>)>,
     listings: BTreeMap<PathBuf, Vec<PathBuf>>,
-    local_paths: BTreeMap<PathBuf, Option<PathBuf>>,
+    pub(super) local_paths: BTreeMap<PathBuf, Option<PathBuf>>,
 }
 
 // Keep references by declaration until aliases have been resolved. Two
@@ -46,6 +117,24 @@ struct Reader<'a> {
     remaining: usize,
 }
 
+// Lua can throw an arbitrary string and a JSON type error can quote the
+// rejected value. Keep locations, never the contents of either input.
+pub(super) fn profile_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(e) = error.downcast_ref::<serde_json::Error>() {
+        return anyhow::anyhow!("invalid JSON at line {}, column {}", e.line(), e.column());
+    }
+    if let Some(e) = error.downcast_ref::<mlua::Error>() {
+        let line = e
+            .to_string()
+            .split_once("init.lua:")
+            .and_then(|(_, tail)| tail.split_once(':'))
+            .and_then(|(n, _)| n.parse::<u32>().ok());
+        let location = line.map(|n| format!(":{n}")).unwrap_or_default();
+        return anyhow::anyhow!("bad profile · check Lua in init.lua{location} and its imports");
+    }
+    error
+}
+
 pub fn read(roots: &Roots) -> Result<Declarations> {
     let init = roots.config.join("init.lua");
     let scripts = roots.config.join("plugin");
@@ -59,28 +148,40 @@ pub fn read(roots: &Roots) -> Result<Declarations> {
         imports: vec![],
         remaining: 16 * 1024 * 1024,
     };
-    if init.try_exists()? {
-        reader
-            .init(&init)
-            .with_context(|| init.display().to_string())?;
-    }
-    if scripts.try_exists()? {
-        for path in reader.list(&scripts)? {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let mut node = Node::new(name, Source::Personal(path.clone()), path.clone());
-            if let Err(error) = reader.source(&path) {
-                node.error = Some(format!("{}: {error:#}", path.display()));
-            }
-            reader.input.specs.push(Spec {
-                node,
-                dependencies: vec![],
-            });
+    // Keep an attempted home selection visible to the client even if
+    // a later step, such as enumerating personal plugins, fails.
+    if let Err(error) = reader.read_files(&init, &scripts) {
+        if let Some(home) = reader.lua.app_data_ref::<InvalidHome>() {
+            return Err(error.context(*home));
         }
+        return Err(error);
     }
     Ok(reader.input)
 }
 
 impl Reader<'_> {
+    fn read_files(&mut self, init: &Path, scripts: &Path) -> Result<()> {
+        if init.try_exists()? {
+            self.init(init)
+                .with_context(|| init.display().to_string())?;
+        }
+        if !scripts.try_exists()? {
+            return Ok(());
+        }
+        for path in self.list(scripts)? {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let mut node = Node::new(name, Source::Personal(path.clone()), path.clone());
+            if let Err(error) = self.source(&path) {
+                node.error = Some(format!("{}: {error:#}", path.display()));
+            }
+            self.input.specs.push(Spec {
+                node,
+                dependencies: vec![],
+            });
+        }
+        Ok(())
+    }
+
     fn confined(&self, path: &Path) -> Result<PathBuf> {
         let target = path
             .canonicalize()
@@ -141,15 +242,51 @@ impl Reader<'_> {
                 lua.set_named_registry_value("specs", specs)
             })?,
         )?;
-        plug.set(
-            "place",
-            lua.create_function(|lua, (rules, extra): (Table, mlua::MultiValue)| {
-                if !extra.is_empty() || !lua.named_registry_value::<Value>("placements")?.is_nil() {
-                    return Err(mlua::Error::runtime("expected one place(rules) call"));
-                }
-                lua.set_named_registry_value("placements", rules)
-            })?,
-        )?;
+        for (name, slot) in [
+            ("place", "placements"),
+            ("style", "style"),
+            ("tabs", "tabs"),
+            ("connect", "connect"),
+            ("attach", "attach"),
+        ] {
+            plug.set(
+                name,
+                lua.create_function(move |lua, (rules, extra): (Table, mlua::MultiValue)| {
+                    if !extra.is_empty() || !lua.named_registry_value::<Value>(slot)?.is_nil() {
+                        return Err(mlua::Error::runtime(format!(
+                            "expected one {name}(rules) call"
+                        )));
+                    }
+                    lua.set_named_registry_value(slot, rules)
+                })?,
+            )?;
+        }
+        for name in ["dashboard", "layout", "reader", "composer"] {
+            plug.set(
+                name,
+                lua.create_function(move |lua, mut args: mlua::MultiValue| {
+                    if matches!(name, "reader" | "composer") {
+                        if !lua.named_registry_value::<Value>(name)?.is_nil() {
+                            return Err(mlua::Error::runtime(format!("choose one {name}")));
+                        }
+                    } else if lua.set_app_data(InvalidHome(name)).is_some() {
+                        return Err(mlua::Error::runtime("choose one dashboard or layout"));
+                    }
+                    match args.pop_front().filter(|_| args.is_empty()) {
+                        Some(Value::Table(spec)) => lua.set_named_registry_value(name, spec),
+                        Some(Value::Boolean(false)) if name != "layout" => {
+                            lua.set_named_registry_value(name, false)
+                        }
+                        _ if name == "layout" => {
+                            Err(mlua::Error::runtime("layout expects one table"))
+                        }
+                        _ => Err(mlua::Error::runtime(format!(
+                            "{name} expects one table or false"
+                        ))),
+                    }
+                })?,
+            )?;
+        }
         lua.globals().set(
             "require",
             lua.create_function(move |_, name: String| {
@@ -165,6 +302,26 @@ impl Reader<'_> {
             Value::String(module) => self.import(&module.to_str()?)?,
             specs => self.specs(specs, init)?,
         }
+        self.input.dashboard = ProviderChoice::read(&lua, "dashboard")?;
+        self.input.reader = ProviderChoice::read(&lua, "reader").context("plug.reader")?;
+        self.input.composer = ProviderChoice::read(&lua, "composer").context("plug.composer")?;
+        if let Some(spec) = lua.named_registry_value::<Option<Table>>("layout")? {
+            self.input.layout = Some(Layout::parse(&spec)?);
+        }
+        if let Some(spec) = lua.named_registry_value::<Option<Table>>("tabs")? {
+            self.input.tabs = TabConfig::parse(&spec).context("plug.tabs")?;
+        }
+        if let Some(spec) = lua.named_registry_value::<Option<Table>>("attach")? {
+            self.input.attachment = Some(Attachment::parse(&spec).context("plug.attach")?);
+        }
+        if let Some(spec) = lua.named_registry_value::<Option<Table>>("style")? {
+            self.input.styles = Styles::parse(&spec, &self.input).context("init.lua plug.style")?;
+        }
+        if let Some(spec) = lua.named_registry_value::<Option<Table>>("connect")? {
+            self.input.connections = Some(
+                Connections::parse(&spec, self.input.layout.as_ref()).context("plug.connect")?,
+            );
+        }
         if let Some(rules) = lua.named_registry_value::<Option<Table>>("placements")? {
             for entry in rules.pairs::<Value, Value>() {
                 ensure!(
@@ -173,14 +330,7 @@ impl Reader<'_> {
                 );
                 let (key, value) = entry?;
                 let name = text(&key).context("invalid placement key")?;
-                // Personal scripts use their exact filename, which can include
-                // spaces or non-ASCII characters.
-                let personal =
-                    name.len() <= 255 && name.ends_with(".lua") && !name.contains(['/', '\\']);
-                ensure!(
-                    personal || valid_plugin_name(&name),
-                    "invalid placement plugin name"
-                );
+                ensure!(valid_owner(&name), "invalid placement plugin name");
                 let placement = match text(&value)
                     .with_context(|| format!("placement for {name}"))?
                     .as_str()
@@ -287,7 +437,7 @@ impl Reader<'_> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("invalid dir basename")?,
-            Source::Personal(_) => unreachable!(),
+            Source::Personal(_) | Source::Bundled => unreachable!(),
         }
         .trim_end_matches(".git");
         let name = field(&t, "name")?.unwrap_or_else(|| base.to_owned());
@@ -312,6 +462,7 @@ impl Reader<'_> {
                     "commit",
                     "enabled",
                     "pin",
+                    "dev",
                     "dependencies",
                     "cmd",
                     "event",
@@ -323,6 +474,10 @@ impl Reader<'_> {
             )? == 1;
             node.enabled = flag(&t, "enabled", true)?;
             node.pin = flag(&t, "pin", false)?;
+            if !t.raw_get::<Value>("dev")?.is_nil() {
+                ensure!(dir.is_some(), "dev requires a local dir");
+                node.dev = flag(&t, "dev", false)?;
+            }
             for kind in ["branch", "tag", "commit"] {
                 if let Some(reference) = field(&t, kind)? {
                     ensure!(
@@ -383,7 +538,22 @@ impl Reader<'_> {
     }
 }
 
-fn valid_plugin_name(name: &str) -> bool {
+pub(crate) fn valid_owner(name: &str) -> bool {
+    // Personal scripts use their exact filename, including spaces and Unicode.
+    (name.len() <= 255 && name.ends_with(".lua") && !name.contains(['/', '\\']))
+        || valid_plugin_name(name)
+}
+
+pub(super) fn dashboard_name(name: &str) -> Result<()> {
+    view_name(name, "dashboard")
+}
+
+pub(super) fn view_name(name: &str, role: &str) -> Result<()> {
+    ensure!(valid_plugin_name(name), "invalid {role} view name");
+    Ok(())
+}
+
+pub(crate) fn valid_plugin_name(name: &str) -> bool {
     name.len() <= 128
         && name
             .strip_prefix('.')
@@ -486,29 +656,56 @@ pub fn validate_ref(requested: &str) -> Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Builtin {
+    CheckHealth,
     Commands,
+    Drafts,
+    DraftDiscard,
     Help,
+    Inspect,
+    LuaEval,
+    LuaScratch,
+    Messages,
     NextWaiting,
     Plug,
+    Tab,
     ThreadNew,
+    Window,
 }
 
 impl Builtin {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 14] = [
+        Self::CheckHealth,
         Self::Commands,
+        Self::Drafts,
+        Self::DraftDiscard,
         Self::Help,
+        Self::Inspect,
+        Self::LuaEval,
+        Self::LuaScratch,
+        Self::Messages,
         Self::NextWaiting,
         Self::Plug,
+        Self::Tab,
         Self::ThreadNew,
+        Self::Window,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::CheckHealth => "checkhealth",
             Self::Commands => "Commands",
+            Self::Drafts => "Drafts",
+            Self::DraftDiscard => "DraftDiscard",
             Self::Help => "help",
+            Self::Inspect => "Inspect",
+            Self::LuaEval => "lua",
+            Self::LuaScratch => "Lua",
+            Self::Messages => "Messages",
             Self::NextWaiting => "NextWaiting",
             Self::Plug => "Plug",
+            Self::Tab => "Tab",
             Self::ThreadNew => "ThreadNew",
+            Self::Window => "Window",
         }
     }
 
@@ -683,6 +880,39 @@ mod tests {
     use crate::plugins::graph::{Source, resolve};
 
     #[test]
+    fn dev_is_an_opt_in_boolean_for_local_directories_only() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        fs::write(
+            roots.config.join("init.lua"),
+            r#"require('plug').setup({
+                { dir = 'columns.orbmux', name = 'columns', dev = true },
+                { dir = 'manual', dev = false },
+                { dir = 'ordinary' },
+                'alice/remote',
+                { dir = 'wrong', dev = 'true' },
+                { 'alice/repo', dev = true },
+                { url = 'https://example.com/other.git', dev = false },
+            })"#,
+        )?;
+        let graph = resolve(&read(&roots)?);
+        for name in ["columns", "manual", "ordinary", "remote"] {
+            let node = graph.get(name).unwrap();
+            assert!(node.error.is_none(), "{:?}", node.error);
+            assert_eq!(node.dev, name == "columns", "{name}");
+        }
+        for (name, reason) in [("wrong", "boolean"), ("repo", "dir"), ("other", "dir")] {
+            let error = graph.get(name).unwrap().error.as_deref().unwrap();
+            assert!(error.contains("dev") && error.contains(reason), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn placement_is_independent_of_installation_and_accepts_each_position() -> Result<()> {
         let home = tempfile::tempdir()?;
         let roots = Roots {
@@ -772,6 +1002,8 @@ mod tests {
         assert!(command("help").is_err());
         assert!(command("helpExtra").is_ok());
         assert!(command("NextWaiting").is_err());
+        assert!(command("Window").is_err());
+        assert!(command("Tab").is_err());
         assert!(command("NextWaitingCustom").is_ok());
         assert!(command(&"W".repeat(257)).is_err());
     }

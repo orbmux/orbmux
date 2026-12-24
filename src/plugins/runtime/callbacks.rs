@@ -1,10 +1,14 @@
 //! Both the client and the fixture runner stop here to inspect a Lua request.
 //! Only the client can apply it to a pane.
 use super::{
-    Action, CallbackErrors, PickerRow, Plugin, Request, StatusCounts, Summary, api::Callback,
-    config,
+    Action, CallbackErrors, PickerRow, Plugin, Request, StatusCounts, Summary, View,
+    api::{Callback, Pending},
+    config, dashboard,
 };
 use anyhow::{Context, Result};
+use std::sync::Arc;
+
+type Outcome = (Option<Request>, Option<dashboard::Request>);
 
 pub(super) struct Callbacks<'a> {
     pub plugin: &'a Plugin,
@@ -12,7 +16,11 @@ pub(super) struct Callbacks<'a> {
 }
 
 impl Callbacks<'_> {
-    pub fn command(&self, name: &str) -> Result<Option<Request>> {
+    pub fn command(
+        &self,
+        name: &str,
+        snapshot: Option<Arc<dashboard::Snapshot>>,
+    ) -> Result<Outcome> {
         config::command(name)?;
         let p = self.plugin;
         let (callback, _) = p
@@ -20,13 +28,10 @@ impl Callbacks<'_> {
             .commands
             .get(name)
             .with_context(|| format!("{} did not register :{name}", p.name))?;
-        p.invoke(callback).map_err(|error| {
-            self.errors
-                .capture(p, &format!(":{name}"), callback, error, None)
-        })
+        self.invoke(&format!(":{name}"), callback, snapshot)
     }
 
-    pub fn key(&self, lhs: &str) -> Result<Option<Request>> {
+    pub fn key(&self, lhs: &str, snapshot: Option<Arc<dashboard::Snapshot>>) -> Result<Outcome> {
         let p = self.plugin;
         let (action, _) = p
             .registrations
@@ -34,11 +39,28 @@ impl Callbacks<'_> {
             .get(lhs)
             .with_context(|| format!("{} did not register {lhs}", p.name))?;
         match action {
-            Action::Command(name) => self.command(name),
-            Action::Call(callback) => p
-                .invoke(callback)
-                .map_err(|error| self.errors.capture(p, lhs, callback, error, None)),
+            Action::Command(name, _) => self.command(name, snapshot),
+            Action::Call(callback) => self.invoke(lhs, callback, snapshot),
         }
+    }
+
+    fn invoke(
+        &self,
+        label: &str,
+        callback: &Callback,
+        snapshot: Option<Arc<dashboard::Snapshot>>,
+    ) -> Result<Outcome> {
+        let p = self.plugin;
+        let (pending, action) = dashboard::run(&p.lua, snapshot, true, || p.invoke(callback))
+            .map_err(|error| self.errors.capture(p, label, callback, error, None))?;
+        let request = match pending {
+            None => None,
+            Some(Pending::Ready(request)) => Some(request),
+            Some(Pending::Show(name)) => Some(Request::Open(View::Buffer(Box::new(
+                self.named_view(&name)?,
+            )))),
+        };
+        Ok((request, action))
     }
 
     pub fn filter(&self, filter: &Callback, rows: &[Summary]) -> Result<Vec<String>> {

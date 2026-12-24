@@ -2,13 +2,11 @@ use super::layout::{
     NUMBER_LABEL_WIDTH, Theme, choice, clip, edges, fields, highlight, muted, numbered_label,
     padded, paint, shortcuts, wrap,
 };
-use super::terminal;
 use crate::{
     api::{self, Api},
     catalog::Session,
     model::ThreadSummary,
     sessions::delete::{Decision, Progress},
-    tmux::handoff::Settings,
 };
 use anyhow::Result;
 use crossterm::event::KeyCode;
@@ -83,6 +81,15 @@ fn session_rows(
     rows
 }
 
+pub(super) struct SessionPanel<'a> {
+    pub host: &'a str,
+    pub threads: &'a [ThreadSummary],
+    pub base_index: usize,
+    pub title: Option<&'a str>,
+    pub empty: &'a str,
+    pub hints: Vec<String>,
+}
+
 impl Sessions {
     fn choices(&self) -> impl DoubleEndedIterator<Item = (&String, &Session)> {
         self.records
@@ -125,15 +132,20 @@ impl Sessions {
 
     pub fn frame(
         &self,
-        host: &str,
-        threads: &[ThreadSummary],
-        settings: &Settings,
+        panel: SessionPanel<'_>,
         size: (usize, usize),
         theme: Theme,
         offline: impl Fn(&str) -> Option<String>,
     ) -> Vec<String> {
         let (w, h) = size;
-        let group = if self.archived { "Archived" } else { "Active" };
+        let SessionPanel {
+            host,
+            threads,
+            base_index,
+            title,
+            empty,
+            hints,
+        } = panel;
         let version = [
             crate::CLIENT_LABEL,
             concat!("Orbmux v", env!("CARGO_PKG_VERSION")),
@@ -143,44 +155,22 @@ impl Sessions {
         .find(|label| label.width() <= w / 2)
         .unwrap_or_default();
         let scope = format!("{host} and children");
-        let left = if scope.width() + version.width() + 1 <= w {
+        let left = if scope.width() + version.width() < w {
             &scope
         } else {
             host
         };
         let (scope, gap, version) = edges(left, version, w);
-        let mut lines = vec![
-            paint(
-                &clip(&format!("{group} sessions"), w),
-                theme.active_label.bold(),
-            ),
-            muted(&format!("{scope}{gap}{version}")),
-            String::new(),
-        ];
-        let archive = terminal::archive_hint(settings);
-        let mut actions = Vec::new();
+        let mut lines = Vec::new();
+        if let Some(title) = title {
+            lines.push(paint(&clip(title, w), theme.active_label.bold()));
+        }
+        lines.push(muted(&format!("{scope}{gap}{version}")));
+        lines.push(String::new());
         if self.current().is_some() {
-            actions.extend([
-                if self.archived {
-                    "r restore"
-                } else {
-                    archive.as_deref().unwrap_or("a archive")
-                },
-                "d delete",
-                "digit / Enter threads",
-            ]);
             lines.push(muted(&columns("    SESSION", "HOST", "THREADS", w)));
         }
-        actions.extend([
-            if self.archived {
-                "Tab active"
-            } else {
-                "Tab archived"
-            },
-            "n new session",
-            "Esc dashboard",
-        ]);
-        let mut footer = shortcuts(actions.into_iter().map(str::to_owned), w);
+        let mut footer = shortcuts(hints, w);
         footer.truncate(h.saturating_sub(2));
         let mut feedback = self
             .feedback
@@ -201,7 +191,7 @@ impl Sessions {
         }
         let mut body = Vec::new();
         let mut skip = 0;
-        for ((key, session), number) in self.choices().zip(settings.base_index..) {
+        for ((key, session), number) in self.choices().zip(base_index..) {
             let threads = members
                 .get(&(&session.session_host, &session.session_id))
                 .map_or(&[][..], Vec::as_slice);
@@ -217,14 +207,7 @@ impl Sessions {
         }
         lines.extend(body.into_iter().skip(skip).take(room));
         if self.current().is_none() && room > 0 {
-            lines.push(clip(
-                if self.archived {
-                    "No archived sessions"
-                } else {
-                    "No active sessions"
-                },
-                w,
-            ));
+            lines.push(clip(empty, w));
         }
         lines.extend(feedback.iter().map(|line| muted(line)));
         lines.resize(h.saturating_sub(footer.len()), String::new());

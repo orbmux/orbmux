@@ -7,8 +7,24 @@ use std::time::{Duration, Instant};
 struct Deadline(Instant);
 
 pub fn reset_budget(lua: &Lua) -> Result<()> {
-    lua.set_app_data(Deadline(Instant::now() + Duration::from_millis(100)));
+    budget_from(lua, Instant::now());
     Ok(())
+}
+
+// Connected callbacks share the start time of their originating UI event.
+pub(super) fn budget_from(lua: &Lua, start: Instant) {
+    lua.set_app_data(Deadline(start + Duration::from_millis(100)));
+}
+
+// Only bounded host I/O may pause the script clock. Keep all Lua time
+// already consumed, even across a sequence of reads in one callback.
+pub(super) fn host_call<T>(lua: &Lua, call: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = call();
+    if let Some(mut deadline) = lua.app_data_mut::<Deadline>() {
+        deadline.0 += start.elapsed();
+    }
+    result
 }
 
 pub fn check_budget(lua: &Lua) -> Result<()> {
@@ -78,14 +94,18 @@ pub fn restricted() -> Result<Lua> {
     .set_mode(ChunkMode::Text)
     .exec()?;
     reset_budget(&lua)?;
+    restore_hook(&lua)?;
+    Ok(lua)
+}
+
+pub(super) fn restore_hook(lua: &Lua) -> mlua::Result<()> {
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(10_000),
         |lua, _| {
             check_budget(lua).map_err(mlua::Error::external)?;
             Ok(VmState::Continue)
         },
-    )?;
-    Ok(lua)
+    )
 }
 
 pub fn load<'a>(lua: &Lua, source: &'a [u8], path: &Path) -> Chunk<'a> {

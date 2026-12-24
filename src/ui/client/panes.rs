@@ -1,5 +1,14 @@
-use super::{Api, Config, Dashboard, Frame, Key, Theme, layout, plug};
+use super::{Api, ClientWindow, Config, Frame, Key, Theme, layout, plug};
+use crate::plugins::config::{
+    Layout, MAX_SPLIT_DEPTH, MAX_WINDOWS, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
+};
+use anyhow::{Context, Result, ensure};
 use crossterm::cursor::MoveToColumn;
+use tree::Tree;
+
+#[cfg(test)]
+mod tests;
+mod tree;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Axis {
@@ -7,7 +16,7 @@ pub(crate) enum Axis {
     Rows,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Rect {
     x: usize,
     y: usize,
@@ -20,23 +29,11 @@ impl Rect {
         Self { x: 0, y: 0, w, h }
     }
 
-    fn half(mut self, axis: Axis, second: bool) -> Self {
-        let (offset, size) = match axis {
-            Axis::Columns => (&mut self.x, &mut self.w),
-            Axis::Rows => (&mut self.y, &mut self.h),
-        };
-        let first = *size / 2;
-        if second {
-            *offset += first;
-            *size -= first;
-        } else {
-            *size = first;
+    fn length(self, axis: Axis) -> usize {
+        match axis {
+            Axis::Columns => self.w,
+            Axis::Rows => self.h,
         }
-        self
-    }
-
-    fn fits(self) -> bool {
-        self.w >= 25 && self.h >= 9
     }
 
     fn adjacent(self, other: Self, key: Key) -> bool {
@@ -53,20 +50,13 @@ impl Rect {
 }
 
 pub(super) struct Pane {
-    // Each step selects the first or second half of a parent split.
-    path: Vec<(Axis, bool)>,
-    pub app: Dashboard,
-}
-
-impl Pane {
-    fn rect(&self, area: Rect) -> Rect {
-        self.path
-            .iter()
-            .fold(area, |r, &(axis, second)| r.half(axis, second))
-    }
+    pub(super) name: Option<String>,
+    pub app: ClientWindow,
 }
 
 pub(super) struct Panes {
+    // Keep windows in declaration order. Only the geometry tree changes size.
+    root: Tree,
     pub items: Vec<Pane>,
     pub focus: usize,
     pub closing: bool,
@@ -81,17 +71,55 @@ pub(super) struct SplitOrigin {
 }
 
 impl Panes {
-    pub fn new(app: Dashboard) -> Self {
+    pub fn new(app: ClientWindow) -> Self {
         Self {
-            items: vec![Pane { path: vec![], app }],
+            root: Tree::Leaf(app.plug.id),
+            items: vec![Pane { name: None, app }],
             focus: 0,
             closing: false,
             zoom: false,
         }
     }
 
-    pub fn active(&mut self) -> &mut Dashboard {
+    pub fn active(&mut self) -> &mut ClientWindow {
         &mut self.items[self.focus].app
+    }
+
+    pub fn install(&mut self, layout: &Layout, windows: Vec<ClientWindow>) {
+        let mut items = Vec::with_capacity(windows.len());
+        let root = Tree::configured(&layout.root, &mut windows.into_iter(), &mut items);
+        let focus = items
+            .iter()
+            .position(|pane| pane.name.as_deref() == Some(&layout.focus))
+            .expect("validated layout focus");
+        *self = Self {
+            root,
+            items,
+            focus,
+            closing: false,
+            zoom: false,
+        };
+    }
+
+    pub fn focus_named(&mut self, name: &str) -> Result<()> {
+        self.focus = self
+            .items
+            .iter()
+            .position(|pane| pane.name.as_deref() == Some(name))
+            .with_context(|| format!("Unknown window {name}"))?;
+        Ok(())
+    }
+
+    pub fn resize(&mut self, axis: Axis, delta: i32, area: Rect) -> Result<()> {
+        ensure!(self.root.fits(area), "Terminal too small to resize");
+        self.root
+            .resize(self.items[self.focus].app.plug.id, axis, delta, area)
+    }
+
+    fn rects(&self, area: Rect) -> Vec<Rect> {
+        let mut rects = Vec::with_capacity(self.items.len());
+        self.root.place(area, &mut rects);
+        rects
     }
 
     pub async fn split(
@@ -101,11 +129,18 @@ impl Panes {
         api: &Api<'_>,
         config: &Config,
     ) -> Option<SplitOrigin> {
-        let pane = &mut self.items[self.focus];
-        if !pane.rect(area).half(axis, false).fits()
-            || self.items.iter().any(|p| !p.rect(area).fits())
-        {
+        let min = match axis {
+            Axis::Columns => MIN_WINDOW_WIDTH,
+            Axis::Rows => MIN_WINDOW_HEIGHT,
+        };
+        if !self.root.fits(area) || self.rects(area)[self.focus].length(axis) < 2 * min {
             self.active().notice = "Pane too small to split".into();
+            return None;
+        }
+        if self.items.len() >= MAX_WINDOWS
+            || self.root.path(self.items[self.focus].app.plug.id).len() >= MAX_SPLIT_DEPTH
+        {
+            self.active().notice = "Window or split depth limit reached".into();
             return None;
         }
         let pane = &mut self.items[self.focus];
@@ -114,17 +149,19 @@ impl Panes {
             pane.app.notice = e.to_string();
             return None;
         }
+        Some(self.insert_split(axis, app))
+    }
+
+    fn insert_split(&mut self, axis: Axis, app: ClientWindow) -> SplitOrigin {
         let origin = SplitOrigin {
-            pane: pane.app.plug.id,
+            pane: self.items[self.focus].app.plug.id,
             zoom: self.zoom,
         };
-        let mut path = pane.path.clone();
-        pane.path.push((axis, false));
-        path.push((axis, true));
+        self.root.split(origin.pane, axis, app.plug.id);
         self.focus += 1;
-        self.items.insert(self.focus, Pane { path, app });
+        self.items.insert(self.focus, Pane { name: None, app });
         self.zoom = false;
-        Some(origin)
+        origin
     }
 
     pub fn dismiss_split(&mut self, origin: SplitOrigin) {
@@ -139,34 +176,73 @@ impl Panes {
         if self.items.len() == 1 {
             return;
         }
-        let mut parent = self.items.remove(self.focus).path;
-        let (_, second) = parent.pop().unwrap();
-        // Promote the entire sibling subtree into the vacated parent.
-        for pane in &mut self.items {
-            if pane.path.starts_with(&parent) {
-                pane.path.remove(parent.len());
-            }
-        }
-        self.focus -= usize::from(second);
-        self.zoom = false;
+        let removed = self.items.remove(self.focus);
+        let previous = self.root.remove(removed.app.plug.id);
+        self.focus -= usize::from(previous);
+        self.zoom &= self.items.len() > 1;
+        self.closing = false;
     }
 
     pub fn command(&mut self, key: Key, area: Rect) {
-        let current = self.items[self.focus].rect(area);
         match key {
             Key::Char('x') => self.closing = self.items.len() > 1,
             Key::Char('z') => self.zoom = !self.zoom && self.items.len() > 1,
             Key::Char('o') => self.focus = (self.focus + 1) % self.items.len(),
             _ => {
-                if let Some(index) = self
-                    .items
-                    .iter()
-                    .position(|p| current.adjacent(p.rect(area), key))
-                {
+                // Arrow navigation still needs a complete, aligned tree when
+                // the terminal is too small to draw all of its windows.
+                let rects = self.rects(self.root.expand(area));
+                let current = rects[self.focus];
+                if let Some(index) = rects.into_iter().position(|r| current.adjacent(r, key)) {
                     self.focus = index;
                 }
             }
         }
+    }
+
+    pub fn waiting_for_dashboard(&self, area: Rect) -> bool {
+        if area.h == 0 || area.w == 0 {
+            return false;
+        }
+        if self.zoom || !self.root.fits(area) {
+            return self.items[self.focus].app.plug.waiting_for_dashboard();
+        }
+        self.items
+            .iter()
+            .any(|p| p.app.plug.waiting_for_dashboard())
+    }
+
+    fn unframed(&self, area: Rect) -> bool {
+        (self.items.len() == 1 && self.items[0].name.is_none()) || area.h < 2 || area.w == 0
+    }
+
+    fn visible_rects(&self, area: Rect) -> impl Iterator<Item = (usize, Rect)> + use<> {
+        let all = !self.unframed(area) && !self.zoom && self.root.fits(area);
+        let rects = all.then(|| self.rects(area));
+        let focus = self.focus;
+        (0..self.items.len()).filter_map(move |i| match &rects {
+            Some(rects) => Some((i, rects[i])),
+            None => (i == focus).then_some((i, area)),
+        })
+    }
+
+    pub(super) fn visible_windows(&self, area: Rect) -> Vec<crate::plugins::console::Window> {
+        if area.w == 0 || area.h == 0 {
+            return Vec::new();
+        }
+        let header = usize::from(!self.unframed(area));
+        self.visible_rects(area)
+            .map(|(i, rect)| {
+                let pane = &self.items[i];
+                crate::plugins::console::Window {
+                    id: pane.app.plug.id,
+                    name: pane.name.clone(),
+                    focused: i == self.focus,
+                    width: rect.w - usize::from(rect.x > 0),
+                    height: rect.h - header,
+                }
+            })
+            .collect()
     }
 
     pub fn frame(
@@ -176,27 +252,20 @@ impl Panes {
         theme: Theme,
         plugins: &plug::Client,
     ) -> (Frame, usize) {
-        if self.items.len() == 1 || area.h < 2 || area.w == 0 {
+        if self.unframed(area) {
             return (
                 self.active()
                     .frame(config, (area.w, area.h), theme, plugins, 0, false),
                 area.h,
             );
         }
-        let small = self.items.iter().any(|p| !p.rect(area).fits());
+        let small = !self.root.fits(area);
         let mut lines = vec![String::new(); area.h];
         let mut cursor = None;
         let mut height = 0;
-        for (i, pane) in self.items.iter_mut().enumerate() {
+        for (i, rect) in self.visible_rects(area) {
+            let pane = &mut self.items[i];
             let active = i == self.focus;
-            let rect = if small || self.zoom {
-                if !active {
-                    continue;
-                }
-                area
-            } else {
-                pane.rect(area)
-            };
             let border = usize::from(rect.x > 0);
             let w = rect.w - border;
             let h = rect.h - 1;
@@ -214,7 +283,21 @@ impl Panes {
                 } else {
                     ""
                 };
-                format!("{} Pane {}{mode}", if active { "▶" } else { " " }, i + 1)
+                let name = pane
+                    .name
+                    .as_ref()
+                    .map(|name| format!(" · {name}"))
+                    .unwrap_or_default();
+                let pin = if pane.app.plug.pinned {
+                    " · pinned"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} Pane {}{name}{pin}{mode}",
+                    if active { "▶" } else { " " },
+                    i + 1
+                )
             };
             let header = if active {
                 layout::highlight(&label, w)

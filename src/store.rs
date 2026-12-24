@@ -4,6 +4,7 @@ use crate::{
     a2a::tasks::Task,
     catalog::Catalog,
     config::Config,
+    events::Events,
     model::{ProviderEvent, State, TeammateReport},
 };
 use anyhow::{Context, Result, ensure};
@@ -14,11 +15,13 @@ use std::{
     io::{BufWriter, ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use uuid::Uuid;
 
 pub struct Store {
     pub data: Catalog,
+    pub(crate) events: Arc<Events>,
     path: PathBuf,
     directory: File,
     journal: Journal,
@@ -54,6 +57,7 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         let mut store = Self {
+            events: Arc::new(Events::new(config.host(), &data)),
             data,
             path,
             directory,
@@ -92,6 +96,7 @@ impl Store {
             .checkpoint(&self.path, &self.directory, &mut next)?;
         self.data = next;
         self.reader_revisions.clear();
+        self.events.catalog(&self.data);
         Ok(result)
     }
 
@@ -114,8 +119,103 @@ impl Store {
             *self.data.thread_mut(key)? = previous;
             return Err(error);
         }
+        self.events.thread(&self.data, key);
         self.thread_changed(key, before);
         Ok(result)
+    }
+
+    /// Binding changes do not modify any thread, reader or event cursor.
+    pub(crate) fn save_binding(&mut self, project: String, pin: Option<String>) -> Result<()> {
+        let previous = self.data.bindings.clone();
+        self.data.bindings.update(project, pin);
+        if let Err(error) = self.data.bindings.validate().and_then(|_| {
+            self.journal
+                .checkpoint(&self.path, &self.directory, &mut self.data)
+        }) {
+            self.data.bindings = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Checkpoint queue metadata independently of thread events and readers.
+    pub(crate) fn save_queue_entry(
+        &mut self,
+        id: Uuid,
+        entry: crate::offline::Entry,
+    ) -> Result<()> {
+        self.save_queue_entries(vec![(id, entry)])
+    }
+
+    /// Expiring a batch of prompts requires only one catalog checkpoint.
+    pub(crate) fn save_queue_entries(
+        &mut self,
+        updates: Vec<(Uuid, crate::offline::Entry)>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        for (id, entry) in &updates {
+            entry.validate(*id)?;
+        }
+        let previous: Vec<_> = updates
+            .into_iter()
+            .map(|(id, entry)| (id, self.data.offline_queue.insert(id, entry)))
+            .collect();
+        if let Err(error) = self
+            .journal
+            .checkpoint(&self.path, &self.directory, &mut self.data)
+        {
+            for (id, old) in previous.into_iter().rev() {
+                if let Some(entry) = old {
+                    self.data.offline_queue.insert(id, entry);
+                } else {
+                    self.data.offline_queue.remove(&id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Reserve an operation at a relay before attempting delivery. There is
+    /// no local thread mutation or reader invalidation for a remote request.
+    pub(crate) fn bind_prompt(&mut self, id: Uuid, fingerprint: [u8; 32]) -> Result<()> {
+        self.with_prompt_binding(id, fingerprint, |store| {
+            store
+                .journal
+                .checkpoint(&store.path, &store.directory, &mut store.data)
+        })
+    }
+
+    /// At execution, the receipt and thread mutation share a single checkpoint.
+    pub(crate) fn edit_prompt<T>(
+        &mut self,
+        key: &str,
+        id: Uuid,
+        fingerprint: [u8; 32],
+        change: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
+        self.with_prompt_binding(id, fingerprint, |store| store.edit_thread(key, change))
+    }
+
+    fn with_prompt_binding<T>(
+        &mut self,
+        id: Uuid,
+        fingerprint: [u8; 32],
+        commit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(!id.is_nil(), "missing prompt operation ID");
+        ensure!(
+            !self.data.prompt_operations.contains_key(&id),
+            "prompt ID already bound"
+        );
+        self.data.prompt_operations.insert(id, fingerprint);
+        let result = commit(self);
+        if result.is_err() {
+            self.data.prompt_operations.remove(&id);
+        }
+        result
     }
 
     // The core only changes the last turn, readings and appended history for
@@ -300,6 +400,222 @@ mod tests {
             None,
         )?;
         Ok(store)
+    }
+
+    #[test]
+    fn upgrade_replays_journals_and_keeps_receipts_and_queue_entries() -> Result<()> {
+        for version in [10, 11, 12] {
+            let config = fixture()?;
+            drop(streaming_store(&config)?);
+            let path = config.directory.join("state.json");
+            let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            old["version"] = serde_json::json!(version);
+            old.as_object_mut().unwrap().remove("bindings");
+            let prompt = Uuid::new_v4();
+            if version >= 11 {
+                old["prompt_operations"][prompt.to_string()] = serde_json::to_value([1u8; 32])?;
+            }
+            let queued = Uuid::new_v4();
+            if version == 12 {
+                old["offline_queue"][queued.to_string()] =
+                    serde_json::to_value(crate::offline::tests::example())?;
+            }
+            fs::write(&path, serde_json::to_vec(&old)?)?;
+            let store = Store::open(&config)?;
+            assert_eq!(store.data.thread(&config.thread)?.turns[0].reply, "saved");
+            if version >= 11 {
+                assert_eq!(store.data.prompt_operations[&prompt], [1; 32]);
+            }
+            if version == 12 {
+                assert!(store.data.offline_queue.contains_key(&queued));
+            }
+            store.data.bindings.validate()?;
+            let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            drop(store);
+            fs::remove_dir_all(config.directory)?;
+            assert_eq!(upgraded["version"], 13);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binding_checkpoint_is_atomic_and_ambiguous_mappings_fail_closed() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let project = "a".repeat(64);
+        let pin = store
+            .data
+            .bindings
+            .pin(&config, &config.thread, &config.thread, None);
+        let before = store.reader_revision(&config.thread)?;
+        let wake = store.events.watch();
+        store.save_binding(project.clone(), Some(pin.clone()))?;
+        assert_eq!(store.reader_revision(&config.thread)?, before);
+        assert!(!wake.has_changed()?);
+        let scratch = config.directory.join("state.json.tmp");
+        fs::create_dir(&scratch)?;
+        assert!(store.save_binding(project.clone(), None).is_err());
+        assert_eq!(store.data.bindings.get(&project), Some(pin.as_str()));
+        fs::remove_dir(&scratch)?;
+        let path = store.path.clone();
+        drop(store);
+        let store = Store::open(&config)?;
+        assert_eq!(store.data.bindings.get(&project), Some(pin.as_str()));
+        drop(store);
+        let mut catalog: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let entries = catalog["bindings"]["projects"].as_array_mut().unwrap();
+        entries.push(entries[0].clone());
+        fs::write(&path, serde_json::to_vec(&catalog)?)?;
+        assert!(Store::open(&config).is_err());
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn queue_updates_roll_back_without_changing_readers_and_recover_after_restart() -> Result<()> {
+        use crate::offline::{State as QueueState, tests::example};
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let before = store.reader_revision(&config.thread)?;
+        let wake = store.events.watch();
+        let id = Uuid::new_v4();
+        let scratch = config.directory.join("state.json.tmp");
+        let mut entry = example();
+        fs::create_dir(&scratch)?;
+        assert!(store.save_queue_entry(id, entry.clone()).is_err());
+        assert!(store.data.offline_queue.is_empty());
+        fs::remove_dir(&scratch)?;
+        store.save_queue_entry(id, entry.clone())?;
+        let snapshot = fs::read(&store.path)?;
+        entry.state = QueueState::Sending;
+        fs::create_dir(&scratch)?;
+        assert!(store.save_queue_entry(id, entry.clone()).is_err());
+        assert_eq!(store.data.offline_queue[&id].state, QueueState::Pending);
+        assert_eq!(fs::read(&store.path)?, snapshot);
+        fs::remove_dir(&scratch)?;
+        store.save_queue_entry(id, entry.clone())?;
+        let held_id = Uuid::new_v4();
+        store.save_queue_entry(held_id, example())?;
+        assert_eq!(store.reader_revision(&config.thread)?, before);
+        assert!(!wake.has_changed()?);
+        drop(store);
+
+        let store = Store::open(&config)?;
+        let durable: Catalog = serde_json::from_slice(&fs::read(&store.path)?)?;
+        for catalog in [&store.data, &durable] {
+            let uncertain = &catalog.offline_queue[&id];
+            assert_eq!(uncertain.state, QueueState::Uncertain);
+            assert_eq!(uncertain.text, entry.text);
+            assert_eq!(uncertain.destination_id, entry.destination_id);
+            assert_eq!(catalog.offline_queue[&held_id].state, QueueState::Held);
+        }
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_receipts_and_thread_changes_commit_or_roll_back_together() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let key = &config.thread;
+        let id = Uuid::new_v4();
+        let submit = |s: &mut State| {
+            s.control(Control::FollowUp {
+                text: "once".into(),
+            })
+        };
+        let initial = store.reader_revision(key)?;
+        let before = fs::read(&store.path)?;
+        let wake = store.events.watch();
+        assert!(
+            store
+                .edit_prompt::<()>(key, id, [1; 32], |s| {
+                    s.draft = Some("uncommitted".into());
+                    anyhow::bail!("reject edit")
+                })
+                .is_err()
+        );
+        assert!(store.data.thread(key)?.draft.is_none());
+        assert!(!store.data.prompt_operations.contains_key(&id));
+
+        let scratch = config.directory.join("state.json.tmp");
+        fs::create_dir(&scratch)?;
+        assert!(store.edit_prompt(key, id, [1; 32], submit).is_err());
+        assert!(!store.data.prompt_operations.contains_key(&id));
+        assert!(store.data.thread(key)?.inbox.is_empty());
+        assert_eq!(store.reader_revision(key)?, initial);
+        assert_eq!(fs::read(&store.path)?, before);
+        assert!(!wake.has_changed()?);
+        fs::remove_dir(&scratch)?;
+
+        store.edit_prompt(key, id, [1; 32], submit)?;
+        assert_ne!(store.reader_revision(key)?, initial);
+        drop(store);
+        let mut store = Store::open(&config)?;
+        assert_eq!(store.data.prompt_operations[&id], [1; 32]);
+        assert_eq!(store.data.thread(key)?.inbox.len(), 1);
+        assert_eq!(store.data.thread(key)?.inbox[0].text, "once");
+        assert!(
+            store
+                .edit_prompt::<()>(key, id, [2; 32], |_| panic!("duplicate edit"))
+                .is_err()
+        );
+        assert_eq!(store.data.prompt_operations[&id], [1; 32]);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_receipt_recovers_with_the_draft_after_a_failed_directory_sync() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let key = &config.thread;
+        let id = Uuid::new_v4();
+        // The atomic rename succeeded, but the caller never saw a receipt.
+        let (pipe, _writer) = std::io::pipe()?;
+        store.directory = OwnedFd::from(pipe).into();
+        let save = |state: &mut State| {
+            state.draft = Some("private".into());
+            Ok(())
+        };
+        assert!(store.edit_prompt(key, id, [2; 32], save).is_err());
+        assert!(store.data.thread(key)?.draft.is_none());
+        assert!(!store.data.prompt_operations.contains_key(&id));
+        drop(store);
+
+        let store = Store::open(&config)?;
+        assert_eq!(store.data.thread(key)?.draft.as_deref(), Some("private"));
+        assert_eq!(store.data.prompt_operations[&id], [2; 32]);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_bindings_survive_restart_without_editing_local_threads() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let initial = store.reader_revision(&config.thread)?;
+        let wake = store.events.watch();
+        let id = Uuid::new_v4();
+        let scratch = config.directory.join("state.json.tmp");
+        fs::create_dir(&scratch)?;
+        assert!(store.bind_prompt(id, [3; 32]).is_err());
+        assert!(store.data.prompt_operations.is_empty());
+        fs::remove_dir(&scratch)?;
+        assert!(store.bind_prompt(Uuid::nil(), [3; 32]).is_err());
+        store.bind_prompt(id, [3; 32])?;
+        assert_eq!(store.reader_revision(&config.thread)?, initial);
+        assert!(!wake.has_changed()?);
+        drop(store);
+        let mut store = Store::open(&config)?;
+        assert!(store.bind_prompt(id, [4; 32]).is_err());
+        assert_eq!(store.data.prompt_operations[&id], [3; 32]);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
     }
 
     #[test]

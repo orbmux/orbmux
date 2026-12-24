@@ -195,7 +195,7 @@ mod tests {
         registry.commands.insert("Review".into(), binding.clone());
         let mut palette = Palette::default();
         palette.refresh(&registry, Some(&settings));
-        palette.edit(|query| query.insert("INspect"));
+        palette.edit(|query| query.insert("INspect result"));
         assert_eq!(palette.current().unwrap().name, "Review");
         registry.commands.insert("Audit".into(), binding);
         palette.refresh(&registry, Some(&settings));
@@ -208,7 +208,7 @@ mod tests {
                 .key(KeyEvent::new(Key::Enter, KeyModifiers::NONE))
                 .is_none()
         );
-        assert_eq!(palette.query.text, "INspect");
+        assert_eq!(palette.query.text, "INspect result");
     }
 
     #[test]

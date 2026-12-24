@@ -1,8 +1,15 @@
+mod actions;
 mod command_line;
+mod decisions;
+mod drafts;
 mod native;
+mod panels;
 mod panes;
 mod plug;
+pub(crate) use plug::playground;
 mod refresh;
+mod tabs;
+mod windows;
 use super::{
     autopilot::{Details as PilotDetails, Panel as PilotPanel},
     commands::{self, Picker as CommandPicker},
@@ -13,7 +20,7 @@ use super::{
     prompt_editor,
     sessions::{Deletion, Sessions},
     terminal::{self, Shortcut, Shortcuts, Terminal},
-    thread::{Anchor, Entry, ThreadFrame, ThreadView},
+    thread::{Anchor, ComposerLayout, Entry, ThreadFrame, ThreadView},
 };
 use crate::{
     api::{self, Api},
@@ -31,7 +38,7 @@ use crate::{
     workspaces::{Browser as WorkspaceBrowser, Choice, Projects},
     worktrees::git::Checkout,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use crossterm::{
     event::{self, Event, KeyCode as Key, KeyEvent, KeyEventKind, KeyModifiers},
     terminal::{size, window_size},
@@ -42,6 +49,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+use tabs::Tabs;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
@@ -99,6 +107,8 @@ struct Conversation {
     summary: ThreadSummary,
     active_turn_id: Option<String>,
     entries: Vec<Entry>,
+    handles: Vec<live::Handle>,
+    version: Uuid,
     questions: Vec<PendingRequest>,
     saved_draft: bool,
     can_configure: bool,
@@ -227,14 +237,21 @@ impl Conversation {
             saved_draft: state.draft.is_some(),
             location: String::new(),
             working_directory: None,
-            entries: live::transcript(state),
+            handles: Vec::new(),
+            entries: Vec::new(),
+            version: reader_revision.unwrap_or_else(Uuid::new_v4),
         };
+        (data.entries, data.handles) = live::reader(state);
         data.set_location(checkout, checkout_error);
         Ok(ReaderUpdate::Full(Box::new(data), command_menu))
     }
 }
 
 struct Reader {
+    instance: Uuid,
+    drafts: drafts::Book,
+    composer: Option<drafts::View>,
+    closed_draft: Option<Uuid>,
     pilot_panel: PilotPanel,
     commands: CommandPicker,
     command_output: Option<commands::Output>,
@@ -243,9 +260,12 @@ struct Reader {
     loaded_at: Instant,
     view: ThreadView,
     shown: Option<ThreadFrame>,
+    // A failed layout covers the host composer without closing its draft.
+    // This differs from invalidating the cached frame on a normal refresh.
+    unavailable: bool,
     // Capture the request when composing begins, even if a new snapshot arrives.
     answer_to: Option<PendingRequest>,
-    selected_question: Option<PendingRequest>,
+    selection: Option<decisions::Selection>,
     native: bool,
 }
 
@@ -332,21 +352,37 @@ impl Reader {
             Key::Up => menu.move_by(text, -1),
             Key::Down => menu.move_by(text, 1),
             Key::Enter | Key::Tab => match menu.choose(text, key.code == Key::Tab).await? {
-                commands::Choice::Edit(next) => *text = next,
+                commands::Choice::Edit(next) => {
+                    if let Some(view) = &self.composer {
+                        view.replace(&next);
+                    }
+                    *text = next;
+                }
                 commands::Choice::Run(command) => {
-                    let output: String = api::json(
+                    self.validate_draft(api).await?;
+                    let submission = self
+                        .composer
+                        .as_ref()
+                        .map(drafts::View::begin)
+                        .transpose()?;
+                    let output: Result<String> = api::json(
                         api.post(agent_commands::PATH)
                             .query(&self.target())
                             .json(&command)
                             .timeout(agent_commands::TIMEOUT + Duration::from_secs(5)),
                     )
-                    .await?;
+                    .await;
+                    let output = if let Some(ticket) = submission {
+                        ticket.finish(output)?
+                    } else {
+                        output?
+                    };
                     if output.contains('\n') {
                         self.command_output = Some(commands::Output::new(&command.name, output));
                     } else {
                         *notice = output;
                     }
-                    self.view.draft = None;
+                    self.detach_draft();
                     self.refresh(api, true).await?;
                     if self.native
                         && self.view.first_prompt
@@ -354,7 +390,7 @@ impl Reader {
                         && (command.provider == Provider::Codex
                             || agent_commands::directory_command(&command.name))
                     {
-                        self.view.draft = Some(String::new());
+                        self.begin_reply();
                     }
                 }
             },
@@ -383,13 +419,25 @@ impl Reader {
                 (false, None)
             }
             ReaderUpdate::Full(mut next, menu) => {
-                next.focus_question(self.answer_to.as_ref().or(self.selected_question.as_ref()));
+                let selected = self
+                    .selection
+                    .as_ref()
+                    .and_then(decisions::Selection::question);
+                next.focus_question(self.answer_to.as_ref().or(selected));
                 if next.summary.pending_request.is_some()
                     && next.summary.pending_request != self.data.summary.pending_request
                 {
                     self.view.request_arrived();
                 }
                 let changed = self.data.command_context != next.command_context;
+                let indices: HashMap<_, _> = next
+                    .handles
+                    .iter()
+                    .enumerate()
+                    .map(|(i, h)| (&h.id, i))
+                    .collect();
+                self.view
+                    .remap(|i| indices.get(&self.data.handles.get(i)?.id).copied());
                 self.shown = None;
                 self.data = *next;
                 self.view.first_prompt &= self.data.needs_first_prompt();
@@ -479,7 +527,9 @@ impl Reader {
         theme: Theme,
         switch: Option<&str>,
         parallax: Option<&mut Parallax>,
+        regions: Option<&super::thread::ReaderLayout>,
     ) -> Frame {
+        self.view.can_configure = self.data.can_configure;
         self.view.question_position = self
             .data
             .question_index()
@@ -500,14 +550,26 @@ impl Reader {
         let previous = self.shown.take();
         let at_bottom = previous.as_ref().is_none_or(ThreadFrame::at_bottom);
         let render = |at_bottom, previous| {
-            self.view.render_cached(
-                &self.data.summary,
-                &self.data.entries,
-                (w, h - suggestions.len()),
-                theme,
-                &self.navigation(w, switch, at_bottom),
-                previous,
-            )
+            let size = (w, h - suggestions.len());
+            let keys = self.navigation(w, switch, at_bottom);
+            match regions {
+                Some(_) => self.view.render_layout(
+                    &self.data.summary,
+                    &self.data.entries,
+                    size,
+                    theme,
+                    &keys,
+                    (previous, regions),
+                ),
+                None => self.view.render_cached(
+                    &self.data.summary,
+                    &self.data.entries,
+                    size,
+                    theme,
+                    &keys,
+                    previous,
+                ),
+            }
         };
         let mut frame = render(at_bottom, previous);
         if frame.at_bottom() != at_bottom {
@@ -558,7 +620,8 @@ impl Reader {
         if self.answer_to.is_some() {
             self.view.focus_attention();
         }
-        self.view.draft = Some(String::new());
+        let target = drafts::Target::thread(&self.data, self.answer_to.as_ref());
+        self.attach_draft(self.drafts.open(target));
         true
     }
 
@@ -656,36 +719,39 @@ impl Reader {
         Ok(())
     }
 
-    async fn send_text(&mut self, api: &Api<'_>) -> Result<()> {
-        let text = self.view.draft.as_ref().expect("composer is open").clone();
+    async fn submit_prompt(&mut self, api: &Api<'_>, send: bool) -> Result<()> {
+        self.validate_draft(api).await?;
+        self.submit_checked(api, send).await
+    }
+
+    async fn submit_checked(&mut self, api: &Api<'_>, send: bool) -> Result<()> {
+        let composer = self.composer.as_ref().context("Open a prompt to submit")?;
+        let text = composer.text();
         check_text(&text)?;
-        if let Some(request) = &self.answer_to {
-            let current = self.data.summary.pending_request.as_ref();
-            ensure!(
-                current.is_some_and(|r| r.turn_id == request.turn_id && r.id == request.id),
-                "This question has closed. Press Esc to discard the answer."
-            );
-            self.respond(api, request, Decision::Answer { text })
-                .await?;
+        let submission = composer.begin()?;
+        let result = if self.view.first_prompt {
+            self.command(api, Control::FirstPrompt { text, send }).await
+        } else if let Some(request) = &self.answer_to {
+            self.respond(api, request, Decision::Answer { text }).await
         } else {
-            ensure!(
-                self.data.summary.pending_request.is_none(),
-                "A request arrived while you were writing. Press Esc to review it."
-            );
-            self.command(api, Control::FollowUp { text }).await?;
-        }
-        self.view.draft = None;
-        self.answer_to = None;
+            self.command(api, Control::FollowUp { text }).await
+        };
+        submission.finish(result)?;
+        self.selection = None;
+        self.view.first_prompt = false;
+        self.detach_draft();
         Ok(())
     }
 }
 
 enum Screen {
-    List,
+    Home,
+    DashboardForm(actions::Form),
     Workspaces(WorkspaceBrowser),
     CreateSession(SessionName),
     RenameThread {
         target: [(&'static str, String); 2],
+        original: String,
         name: String,
         previous: Box<Screen>,
     },
@@ -698,11 +764,10 @@ enum Screen {
     New {
         session: String,
         name: String,
+        bound_workspace: Option<String>,
         return_to: Option<String>,
-        text: String,
+        draft: drafts::View,
         directory: PathBuf,
-        request_id: Uuid,
-        provider_settings: ProviderSettings,
         picker: Option<HostChoice>,
     },
     Thread(Box<Reader>),
@@ -730,8 +795,8 @@ enum ReaderPrefix {
 }
 
 impl ReaderPrefix {
-    async fn show_list(&mut self, app: &mut Dashboard, api: &Api<'_>, config: &Config) {
-        let Screen::Thread(reader) = std::mem::replace(&mut app.screen, Screen::List) else {
+    async fn show_list(&mut self, app: &mut ClientWindow, api: &Api<'_>, config: &Config) {
+        let Screen::Thread(reader) = std::mem::replace(&mut app.screen, Screen::Home) else {
             unreachable!("only a thread reader arms the session list")
         };
         let previous_session = std::mem::replace(
@@ -751,7 +816,7 @@ impl ReaderPrefix {
 
     async fn resolve(
         &mut self,
-        app: &mut Dashboard,
+        app: &mut ClientWindow,
         api: &Api<'_>,
         config: &Config,
         action: Shortcut,
@@ -767,13 +832,15 @@ impl ReaderPrefix {
                 Shortcut::Unbound | Shortcut::SelectIndex(_) | Shortcut::Prefix
             ) {
                 app.remember_reader();
-                app.screen = Screen::List;
+                app.screen = Screen::Home;
             }
             if matches!(action, Shortcut::Unbound) {
                 return None;
             }
         }
         if matches!(action, Shortcut::Prefix)
+            && !app.plug.has_grants()
+            && app.plug.uses_rows()
             && !app.help
             && matches!(app.screen, Screen::Thread(_))
             && app.focused_thread().is_some()
@@ -784,24 +851,55 @@ impl ReaderPrefix {
     }
 }
 
-struct Dashboard {
+// Host-rendered row slots are shared by declarative panel views and the
+// clean client. Canvas and text dashboards never allocate this selection.
+#[derive(Default)]
+struct PanelRows {
+    rows: Vec<ThreadSummary>,
+    empty_sessions: Vec<Session>,
+    selected: String,
+    awaiting_selection: bool,
+    scroll: usize,
+    archived_threads: bool,
+}
+
+impl PanelRows {
+    fn index(&self) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| address(row) == self.selected)
+    }
+
+    fn selection(&self) -> Option<&ThreadSummary> {
+        self.rows.get(self.index()?)
+    }
+}
+
+#[derive(Default)]
+struct SavedReader {
+    view: ThreadView,
+    answer: Option<PendingRequest>,
+    composer: Option<drafts::View>,
+}
+
+struct ClientWindow {
     plug: plug::Pane,
     parallax: Parallax,
     pending: Option<refresh::Pending>,
     screen: Screen,
-    reader_views: HashMap<String, (ThreadView, Option<PendingRequest>)>,
+    dashboard_review: Option<Box<actions::Review>>,
+    drafts: drafts::Book,
+    recovery: Option<drafts::Recovery>,
+    reader_views: HashMap<String, SavedReader>,
     starting_directory: PathBuf,
-    rows: Vec<ThreadSummary>,
+    list: Option<PanelRows>,
     hosts: Vec<HostInfo>,
-    selected: String,
     current_thread: String,
     // The last session entered in this pane, independent of picker highlights.
     last_session: Option<String>,
     list_mode: ListMode,
-    archived_threads: bool,
     sessions: Sessions,
     ancestors: Vec<String>,
-    scroll: usize,
     notice: String,
     connection_error: String,
     native_reader: Option<bool>,
@@ -810,11 +908,10 @@ struct Dashboard {
     can_quit: bool,
     own_status_line: bool,
     workspace: Option<String>,
-    empty_sessions: Vec<Session>,
     help: bool,
 }
 
-impl Dashboard {
+impl ClientWindow {
     fn new(
         config: &Config,
         settings: Settings,
@@ -832,27 +929,26 @@ impl Dashboard {
             settings,
             native_reader,
             workspace: None,
-            empty_sessions: vec![],
             help: false,
-            screen: Screen::List,
+            screen: Screen::Home,
+            dashboard_review: None,
+            drafts: drafts::Book::new(config),
+            recovery: None,
             reader_views: HashMap::new(),
             starting_directory: directory
                 .map(|path| config.workspace.join(path))
                 .unwrap_or_else(|| config.workspace.clone()),
-            rows: vec![],
+            list: None,
             hosts: vec![],
-            selected: String::new(),
             current_thread: String::new(),
             last_session: None,
             list_mode: ListMode::Active,
-            archived_threads: false,
             sessions: Sessions::default(),
             ancestors: config
                 .parent
                 .as_ref()
                 .map(|p| p.path.clone())
                 .unwrap_or_default(),
-            scroll: 0,
             notice: String::new(),
             connection_error: String::new(),
         }
@@ -860,10 +956,17 @@ impl Dashboard {
 
     fn sibling(&self, config: &Config) -> Self {
         let mut app = Self::new(config, self.settings.clone(), None, None, !self.can_quit);
+        app.drafts = self.drafts.clone();
         app.has_tmux_target = self.has_tmux_target;
         app.starting_directory = self.starting_directory.clone();
         app.workspace = self.workspace.clone();
-        app.selected = self.selected.clone();
+        app.plug.inherit_registry(&self.plug);
+        if let Some(list) = &self.list {
+            app.list = Some(PanelRows {
+                selected: list.selected.clone(),
+                ..Default::default()
+            });
+        }
         app.last_session.clone_from(&self.last_session);
         if let Screen::Thread(reader) = &self.screen {
             app.sessions.selected = session_key(&reader.data.summary);
@@ -876,8 +979,17 @@ impl Dashboard {
         app
     }
 
-    fn selected_index(&self) -> Option<usize> {
-        self.rows.iter().position(|s| address(s) == self.selected)
+    fn list_position(&self) -> Option<(String, usize)> {
+        self.list
+            .as_ref()
+            .map(|list| (list.selected.clone(), list.scroll))
+    }
+
+    fn restore_position(&mut self, position: Option<(String, usize)>) {
+        if let (Some(list), Some((selected, scroll))) = (&mut self.list, position) {
+            list.selected = selected;
+            list.scroll = scroll;
+        }
     }
 
     fn focused_thread(&self) -> Option<&ThreadSummary> {
@@ -888,8 +1000,8 @@ impl Dashboard {
             {
                 Some(&reader.data.summary)
             }
-            Screen::List if self.list_mode != ListMode::Sessions => {
-                self.selected_index().map(|i| &self.rows[i])
+            Screen::Home if self.list_mode != ListMode::Sessions => {
+                self.list.as_ref().and_then(PanelRows::selection)
             }
             _ => None,
         }
@@ -902,8 +1014,9 @@ impl Dashboard {
         if let Some(thread) = self.focused_thread() {
             self.screen = Screen::RenameThread {
                 target: thread_target(thread),
+                original: thread.thread_name.clone(),
                 name: thread.thread_name.clone(),
-                previous: Box::new(std::mem::replace(&mut self.screen, Screen::List)),
+                previous: Box::new(std::mem::replace(&mut self.screen, Screen::Home)),
             };
             self.notice.clear();
         }
@@ -913,17 +1026,28 @@ impl Dashboard {
         let row = match &self.screen {
             Screen::Thread(reader) => Some(&reader.data.summary),
             Screen::New { session, name, .. } => return Some((session.clone(), name)),
+            Screen::Home if !self.plug.uses_rows() => {
+                return self.plug.dashboard_session().or_else(|| {
+                    let s = self.sessions.records.get(&self.sessions.selected)?;
+                    (!s.archived
+                        && s.deletion_pending.is_none()
+                        && self.sessions.includes(&s.key()))
+                    .then(|| (s.key(), s.session_name.as_str()))
+                });
+            }
             _ if matches!(self.list_mode, ListMode::Sessions | ListMode::Members) => {
                 return self
                     .sessions
                     .current()
                     .map(|s| (s.key(), s.session_name.as_str()));
             }
-            _ => self.selected_index().map(|i| &self.rows[i]),
+            _ => self.list.as_ref().and_then(PanelRows::selection),
         };
         row.map(|r| (session_key(r), r.session_name.as_str()))
             .or_else(|| {
-                self.empty_sessions
+                self.list
+                    .as_ref()?
+                    .empty_sessions
                     .first()
                     .map(|s| (s.key(), s.session_name.as_str()))
             })
@@ -938,15 +1062,17 @@ impl Dashboard {
             self.sessions.archived = false;
         }
         self.remember_reader();
-        self.screen = Screen::List;
-        self.archived_threads = false;
+        self.screen = Screen::Home;
+        if let Some(list) = &mut self.list {
+            list.archived_threads = false;
+        }
         self.list_mode = ListMode::Sessions;
     }
 
     async fn refresh(&mut self, api: &Api<'_>, config: &Config) -> Result<()> {
         self.pending = None;
         match &mut self.screen {
-            Screen::List
+            Screen::Home
             | Screen::New {
                 picker: Some(_), ..
             } => self.refresh_list(api, config, self.list_mode).await?,
@@ -958,6 +1084,7 @@ impl Dashboard {
                 }
             }
             Screen::New { .. }
+            | Screen::DashboardForm(_)
             | Screen::RenameThread { .. }
             | Screen::Provider { .. }
             | Screen::Workspaces(_)
@@ -967,8 +1094,7 @@ impl Dashboard {
         Ok(())
     }
 
-    async fn initial_list(&mut self, api: &Api<'_>, config: &Config) -> Result<()> {
-        let list = refresh::List::load(api).await?;
+    fn restore_last_session(&mut self, config: &Config, list: &refresh::List) {
         // Check the saved address against the same snapshot used for the first frame.
         if let Ok(bytes) = std::fs::read(config.directory.join(LAST_SESSION))
             && let Ok(key) = serde_json::from_slice::<String>(&bytes)
@@ -982,7 +1108,6 @@ impl Dashboard {
             self.sessions.selected = key;
             self.list_mode = ListMode::Members;
         }
-        self.apply_list(config, self.list_mode, list)
     }
 
     fn save_last_session(&self, config: &Config) -> Result<()> {
@@ -1006,25 +1131,48 @@ impl Dashboard {
     ) -> Result<()> {
         // Project the same active workspace before narrowing the built-in list to
         // a particular session, tab or archive. No raw host panel crosses into Lua.
-        // A missing workspace map must never broaden a scoped pane. In All
-        // sessions, unreadable metadata should not prevent opening a reader.
-        let projects = if self.workspace.is_some() {
-            Projects::load(config)?
+        // The dashboard enumerates workspace names even in All sessions.
+        // Never keep a stale projection on a failed authorization check.
+        let projects = if self.workspace.is_some() || self.plug.dashboard_configured() {
+            Projects::load(config).inspect_err(|_| self.clear_dashboard_data())?
         } else if self.plug.needs_workspace_names() {
             Projects::load(config).unwrap_or_default()
         } else {
             Projects::default()
         };
-        let visible = list
-            .visible(&projects, self.workspace.as_deref())
-            .map(|(row, online, workspace)| plug::summary(row, online, workspace))
-            .collect();
-        self.plug.observe(visible);
+        if self.plug.dashboard_configured() {
+            let selected = self
+                .last_session
+                .as_deref()
+                .unwrap_or(&self.sessions.selected);
+            let data = list
+                .dashboard(&projects, self.workspace.as_deref(), Some(selected))
+                .inspect_err(|_| self.clear_dashboard_data())?;
+            let titles = list.dashboard_titles(&data);
+            self.plug.observe_catalog(data, titles);
+        }
+        self.plug
+            .observe(list.plugin_summaries(&projects, self.workspace.as_deref()));
+        if self.plug.awaiting_home() {
+            self.plug.staged = Some(list.clone());
+        }
+        self.hosts = std::mem::take(&mut list.hosts);
+        self.sessions.records = std::mem::take(&mut list.records);
+        self.sessions.visible = self.workspace.as_ref().map(|workspace| {
+            self.sessions
+                .records
+                .keys()
+                .filter(|key| projects.owner(key) == workspace)
+                .cloned()
+                .collect()
+        });
+        if !self.plug.uses_rows() {
+            return Ok(());
+        }
+        let native = self.list.get_or_insert_default();
         if mode != ListMode::Hosts {
             list.sort_by_session(&self.ancestors);
         }
-        self.hosts = list.hosts;
-        self.sessions.records = list.records;
         let mut rows = list.rows;
         let local = list.local;
         match mode {
@@ -1040,11 +1188,11 @@ impl Dashboard {
             ListMode::Hosts => {}
         }
         if mode != ListMode::Sessions {
-            rows.retain(|row| row.archived == self.archived_threads);
+            rows.retain(|row| row.archived == native.archived_threads);
         }
         // Keep standalone catalog references visible, but use the owner's record
         // whenever it is in the tree (including its last offline observation).
-        self.empty_sessions = self
+        native.empty_sessions = self
             .sessions
             .records
             .values()
@@ -1060,7 +1208,7 @@ impl Dashboard {
                     _ => false,
                 };
                 visible
-                    && !self.archived_threads
+                    && !native.archived_threads
                     && !rows
                         .iter()
                         .any(|r| r.session_host == s.session_host && r.session_id == s.session_id)
@@ -1069,27 +1217,19 @@ impl Dashboard {
             .collect();
         if let Some(workspace) = &self.workspace {
             rows.retain(|row| projects.owner(&session_key(row)) == workspace);
-            self.empty_sessions
+            native
+                .empty_sessions
                 .retain(|s| projects.owner(&s.key()) == workspace);
-            self.sessions.visible = Some(
-                self.sessions
-                    .records
-                    .keys()
-                    .filter(|key| projects.owner(key) == workspace)
-                    .cloned()
-                    .collect(),
-            );
-        } else {
-            self.sessions.visible = None;
         }
         if mode == ListMode::Sessions {
             self.sessions.reconcile();
         }
-        self.rows = rows;
-        if self.selected_index().is_none()
-            && let Some(first) = self.rows.first()
+        native.rows = rows;
+        if native.index().is_none()
+            && !native.awaiting_selection
+            && let Some(first) = native.rows.first()
         {
-            self.selected = address(first);
+            native.selected = address(first);
         }
         Ok(())
     }
@@ -1163,49 +1303,91 @@ impl Dashboard {
         }
         self.pending = None;
         let started = Instant::now();
-        let ReaderUpdate::Full(mut data, menu) = Conversation::load(api, &key, true, None).await?
+        let ReaderUpdate::Full(data, menu) = Conversation::load(api, &key, true, None).await?
         else {
             anyhow::bail!("missing initial reader snapshot");
         };
         if !accept(&data.summary)? {
             return Ok(false);
         }
+        self.install_reader(key, *data, menu, started);
+        Ok(true)
+    }
+
+    fn install_reader(
+        &mut self,
+        key: String,
+        mut data: Conversation,
+        menu: Option<agent_commands::Menu>,
+        started: Instant,
+    ) -> Screen {
         self.remember_reader();
-        self.selected.clone_from(&key);
+        if let Some(list) = &mut self.list {
+            list.selected.clone_from(&key);
+        }
         self.current_thread.clone_from(&key);
         self.last_session = Some(session_key(&data.summary));
-        let (mut view, answer_to) = self.reader_views.remove(&key).unwrap_or_default();
-        data.focus_question(answer_to.as_ref());
+        let SavedReader {
+            mut view,
+            answer: answer_to,
+            composer,
+        } = self.reader_views.remove(&key).unwrap_or_default();
+        let valid = composer
+            .as_ref()
+            .is_none_or(|v| v.live() && v.target().check(&data).is_ok());
+        if valid {
+            data.focus_question(answer_to.as_ref());
+        }
         if data.summary.pending_request.is_some() {
             view.request_arrived();
         }
         view.selecting_command = false;
         view.reply_key = Some(self.settings.reply);
         view.first_prompt = data.needs_first_prompt();
-        if self.native_reader == Some(true) && view.first_prompt {
-            view.draft.get_or_insert_default();
-        }
-        self.screen = Screen::Thread(Box::new(Reader {
+        let mut reader = Reader {
+            instance: Uuid::new_v4(),
+            drafts: self.drafts.clone(),
+            composer,
+            closed_draft: None,
             key,
-            data: *data,
+            data,
             loaded_at: started,
             view,
             shown: None,
+            unavailable: false,
             pilot_panel: PilotPanel::Closed,
             commands: CommandPicker::new(menu, started),
             command_output: None,
             answer_to,
-            selected_question: None,
+            selection: None,
             native: self.native_reader.is_some(),
-        }));
-        Ok(true)
+        };
+        if valid {
+            reader.sync_draft();
+        } else {
+            reader.detach_draft();
+        }
+        if self.native_reader == Some(true) && reader.view.first_prompt {
+            reader.begin_reply();
+        }
+        std::mem::replace(&mut self.screen, Screen::Thread(Box::new(reader)))
     }
 
     fn remember_reader(&mut self) {
         if let Screen::Thread(reader) = &mut self.screen {
+            // The shared document owns the text. Do not retain another
+            // private copy in the hidden reader's presentation snapshot.
+            if reader.composer.is_some() {
+                reader.view.draft = None;
+                reader.view.draft_caret = None;
+            }
             self.reader_views.insert(
                 reader.key.clone(),
-                (std::mem::take(&mut reader.view), reader.answer_to.take()),
+                SavedReader {
+                    view: std::mem::take(&mut reader.view),
+                    answer: reader.answer_to.take(),
+                    composer: reader.composer.take(),
+                },
             );
         }
     }
@@ -1214,7 +1396,9 @@ impl Dashboard {
         self.refresh_list(api, config, ListMode::Members).await?;
         self.list_mode = ListMode::Members;
         self.last_session = Some(self.sessions.selected.clone());
-        self.scroll = 0;
+        if let Some(list) = &mut self.list {
+            list.scroll = 0;
+        }
         self.sessions.archived = self
             .sessions
             .records
@@ -1224,22 +1408,22 @@ impl Dashboard {
     }
 
     async fn open_index(&mut self, api: &Api<'_>, config: &Config, index: usize) -> Result<()> {
-        if self.help {
+        if self.help || !self.plug.uses_rows() {
             return Ok(());
         }
         match &self.screen {
-            Screen::List if self.list_mode == ListMode::Sessions => {
+            Screen::Home if self.list_mode == ListMode::Sessions => {
                 if let Some(key) = self.sessions.key_at(index) {
                     self.sessions.selected = key;
                     self.open_session(api, config).await?;
                 }
                 return Ok(());
             }
-            Screen::List => {}
+            Screen::Home => {}
             Screen::Thread(reader) if matches!(reader.pilot_panel, PilotPanel::Closed) => {
                 // Use the last displayed numbers until the list is shown again.
                 // Direct readers and newly sent threads may never have had a list.
-                if self.selected_index().is_none() {
+                if self.list.as_ref().and_then(PanelRows::index).is_none() {
                     let mode = if self.list_mode == ListMode::Sessions {
                         self.sessions.selected = session_key(&reader.data.summary);
                         ListMode::Members
@@ -1251,159 +1435,21 @@ impl Dashboard {
             }
             _ => return Ok(()),
         }
-        if let Some(row) = self.rows.get(index) {
+        if let Some(row) = self.list.as_ref().and_then(|list| list.rows.get(index)) {
             self.open(api, address(row)).await?;
         }
         Ok(())
     }
 
-    fn list_frame(&mut self, host: &str, w: usize, h: usize, theme: Theme) -> Frame {
-        let at = now();
-        let offline = |name: &str| {
-            let host = self.hosts.iter().find(|h| h.host == name && !h.online)?;
-            Some(match host.last_contact {
-                Some(t) => format!("offline · last contact {}", layout::age(t, at)),
-                None => "offline · never contacted".into(),
-            })
-        };
-        if self.list_mode == ListMode::Sessions {
-            return (
-                self.sessions
-                    .frame(host, &self.rows, &self.settings, (w, h), theme, offline),
-                None,
-            );
-        }
-        let focus = dashboard::ThreadFocus {
-            selected: self.selected.split_once('/'),
-            current: self.current_thread.split_once('/'),
-        };
-        let mut body = Vec::new();
-        if self.archived_threads {
-            body.push(clip(
-                if self.rows.is_empty() {
-                    "No archived threads"
-                } else {
-                    "Archived threads"
-                },
-                w,
-            ));
-        }
-        let mut highlight = None;
-        let mut numbers = self.settings.base_index..;
-        let mut panel = |threads: &[ThreadSummary], scope: Panel| {
-            if !body.is_empty() {
-                body.push(String::new());
-            }
-            let rows = scope.threads(threads).zip(&mut numbers);
-            let (lines, range) = dashboard::panel_rows(rows, scope, focus, w, at, theme, offline);
-            if let Some(range) = range {
-                highlight = Some(body.len() + range.start..body.len() + range.end);
-            }
-            body.extend(lines);
-        };
-        if self.list_mode == ListMode::Hosts {
-            for host in &self.hosts {
-                panel(&self.rows, Panel::Host(&host.host));
-            }
+    fn home_exit_hint(&self) -> String {
+        if self.can_quit {
+            "q quit".into()
         } else {
-            for group in self.rows.chunk_by(|a, b| {
-                session_panel(a, &self.ancestors) == session_panel(b, &self.ancestors)
-            }) {
-                panel(group, session_panel(&group[0], &self.ancestors));
-            }
-            for session in &self.empty_sessions {
-                if !body.is_empty() {
-                    body.push(String::new());
-                }
-                body.push(layout::muted(&clip(
-                    &format!("{} / {}", session.session_host, session.session_name),
-                    w,
-                )));
-                body.push(layout::muted(&clip("  No threads", w)));
-            }
-        }
-        if body.is_empty() {
-            let empty = match &self.workspace {
-                Some(project) => format!(
-                    "{} · No sessions",
-                    if project.is_empty() {
-                        "Unassigned"
-                    } else {
-                        project
-                    }
-                ),
-                None => "No active sessions".into(),
-            };
-            body.push(clip(&empty, w));
-        }
-        let mut hints = Vec::new();
-        if !self.rows.is_empty() {
-            hints.push("digit / Enter open".into());
-            hints.push(if self.archived_threads {
-                "r restore".into()
-            } else {
-                terminal::archive_hint(&self.settings).unwrap_or_else(|| "a archive".into())
-            });
-        }
-        hints.push(
-            if self.archived_threads {
-                "A active"
-            } else {
-                "A archived"
-            }
-            .into(),
-        );
-        if self.has_tmux_target {
-            hints.push(format!(
-                "{} switch view",
+            format!(
+                "{} return to tmux",
                 self.settings.sequence(&self.settings.toggle)
-            ));
+            )
         }
-        if self.list_mode == ListMode::Members {
-            hints.push("Esc sessions".into());
-        } else {
-            hints.push("s sessions".into());
-        }
-        let new_key = if self.has_tmux_target {
-            self.settings.sequence(&self.settings.new_window)
-        } else {
-            "n".into()
-        };
-        let new_item = if self.current_session().is_some() {
-            "thread"
-        } else {
-            "session"
-        };
-        hints.push(format!("{new_key} new {new_item}"));
-        if self.list_mode != ListMode::Members && w >= 60 {
-            hints.push(
-                if self.list_mode == ListMode::Hosts {
-                    "Tab sessions"
-                } else {
-                    "Tab host"
-                }
-                .into(),
-            );
-        }
-        if w >= 80 && self.rows.len() > 1 {
-            hints.push("p pairs".into());
-        }
-        hints.push("? keys".into());
-        let mut footer = layout::shortcuts(hints, w);
-        footer.truncate(h.saturating_sub(1));
-        let room = h.saturating_sub(footer.len());
-        if let Some(range) = highlight {
-            self.scroll = self
-                .scroll
-                .max(range.end.saturating_sub(room))
-                .min(range.start);
-        }
-        self.scroll = self.scroll.min(body.len().saturating_sub(room));
-        let mut lines: Vec<_> = body.into_iter().skip(self.scroll).take(room).collect();
-        lines.resize(room, String::new());
-        lines.extend(footer);
-        lines.truncate(h);
-        (lines, None)
     }
 
     fn frame(
@@ -1418,6 +1464,9 @@ impl Dashboard {
         if w == 0 || h == 0 {
             return (vec![], None);
         }
+        if let Some(recovery) = &self.recovery {
+            return recovery.frame(w, h, theme);
+        }
         let hosts = if self.connection_error.is_empty() {
             self.hosts.as_slice()
         } else {
@@ -1425,20 +1474,37 @@ impl Dashboard {
         };
         let popup = self.plug.popup(w, h);
         let (width, height) = popup.as_ref().map_or((w, h), plug::popup::Popup::size);
-        if let Some(mut frame) = self
-            .plug
-            .frame(plugins, &self.notice, hosts, width, height, theme)
-        {
-            self.plug.command_frame(&mut frame, width);
+        let home_hint = if self.plug.at_dashboard() || popup.is_some() {
+            self.home_exit_hint()
+        } else {
+            String::new()
+        };
+        if let Some(mut frame) = self.plug.frame(
+            plugins,
+            &self.notice,
+            hosts,
+            (width, height),
+            theme,
+            &home_hint,
+        ) {
+            self.plug.command_frame(&mut frame, width, theme);
             if let Some(popup) = popup {
-                let background = self.screen_frame(config, w, h, theme, plugins, false);
+                let background = if matches!(self.screen, Screen::Home)
+                    && let Some(home) =
+                        self.plug
+                            .window_frame(plugins, "", (w, h), theme, &home_hint, true)
+                {
+                    home
+                } else {
+                    self.screen_frame(config, w, h, theme, plugins, false)
+                };
                 return popup.compose(background, frame, origin_x, theme);
             }
             return frame;
         }
         let show_mark = !closing && !self.plug.overlay() && self.connection_error.is_empty();
         let mut frame = self.screen_frame(config, w, h, theme, plugins, show_mark);
-        self.plug.command_frame(&mut frame, w);
+        self.plug.command_frame(&mut frame, w, theme);
         frame
     }
 
@@ -1455,38 +1521,75 @@ impl Dashboard {
             .then(|| self.settings.sequence(&self.settings.toggle));
         let reader = !self.help
             && matches!(&self.screen, Screen::Thread(r) if r.command_output.is_none() && matches!(r.pilot_panel, PilotPanel::Closed));
-        let plugin_text = if h >= 7
-            && self.connection_error.is_empty()
-            && (reader || (!self.help && matches!(self.screen, Screen::List)))
-        {
-            self.plug.statusline(plugins, w)
+        let styles = self.plug.styles();
+        let fallback = Default::default();
+        let style = self
+            .plug
+            .screen_style(&styles, &self.screen)
+            .filter(|_| !self.help)
+            .unwrap_or(&fallback);
+        let status_style = style.status_style(theme);
+        let theme = style.theme(theme);
+        let plugin_text = if h >= 7 && self.connection_error.is_empty() {
+            self.plug.statusline(
+                plugins,
+                w,
+                style,
+                reader || (!self.help && matches!(self.screen, Screen::Home)),
+            )
         } else {
             None
         };
-        let status = if self.own_status_line && h >= 8 {
+        let status = if self.own_status_line && h >= 8 && style.statusline.is_none() {
             Some(self.status_line(
                 config.host(),
                 w,
                 theme,
                 plugin_text.as_deref().unwrap_or_default(),
+                status_style,
             ))
         } else {
             plugin_text.map(|text| {
                 let space = w.saturating_sub(text.width());
                 let margin = layout::gutter(w).min(space);
                 let label = " ".repeat(margin) + &text + &" ".repeat(space - margin);
-                layout::paint(&label, theme.on_surface(theme.active_label).bold())
+                layout::paint(
+                    &label,
+                    status_style.unwrap_or_else(|| theme.on_surface(theme.active_label).bold()),
+                )
             })
         };
         let h = h - usize::from(status.is_some());
+        if matches!(self.screen, Screen::Home) && self.plug.panels().is_some() {
+            self.plug.panel_size = (w, h - usize::from(h > 1));
+        }
         let margin = if reader { 0 } else { layout::gutter(w) };
         let w = w - 2 * margin;
         let top = usize::from(!reader && h >= 17);
         let h = h - top;
+        let kind = match &self.screen {
+            Screen::New {
+                picker: None,
+                draft,
+                ..
+            } if !self.help => Some(draft.kind()),
+            Screen::Thread(r) if reader => r.composer.as_ref().map(drafts::View::kind),
+            _ => None,
+        };
+        let editor = self.plug.composer_layout(plugins, kind, (w, h));
         let message = if self.connection_error.is_empty() {
             &self.notice
         } else {
             &self.connection_error
+        };
+        let message = if !message.is_empty() {
+            message.as_str()
+        } else if self.drafts.dirty() {
+            "Draft not saved · :Drafts to retry"
+        } else {
+            self.composer()
+                .and_then(drafts::View::warning)
+                .unwrap_or_default()
         };
         let message = if message.is_empty() && self.plug.newer() {
             "New plugin lock available · :Plug reload"
@@ -1498,12 +1601,24 @@ impl Dashboard {
             || matches!(&self.screen, Screen::Thread(r) if r.view.draft.is_some() && !r.view.reply_parked);
         let message = (!message.is_empty() && (h > 1 || !composing)).then(|| clip(message, w));
         let h = h.saturating_sub(usize::from(message.is_some()));
+        let unavailable = |error: &str| {
+            let mut lines = layout::wrap(error, w);
+            lines.push(clip(
+                "Ctrl+O commands · Esc keep · :Plug reload · --clean",
+                w,
+            ));
+            (lines, None)
+        };
         let parallax = show_mark.then_some(&mut self.parallax);
         let (mut lines, cursor) = if self.help {
             (self.help_lines(w, theme), None)
         } else {
             match &mut self.screen {
-                Screen::List => self.list_frame(config.host(), w, h, theme),
+                Screen::Home if !self.plug.uses_rows() || self.list.is_none() => {
+                    self.plug.recovery_frame(w, h, &self.home_exit_hint())
+                }
+                Screen::Home => self.list_frame(config.host(), w, h, theme),
+                Screen::DashboardForm(form) => form.frame(w, h, theme),
                 Screen::Workspaces(browser) => browser.frame(w, h, theme, self.settings.base_index),
                 Screen::CreateSession(draft) => layout::name_form(
                     "New session",
@@ -1530,7 +1645,7 @@ impl Dashboard {
                     picker: Some(choice),
                     name,
                     session,
-                    provider_settings,
+                    draft,
                     ..
                 } => {
                     let owner = session
@@ -1544,8 +1659,8 @@ impl Dashboard {
                     let selected = hosts
                         .iter()
                         .position(|p| p.host == choice.host)
-                        .unwrap_or(0);
-                    let labels: Vec<_> = hosts
+                        .unwrap_or(hosts.len());
+                    let mut labels: Vec<_> = hosts
                         .iter()
                         .map(|p| {
                             let detail = if !p.online {
@@ -1558,6 +1673,9 @@ impl Dashboard {
                             format!("{}{detail}", p.host)
                         })
                         .collect();
+                    if selected == hosts.len() {
+                        labels.push(format!("{} (unavailable)", choice.host));
+                    }
                     let lines = layout::chooser(
                         &[
                             "Run this thread on".into(),
@@ -1568,7 +1686,7 @@ impl Dashboard {
                         &[format!(
                             "Provider · {}",
                             super::provider::description(
-                                provider_settings,
+                                &draft.placement().1,
                                 hosts.get(selected).and_then(|host| host.default_provider)
                             )
                         )],
@@ -1581,18 +1699,23 @@ impl Dashboard {
                 Screen::New {
                     name,
                     directory,
-                    text,
-                    provider_settings,
+                    draft,
                     ..
-                } => compose_frame(
-                    (name, directory),
-                    text,
-                    provider_settings,
-                    config,
-                    (w, h),
-                    theme,
-                    parallax,
-                ),
+                } => match editor {
+                    Ok(layout) => {
+                        draft.set_vim(layout.vim);
+                        compose_frame(
+                            (name, directory),
+                            draft,
+                            &layout,
+                            config,
+                            (w, h),
+                            theme,
+                            parallax,
+                        )
+                    }
+                    Err(error) => unavailable(&error),
+                },
                 Screen::Thread(reader) if reader.command_output.is_some() => {
                     reader.command_output.as_mut().unwrap().frame(w, h, theme)
                 }
@@ -1601,7 +1724,36 @@ impl Dashboard {
                         reader.data.autopilot.frame(scroll, w, h, now(), theme)
                     }
                     PilotPanel::Edit(form) => form.frame(w, h, theme),
-                    PilotPanel::Closed => reader.frame(w, h, theme, switch.as_deref(), parallax),
+                    PilotPanel::Closed => match self.plug.reader_layout(plugins, reader, (w, h)) {
+                        Ok(layout) => {
+                            reader.unavailable = false;
+                            match editor {
+                                Ok(composer) => {
+                                    if let Some(draft) = &reader.composer
+                                        && draft.vim_mode().is_some() != composer.vim
+                                    {
+                                        draft.set_vim(composer.vim);
+                                        reader.sync_draft();
+                                    }
+                                    reader.view.mode =
+                                        reader.composer.as_ref().and_then(drafts::View::vim_mode);
+                                    reader.view.composer = composer;
+                                    reader.frame(w, h, theme, switch.as_deref(), parallax, layout)
+                                }
+                                Err(error) => {
+                                    reader.shown = None;
+                                    unavailable(&error)
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            reader.unavailable = true;
+                            reader.shown = None;
+                            let mut lines = layout::wrap(&error, w);
+                            lines.push(clip(":Plug reload · --clean · Backspace to return", w));
+                            (lines, None)
+                        }
+                    },
                 },
             }
         };
@@ -1654,7 +1806,7 @@ impl Dashboard {
                 if matches!(self.screen, Screen::Thread(_)) {
                     keys.push(b.sequence("show threads in this session"));
                 }
-            } else if matches!(self.screen, Screen::List)
+            } else if matches!(self.screen, Screen::Home)
                 && self.list_mode == ListMode::Sessions
                 && !self.sessions.archived
                 && let Some(hint) = terminal::archive_hint(b)
@@ -1694,14 +1846,8 @@ impl Dashboard {
                 lines.extend(layout::wrap(&r.data.autopilot.status(now()), w));
             }
             lines.push(String::new());
-        } else {
-            keys.extend([
-                "Tab hosts / sessions".into(),
-                "a archive · r restore".into(),
-                "A active / archived threads".into(),
-                "p pairs".into(),
-                "n new".into(),
-            ]);
+        } else if matches!(self.screen, Screen::Home) {
+            keys.extend(self.panel_help());
         }
         if self.can_quit {
             let quit = if self.native_reader.is_some() {
@@ -1720,20 +1866,29 @@ impl Dashboard {
         lines
     }
 
-    fn status_line(&self, host: &str, width: usize, theme: Theme, plugin: &str) -> String {
+    fn status_line(
+        &self,
+        host: &str,
+        width: usize,
+        theme: Theme,
+        plugin: &str,
+        style: Option<clap::builder::styling::Style>,
+    ) -> String {
         let selected = self
-            .selected_index()
-            .map(|i| self.rows[i].session_name.as_str());
+            .list
+            .as_ref()
+            .and_then(PanelRows::selection)
+            .map(|row| row.session_name.as_str());
         let (scope, view) = match &self.screen {
             Screen::Thread(r) => (
                 Some(r.data.summary.session_name.as_str()),
                 r.data.summary.thread_name.as_str(),
             ),
             Screen::New { name, .. } => (Some(name.as_str()), "new thread"),
-            Screen::List if self.list_mode == ListMode::Sessions => {
+            Screen::Home if self.list_mode == ListMode::Sessions => {
                 (self.workspace.as_deref(), "sessions")
             }
-            Screen::List if self.list_mode == ListMode::Members => (
+            Screen::Home if self.list_mode == ListMode::Members => (
                 self.sessions.current().map(|s| s.session_name.as_str()),
                 "orbmux",
             ),
@@ -1755,7 +1910,9 @@ impl Dashboard {
                 clip(&format!("[{name}]  "), available - tab.width())
             });
         let gap = " ".repeat(width - prefix.width() - tab.width() - right.width());
-        if matches!(self.screen, Screen::Thread(_)) {
+        if let Some(style) = style {
+            layout::paint(&format!("{prefix}{tab}{gap}{right}"), style)
+        } else if matches!(self.screen, Screen::Thread(_)) {
             let active = theme.on_surface(theme.active_label).bold();
             format!(
                 "{}{}{gap}{}",
@@ -1768,28 +1925,38 @@ impl Dashboard {
         }
     }
 
-    fn external_prompt(&mut self) -> Option<prompt_editor::Prompt<'_>> {
-        if self.help {
+    fn external_prompt<'a>(
+        &'a mut self,
+        text: &'a mut String,
+    ) -> Option<prompt_editor::Prompt<'a>> {
+        if self.help || self.plug.composer_blocked() || self.plug.composer_disabled() {
             return None;
         }
         match &mut self.screen {
             Screen::New {
-                picker: None, text, ..
-            } => Some(prompt_editor::Prompt {
-                draft: text,
-                previous: None,
-                question: None,
-            }),
+                picker: None,
+                draft,
+                ..
+            } => {
+                *text = draft.text();
+                Some(prompt_editor::Prompt {
+                    draft: text,
+                    previous: None,
+                    question: None,
+                })
+            }
             Screen::Thread(reader)
-                if reader.command_output.is_none()
+                if !reader.unavailable
+                    && reader.command_output.is_none()
                     && matches!(reader.pilot_panel, PilotPanel::Closed) =>
             {
                 if reader.view.draft.is_none() && !reader.begin_reply() {
                     return None;
                 }
                 reader.view.reply_parked = false;
+                text.clone_from(reader.view.draft.as_ref()?);
                 Some(prompt_editor::Prompt {
-                    draft: reader.view.draft.as_mut()?,
+                    draft: text,
                     previous: reader.data.last_agent_message(),
                     question: reader.answer_to.as_ref().map(|r| r.text.as_str()),
                 })
@@ -1798,17 +1965,25 @@ impl Dashboard {
         }
     }
 
+    fn replace_prompt(&mut self, text: String) {
+        if let Some(view) = self.composer() {
+            view.replace(&text);
+        } else if let Some(command) = self.editor() {
+            *command = text;
+        }
+    }
+
     fn editor(&mut self) -> Option<&mut String> {
         match &mut self.screen {
-            Screen::New {
-                picker: None, text, ..
-            } => Some(text),
             Screen::New { .. } => None,
             Screen::Provider { form, .. } => form.input(),
+            Screen::DashboardForm(form) => form.input(),
             Screen::CreateSession(draft) => Some(&mut draft.name),
             Screen::RenameThread { name, .. } => Some(name),
             Screen::Thread(reader)
-                if reader.command_output.is_some() || reader.view.reply_parked =>
+                if reader.unavailable
+                    || reader.command_output.is_some()
+                    || reader.view.reply_parked =>
             {
                 None
             }
@@ -1817,7 +1992,7 @@ impl Dashboard {
                 PilotPanel::Closed => reader.view.draft.as_mut(),
                 PilotPanel::Details { .. } => None,
             },
-            Screen::List | Screen::Pairs(_) | Screen::Workspaces(_) | Screen::Delete(_) => None,
+            Screen::Home | Screen::Pairs(_) | Screen::Workspaces(_) | Screen::Delete(_) => None,
         }
     }
 
@@ -1825,18 +2000,33 @@ impl Dashboard {
         let Screen::New {
             session,
             name,
-            text,
+            bound_workspace,
+            draft: composer,
             directory,
-            request_id,
             picker,
-            provider_settings,
             ..
         } = &self.screen
         else {
             return Ok(());
         };
-        check_text(text)?;
-        let host = picker.as_ref().map_or(config.host(), |p| p.host.as_str());
+        let text = composer.text();
+        check_text(&text)?;
+        let (_, provider_settings, saved_host) = composer.placement();
+        let host = picker
+            .as_ref()
+            .map(|p| p.host.as_str())
+            .or(saved_host.as_deref())
+            .unwrap_or(config.host());
+        composer.set_placement(&provider_settings, Some(host));
+        drafts::Target::check_placement(api, session, Some(host)).await?;
+        if let Some(workspace) = bound_workspace.as_deref().or(self.workspace.as_deref()) {
+            let projects = Projects::load(config)?;
+            projects.dashboard_names(Some(workspace))?;
+            ensure!(
+                projects.owner(session) == workspace,
+                "Dashboard target changed · draft kept"
+            );
+        }
         // /cd opens an empty reader just like a new tmux thread. Resolve remote
         // paths and home directories on the selected execution host.
         let cd = text
@@ -1863,23 +2053,37 @@ impl Dashboard {
             session_name: Some(name.clone()),
             name: title,
             directory,
-            provider_settings: provider_settings.clone(),
+            provider_settings,
             private_checkout: None,
             text: if empty { String::new() } else { text.clone() },
         };
+        let submission = composer.begin()?;
+        let request_id = composer.placement().0;
         let placement = Placement {
             host: Some(host.into()),
-            request_id: (!empty).then_some(*request_id),
-            empty_thread_id: empty.then_some(*request_id),
+            request_id: (!empty).then_some(request_id),
+            empty_thread_id: empty.then_some(request_id),
+            public_name: empty, // Only the fixed "New thread" title is independent of the draft.
         };
-        let saved: ThreadSummary =
-            api::json(api.post("/threads").query(&placement).json(&draft)).await?;
-        self.archived_threads = false;
-        self.selected = address(&saved);
+        let result =
+            api::json::<ThreadSummary>(api.post("/threads").query(&placement).json(&draft))
+                .await
+                .and_then(|saved| {
+                    ensure!(
+                        saved.execution_host == host && session_key(&saved) == *session,
+                        "Unconfirmed placement · check :Drafts"
+                    );
+                    Ok(saved)
+                });
+        let saved = submission.finish(result)?;
+        if let Some(list) = &mut self.list {
+            list.archived_threads = false;
+            list.selected = address(&saved);
+        }
         // Once parked, a failed send or refresh must never create a second thread.
-        self.screen = Screen::List;
+        self.screen = Screen::Home;
         if send || empty {
-            self.open(api, self.selected.clone()).await?;
+            self.open(api, address(&saved)).await?;
             if let Screen::Thread(reader) = &mut self.screen {
                 if empty {
                     self.notice = format!("Working directory · {}", reader.data.location);
@@ -1922,7 +2126,7 @@ impl Dashboard {
         self.last_session = Some(draft.session.clone());
         self.sessions.archived = false;
         self.list_mode = ListMode::Members;
-        self.screen = Screen::List;
+        self.screen = Screen::Home;
         self.refresh(api, config).await
     }
 
@@ -1932,6 +2136,19 @@ impl Dashboard {
             return Ok(());
         };
         let name = name.to_owned();
+        self.compose_in(api, config, session, name, None, None)
+            .await
+    }
+
+    async fn compose_in(
+        &mut self,
+        api: &Api<'_>,
+        config: &Config,
+        session: String,
+        name: String,
+        host: Option<String>,
+        bound_workspace: Option<String>,
+    ) -> Result<()> {
         let directory = if session
             .split_once('/')
             .is_some_and(|(owner, _)| owner == config.host())
@@ -1953,14 +2170,21 @@ impl Dashboard {
         };
         self.remember_reader();
         self.last_session = Some(session.clone());
+        let draft = self.drafts.open(drafts::Target::New {
+            id: Uuid::new_v4(),
+            session: session.clone(),
+            name: name.clone(),
+            directory: directory.clone(),
+            provider: ProviderSettings::default(),
+            host: host.or_else(|| config.children.is_empty().then(|| config.host().into())),
+        });
         self.screen = Screen::New {
             session,
             name,
+            bound_workspace,
             return_to,
-            text: String::new(),
+            draft,
             directory,
-            request_id: Uuid::new_v4(),
-            provider_settings: ProviderSettings::default(),
             picker: None,
         };
         Ok(())
@@ -1968,11 +2192,7 @@ impl Dashboard {
 
     fn choose_provider(&mut self, config: &Config) {
         let (settings, default) = match &self.screen {
-            Screen::New {
-                provider_settings,
-                picker,
-                ..
-            } => {
+            Screen::New { draft, picker, .. } => {
                 let default = match picker {
                     Some(choice) => self
                         .hosts
@@ -1981,18 +2201,21 @@ impl Dashboard {
                         .and_then(|h| h.default_provider),
                     None => config.children.is_empty().then_some(config.provider),
                 };
-                (provider_settings, default)
+                (draft.placement().1, default)
             }
             Screen::Thread(reader)
                 if reader.data.can_configure
                     && matches!(reader.pilot_panel, PilotPanel::Closed) =>
             {
-                (&reader.data.provider_settings, reader.data.default_provider)
+                (
+                    reader.data.provider_settings.clone(),
+                    reader.data.default_provider,
+                )
             }
             _ => return,
         };
-        let form = super::provider::Form::new(settings, default);
-        let previous = Box::new(std::mem::replace(&mut self.screen, Screen::List));
+        let form = super::provider::Form::new(&settings, default);
+        let previous = Box::new(std::mem::replace(&mut self.screen, Screen::Home));
         self.screen = Screen::Provider { form, previous };
     }
 
@@ -2000,6 +2223,7 @@ impl Dashboard {
         &mut self,
         api: &Api<'_>,
         config: &Config,
+        plugins: &plug::Client,
         key: KeyEvent,
         h: usize,
     ) -> Result<bool> {
@@ -2017,16 +2241,17 @@ impl Dashboard {
             return Ok(false);
         }
         self.sessions.feedback = None;
+        if self.dashboard_review.is_some() && self.dashboard_key(plugins, api, config, key).await? {
+            return Ok(false);
+        }
         if let Screen::Workspaces(browser) = &mut self.screen {
             let choice = browser.key(config, key, self.settings.base_index)?;
             if !matches!(choice, Choice::Stay) {
                 if let Choice::Select(project) = choice {
-                    self.plug.reset();
-                    self.workspace = project;
-                    self.archived_threads = false;
-                    self.list_mode = ListMode::Active;
+                    Projects::load(config)?.dashboard_names(project.as_deref())?;
+                    self.switch_workspace(plugins, project);
                 }
-                self.screen = Screen::List;
+                self.screen = Screen::Home;
                 self.refresh(api, config).await?;
             }
             return Ok(false);
@@ -2034,7 +2259,7 @@ impl Dashboard {
         if let Screen::Delete(dialog) = &mut self.screen {
             if dialog.key(api, key.code, h).await? {
                 self.sessions.feedback = dialog.completion_notice();
-                self.screen = Screen::List;
+                self.screen = Screen::Home;
                 self.refresh(api, config).await?;
             }
             return Ok(false);
@@ -2045,12 +2270,15 @@ impl Dashboard {
         }
         if let Screen::RenameThread {
             target,
+            original,
             name,
             previous,
         } = &mut self.screen
         {
             match key.code {
-                Key::Enter => {
+                // Another client may have renamed the thread while the form was open.
+                // Never send an unchanged, possibly private, prefilled title back.
+                Key::Enter if name != original => {
                     check_text(name)?;
                     api::body(
                         api.control(Control::RenameThread { name: name.clone() })
@@ -2058,13 +2286,13 @@ impl Dashboard {
                     )
                     .await?;
                 }
-                Key::Esc => {}
+                Key::Enter | Key::Esc => {}
                 _ => {
                     edit_text(name, key);
                     return Ok(false);
                 }
             }
-            self.screen = std::mem::replace(previous.as_mut(), Screen::List);
+            self.screen = std::mem::replace(previous.as_mut(), Screen::Home);
             self.refresh(api, config).await?;
             return Ok(false);
         }
@@ -2073,9 +2301,7 @@ impl Dashboard {
                 super::provider::Action::Stay => return Ok(false),
                 super::provider::Action::Cancel => {}
                 super::provider::Action::Save(settings) => match previous.as_mut() {
-                    Screen::New {
-                        provider_settings, ..
-                    } => *provider_settings = settings,
+                    Screen::New { draft, .. } => draft.set_placement(&settings, None),
                     Screen::Thread(reader) => {
                         reader
                             .command(api, Control::ConfigureProvider { settings })
@@ -2084,15 +2310,34 @@ impl Dashboard {
                     _ => unreachable!("provider settings belong to a draft"),
                 },
             }
-            self.screen = std::mem::replace(previous.as_mut(), Screen::List);
+            self.screen = std::mem::replace(previous.as_mut(), Screen::Home);
             self.refresh(api, config).await?;
             return Ok(false);
+        }
+        if matches!(&self.screen, Screen::Thread(reader) if reader.unavailable) {
+            if !matches!(key.code, Key::Backspace | Key::Char('q' | '?')) {
+                return Ok(false);
+            }
+        } else if self.plug.composer_blocked() {
+            if key.code != Key::Esc {
+                return Ok(false);
+            }
+            if let Screen::Thread(r) = &mut self.screen {
+                r.closed_draft = r.composer.as_ref().map(drafts::View::id);
+                r.detach_draft();
+                return Ok(false);
+            }
         }
         if key.code == Key::F(2) {
             self.choose_provider(config);
             return Ok(false);
         }
-        if let Screen::Thread(reader) = &mut self.screen {
+        // Enter on a local draft is a reader action even when the editor
+        // was in Insert or Visual mode before F5.
+        let parked = matches!(&self.screen, Screen::Thread(r) if r.view.reply_parked);
+        if let Screen::Thread(reader) = &mut self.screen
+            && !reader.unavailable
+        {
             if reader.command_key(api, key, &mut self.notice).await? {
                 return Ok(false);
             }
@@ -2100,6 +2345,12 @@ impl Dashboard {
                 && !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            if reader.view.draft.is_none()
+                && matches!(reader.pilot_panel, PilotPanel::Closed)
+                && (reply_key || matches!(key.code, Key::Enter | Key::Char('1' | '2')))
+            {
+                reader.check_decision()?;
+            }
             if reader.view.reply_parked && (reply_key || key.code == Key::Enter) {
                 reader.view.reply_parked = false;
                 if reply_key {
@@ -2125,7 +2376,7 @@ impl Dashboard {
                     let i = hosts
                         .iter()
                         .position(|p| p.host == choice.host)
-                        .unwrap_or(0);
+                        .unwrap_or(hosts.len());
                     let next = if matches!(key.code, Key::Up | Key::Char('k')) {
                         i.saturating_sub(1)
                     } else {
@@ -2148,23 +2399,32 @@ impl Dashboard {
             }
             return Ok(false);
         }
-        if let Some(text) = self.editor() {
+        if self.composer().is_some() || self.editor().is_some() {
             match key.code {
+                Key::Esc if self.composer().is_some_and(|v| v.vim_escape()) => {}
+                Key::Enter
+                    if self.composer().is_some_and(|v| {
+                        key.modifiers.contains(KeyModifiers::ALT)
+                            || (!parked && v.vim_mode().is_some() && !v.vim_idle())
+                    }) =>
+                {
+                    self.composer().unwrap().key(key)
+                }
                 Key::Esc => match &mut self.screen {
                     Screen::Thread(r) => {
-                        r.view.draft = None;
-                        r.answer_to = None;
+                        r.closed_draft = r.composer.as_ref().map(drafts::View::id);
+                        r.detach_draft();
                     }
                     Screen::New {
                         return_to: Some(key),
                         ..
                     } => {
                         let key = std::mem::take(key);
-                        self.screen = Screen::List;
+                        self.screen = Screen::Home;
                         self.open(api, key).await?;
                     }
                     _ => {
-                        self.screen = Screen::List;
+                        self.screen = Screen::Home;
                         self.refresh(api, config).await?;
                     }
                 },
@@ -2174,34 +2434,21 @@ impl Dashboard {
                             self.create_session(config, api).await?;
                         }
                     } else if let Screen::Thread(r) = &mut self.screen {
-                        if r.view.first_prompt {
-                            let text = r.view.draft.as_ref().unwrap().clone();
-                            r.command(
-                                api,
-                                Control::FirstPrompt {
-                                    text,
-                                    send: key.code == Key::Enter,
-                                },
-                            )
-                            .await?;
-                            r.view.first_prompt = false;
-                            r.view.draft = None;
+                        if r.view.first_prompt || key.code == Key::Enter {
+                            r.submit_prompt(api, key.code == Key::Enter).await?;
                             self.refresh(api, config).await?;
                         } else if key.code == Key::F(5) {
                             check_text(r.view.draft.as_deref().unwrap())?;
                             r.view.reply_parked = true;
-                        } else if key.code == Key::Enter {
-                            r.send_text(api).await?;
-                            self.refresh(api, config).await?;
                         }
                     } else {
                         let send = key.code == Key::Enter;
                         if !config.children.is_empty()
-                            && let Screen::New { picker, text, .. } = &mut self.screen
+                            && let Screen::New { picker, draft, .. } = &mut self.screen
                         {
-                            check_text(text)?;
+                            check_text(&draft.text())?;
                             *picker = Some(HostChoice {
-                                host: config.host().into(),
+                                host: draft.placement().2.unwrap_or_else(|| config.host().into()),
                                 send,
                             });
                             self.refresh(api, config).await?;
@@ -2210,18 +2457,27 @@ impl Dashboard {
                         }
                     }
                 }
-                _ => edit_text(text, key),
+                _ => {
+                    if let Some(view) = self.composer() {
+                        view.key(key);
+                    } else if let Some(text) = self.editor() {
+                        edit_text(text, key);
+                    }
+                }
             }
             return Ok(false);
         }
         if key.code == Key::Char('q') {
             return Ok(true);
         }
+        if matches!(self.screen, Screen::Home) && (!self.plug.uses_rows() || self.list.is_none()) {
+            return Ok(false);
+        }
         if key.code == Key::Char('?') {
             self.help = true;
             return Ok(false);
         }
-        if matches!(self.screen, Screen::List) {
+        if matches!(self.screen, Screen::Home) {
             if let Some(index) = terminal::list_index(key, self.settings.base_index) {
                 self.open_index(api, config, index).await?;
                 return Ok(false);
@@ -2230,40 +2486,16 @@ impl Dashboard {
                 return self.change_archive(api, config, c == 'a').await;
             }
         }
-        if matches!(self.screen, Screen::List) && self.list_mode == ListMode::Sessions {
-            match key.code {
-                Key::Char('n') => self.create_session_form(config),
-                Key::Up | Key::Char('k') => self.sessions.move_selection(true),
-                Key::Down | Key::Char('j') => self.sessions.move_selection(false),
-                Key::Tab => {
-                    self.sessions.archived = !self.sessions.archived;
-                    self.sessions.reconcile();
-                }
-                Key::Char('d') if self.sessions.current().is_some() => {
-                    self.screen = Screen::Delete(
-                        Deletion::preview(api, self.sessions.selected.clone()).await?,
-                    );
-                }
-                Key::Enter if self.sessions.current().is_some() => {
-                    self.open_session(api, config).await?;
-                }
-                Key::Esc => {
-                    self.list_mode = ListMode::Active;
-                    self.refresh(api, config).await?;
-                }
-                _ => {}
-            }
-            return Ok(false);
-        }
         match &mut self.screen {
             Screen::Workspaces(_)
+            | Screen::DashboardForm(_)
             | Screen::CreateSession(_)
             | Screen::RenameThread { .. }
             | Screen::Provider { .. } => {
                 unreachable!("handled before editor keys")
             }
             Screen::Pairs(picker) => match key.code {
-                Key::Esc => self.screen = Screen::List,
+                Key::Esc => self.screen = Screen::Home,
                 Key::Up | Key::Char('k') => picker.move_selection(true),
                 Key::Down | Key::Char('j') => picker.move_selection(false),
                 Key::Enter | Key::Char('u') => {
@@ -2274,73 +2506,25 @@ impl Dashboard {
                         "Threads unpaired"
                     }
                     .into();
-                    self.screen = Screen::List;
+                    self.screen = Screen::Home;
                 }
                 _ => {}
             },
-            Screen::List => match key.code {
-                Key::Char('A') => {
-                    self.archived_threads = !self.archived_threads;
-                    self.scroll = 0;
-                    self.refresh(api, config).await?;
-                }
-                Key::Char('p') if self.selected_index().is_some() => {
-                    self.screen = Screen::Pairs(
-                        super::pairs::Picker::open(api, self.selected.clone()).await?,
-                    );
-                }
-                Key::Esc if self.list_mode == ListMode::Members => {
-                    self.archived_threads = false;
-                    self.list_mode = ListMode::Sessions;
-                    if let Some(s) = self.sessions.records.get(&self.sessions.selected) {
-                        self.sessions.archived = s.archived;
-                    }
-                    self.refresh(api, config).await?;
-                }
-                Key::Up | Key::Char('k') | Key::Down | Key::Char('j') => {
-                    if let Some(i) = self.selected_index() {
-                        let next = if matches!(key.code, Key::Up | Key::Char('k')) {
-                            i.saturating_sub(1)
-                        } else {
-                            (i + 1).min(self.rows.len() - 1)
-                        };
-                        self.selected = address(&self.rows[next]);
-                    }
-                }
-                Key::Char('s') if self.list_mode != ListMode::Members => {
-                    self.show_sessions();
-                    self.refresh(api, config).await?;
-                }
-                Key::Tab if self.list_mode != ListMode::Members => {
-                    self.list_mode = if self.list_mode == ListMode::Hosts {
-                        ListMode::Active
-                    } else {
-                        ListMode::Hosts
-                    };
-                    self.scroll = 0;
-                    self.refresh(api, config).await?;
-                }
-                Key::Enter if self.selected_index().is_some() => {
-                    self.open(api, self.selected.clone()).await?
-                }
-                Key::Char('n') => {
-                    self.new_thread(api, config).await?;
-                }
-                _ => {}
-            },
+            Screen::Home => self.panel_keypress(api, config, key).await?,
             Screen::Thread(reader) => {
                 let s = &reader.data.summary;
                 let anchor = reader
                     .shown
                     .as_ref()
                     .map(|f| &f.anchor)
-                    .unwrap_or(&Anchor::Latest);
+                    .unwrap_or(&Anchor::Offscreen);
                 match key.code {
                     Key::Tab if reader.view.draft.is_none() && reader.data.questions.len() > 1 => {
+                        reader.closed_draft = None;
                         if let Some(i) = reader.data.question_index() {
                             let questions = &reader.data.questions;
                             let next = questions[(i + 1) % questions.len()].clone();
-                            reader.selected_question = Some(next.clone());
+                            reader.selection = Some(decisions::Selection::Request(next.clone()));
                             reader.data.summary.pending_request = Some(next);
                             reader.view.focus_attention();
                         }
@@ -2350,17 +2534,28 @@ impl Dashboard {
                         return self.change_archive(api, config, archived).await;
                     }
                     Key::Esc if !reader.shown.as_ref().is_some_and(ThreadFrame::at_bottom) => {
+                        reader.selection = Some(decisions::Selection::Tail(
+                            reader.data.active_turn_id.clone(),
+                        ));
                         reader.view.scroll_to_bottom();
                     }
                     Key::Esc | Key::Backspace => {
                         if key.code == Key::Esc
-                            && let Some(turn_id) = reader.data.active_turn_id.clone()
+                            && let Some(turn_id) = reader.interrupt_target()?
                         {
                             reader.command(api, Control::Stop { turn_id }).await?;
+                            reader.selection = None;
                         } else if self.native_reader.is_none() {
-                            self.screen = Screen::List;
+                            // Reloading a live dashboard can detach its return
+                            // path while this reader still has a parked reply.
+                            if reader.view.draft.is_some() {
+                                self.remember_reader();
+                            }
+                            self.screen = Screen::Home;
                         } else {
-                            return Ok(false);
+                            // A dedicated tmux reader has no dashboard. Return
+                            // to its previous window if this view cannot load.
+                            return Ok(reader.unavailable);
                         }
                         self.refresh(api, config).await?;
                     }
@@ -2371,6 +2566,7 @@ impl Dashboard {
                                     .as_ref()
                                     .is_some_and(|r| r.kind == RequestKind::Approval)) =>
                     {
+                        reader.selection = decisions::Selection::pending(s);
                         reader.view.focus_attention();
                     }
                     Key::Enter if matches!(anchor, Anchor::Request(r) if r.kind == RequestKind::Question) =>
@@ -2396,6 +2592,7 @@ impl Dashboard {
                                     },
                                 )
                                 .await?;
+                            reader.selection = None;
                             self.refresh(api, config).await?;
                         }
                     }
@@ -2413,6 +2610,7 @@ impl Dashboard {
                                 _ => return Ok(false),
                             };
                             reader.respond(api, request, decision).await?;
+                            reader.selection = None;
                             self.refresh(api, config).await?;
                         }
                     }
@@ -2462,7 +2660,7 @@ impl Dashboard {
         }
         self.notice.clear();
         self.sessions.feedback = None;
-        if matches!(self.screen, Screen::List) && self.list_mode == ListMode::Sessions {
+        if matches!(self.screen, Screen::Home) && self.list_mode == ListMode::Sessions {
             let Some(session) = self.sessions.current().filter(|s| s.archived != archived) else {
                 return Ok(false);
             };
@@ -2485,8 +2683,10 @@ impl Dashboard {
                 }
             } else {
                 self.remember_reader();
-                self.screen = Screen::List;
-                self.archived_threads = false;
+                self.screen = Screen::Home;
+                if let Some(list) = &mut self.list {
+                    list.archived_threads = false;
+                }
             }
         } else {
             return Ok(false);
@@ -2498,8 +2698,8 @@ impl Dashboard {
 
 fn compose_frame(
     (session, workspace): (&str, &Path),
-    text: &str,
-    settings: &ProviderSettings,
+    draft: &drafts::View,
+    composer: &ComposerLayout,
     config: &Config,
     (w, h): (usize, usize),
     theme: Theme,
@@ -2508,13 +2708,15 @@ fn compose_frame(
     if w == 0 || h == 0 {
         return (vec![], None);
     }
+    let text = draft.text();
+    let (_, settings, chosen) = draft.placement();
     let local = config.children.is_empty();
-    let provider = super::provider::description(settings, local.then_some(config.provider));
-    let host = if local {
+    let provider = super::provider::description(&settings, local.then_some(config.provider));
+    let host = chosen.as_deref().unwrap_or(if local {
         config.host()
     } else {
         "Choose after Enter or F5"
-    };
+    });
     let mut lines = vec![
         layout::paint(
             &clip(&format!("New thread / {session}"), w),
@@ -2524,31 +2726,45 @@ fn compose_frame(
         clip(&format!("Host · {host}"), w),
         layout::muted(&clip(&workspace.display().to_string(), w)),
     ];
-    let mut footer = fields(
-        [
-            "Enter send".into(),
-            "F5 draft".into(),
-            "/cd <path> directory".into(),
-            "F2 provider".into(),
-            "Ctrl+G editor".into(),
-            "Esc cancel".into(),
-        ],
-        w,
-    );
-    footer.truncate(h.saturating_sub(4));
-    lines.truncate(h.saturating_sub(footer.len() + 1));
-    let room = h - lines.len() - footer.len();
-    let (prompt, cursor) = layout::prompt_band(text, true, w, room, theme);
-    let start = h - footer.len() - prompt.len();
+    if h < 4 {
+        let (session, gap, host) = layout::edges(session, host, w);
+        lines[0] = layout::paint(&format!("{session}{gap}{host}"), theme.active_label.bold());
+    }
+    let mode = draft.vim_mode();
+    let hints = [
+        "Enter send",
+        "F5 draft",
+        "/cd <path> directory",
+        "F2 provider",
+        "Ctrl+G editor",
+        "Esc keep",
+        "Ctrl+O commands",
+    ]
+    .into_iter()
+    .filter(|hint| {
+        !matches!(mode, Some("INSERT" | "VISUAL")) || !matches!(*hint, "Enter send" | "Esc keep")
+    })
+    .map(String::from);
+    let footer: Vec<_> = fields(hints, w)
+        .iter()
+        .map(|line| layout::muted(line))
+        .collect();
+    let (above, below) = composer.surround(&footer, mode, w, h.saturating_sub(5), true);
+    lines.truncate(h.saturating_sub(above.len() + below.len() + 1));
+    let room = h - lines.len() - above.len() - below.len();
+    let (prompt, cursor) =
+        layout::prompt_band_selected(&text, draft.caret(), draft.selection(), w, room, theme);
+    let start = h - below.len() - prompt.len();
     let heading = lines.len();
-    lines.resize(start, String::new());
+    lines.resize(start - above.len(), String::new());
     if text.is_empty()
         && let Some(mark) = parallax
     {
         mark.paint(&mut lines[heading..], w);
     }
+    lines.extend(above);
     lines.extend(prompt);
-    lines.extend(footer.iter().map(|line| layout::muted(line)));
+    lines.extend(below);
     (lines, cursor.map(|(row, col)| (start + row, col)))
 }
 
@@ -2616,7 +2832,8 @@ pub async fn run_view(
     mut handoff: Option<&mut Origin>,
     clean: bool,
 ) -> Result<Exit> {
-    let mut plugins = plug::Client::start(clean);
+    let mut plugins =
+        plug::Client::start(clean, thread.is_some() || native_reader.is_some()).await?;
     let settings = match &handoff {
         Some(origin) => origin.settings.clone(),
         None => std::env::var("TMUX_PANE")
@@ -2624,7 +2841,7 @@ pub async fn run_view(
             .and_then(|pane| Settings::read(&pane).ok())
             .unwrap_or_default(),
     };
-    let mut app = Dashboard::new(
+    let mut app = ClientWindow::new(
         config,
         settings,
         directory,
@@ -2632,12 +2849,13 @@ pub async fn run_view(
         handoff.is_some(),
     );
     let dashboard = thread.is_none();
+    plugins.bind(&mut app);
     if let Some(key) = thread {
         app.open(api, key).await?;
-        if plugins.configured() {
-            if let Err(error) = app.refresh_list(api, config, app.list_mode).await {
-                app.notice = error.to_string();
-            }
+        if plugins.configured()
+            && let Err(error) = app.refresh_list(api, config, app.list_mode).await
+        {
+            app.notice = error.to_string();
         }
         // A dedicated local reader gives a new tmux split the thread's saved cwd.
         if let Screen::Thread(reader) = &app.screen
@@ -2648,26 +2866,56 @@ pub async fn run_view(
             app.notice = format!("Could not enter {} · {error}", path.display());
         }
     } else {
-        app.initial_list(api, config).await?;
+        plugins.initial_home(&mut app, api, config).await?;
     }
     let mut theme = terminal::theme(&app.settings);
     let standalone = handoff.is_none() && std::env::var_os("TMUX").is_none();
     let mut panes = Panes::new(app);
+    plugins.arrange(&mut panes, config);
+    let mut tabs = Tabs::new(panes, plugins.initial_tab_name());
     let mut last_tmux = None;
     let mut shortcuts = Shortcuts::default();
     let mut reader_prefix = ReaderPrefix::Idle;
     let mut deferred = None;
     let mut terminal = Terminal::open()?;
+    let mut first_frame = true;
+    let mut last_focus = None;
+    let mut focused = true;
     let mut next = Instant::now() + REFRESH;
     let exit = loop {
+        let panes = tabs.panes();
         // Consume an already queued chord without flashing the list or waiting for more input.
         if matches!(reader_prefix, ReaderPrefix::Pending) && !event::poll(Duration::ZERO)? {
             reader_prefix.show_list(panes.active(), api, config).await;
             next = Instant::now() + REFRESH;
         }
+        if matches!(reader_prefix, ReaderPrefix::Idle) && panes.active().left_region_reader() {
+            plugins.leave_panel(panes.active());
+        }
         let due = Instant::now() >= next;
+        if due {
+            let discarded = panes.active().drafts.poll_discards();
+            if !discarded.is_empty() {
+                for pane in tabs.all().flat_map(|panes| &mut panes.items) {
+                    let app = &mut pane.app;
+                    if app
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|r| r.contains_discarded(&discarded))
+                    {
+                        app.recovery = None;
+                        app.notice = "Draft discarded · reopen :Drafts".into();
+                    }
+                }
+            }
+        }
+        let panes = tabs.panes();
         let mut refreshing = false;
         for pane in &mut panes.items {
+            if matches!(pane.app.screen, Screen::Home) {
+                pane.app.dashboard_review = None;
+            }
+            pane.app.sync_draft();
             pane.app.poll_refresh(api, config, due).await;
             refreshing |= pane.app.pending.is_some();
         }
@@ -2679,18 +2927,53 @@ pub async fn run_view(
             Some(size) => (size.columns, size.rows),
             None => size()?,
         };
-        for pane in &mut panes.items {
-            pane.app.parallax.set_window(window.as_ref());
+        let area = tabs.area(w as usize, h as usize);
+        plugins.poll(&mut tabs, api, config, area).await;
+        let panes = tabs.panes();
+        if let Some((path, line)) = panes.active().plug.take_source_jump() {
+            drop(terminal);
+            let result = prompt_editor::open_source(&path, line, handoff.as_deref());
+            terminal = Terminal::open()?;
+            panes.active().plug.finish_source_jump(result.is_ok());
+            next = Instant::now();
+            continue;
         }
-        let area = Rect::new(w as usize, h as usize);
-        plugins.poll(&mut panes, api, config, area).await;
-        let plug_poll = plugins.poll_interval(&panes);
+        let active = panes.active().plug.id;
+        if last_focus.replace(active) != Some(active)
+            && let Some(view) = panes.active().composer()
+        {
+            view.focus();
+        }
+
         if let Screen::Thread(reader) = &mut panes.active().screen {
             reader.sync_commands(api).await;
         }
-        let ((lines, cursor), h) = panes.frame(config, area, theme, &plugins);
+        for pane in &mut panes.items {
+            pane.app.parallax.set_window(window.as_ref());
+        }
+        let ((lines, cursor), h) = tabs.frame(config, w as usize, h as usize, theme, &plugins);
+        let closing_tab = tabs.closing;
+        let panes = tabs.panes();
+        let plug_poll = plugins.poll_interval(panes);
         let multiple = panes.items.len() > 1;
         let closing = panes.closing;
+        // Keep the previous frame until the selected home is mounted. A
+        // reload notice on a blank frame would announce readiness while
+        // the next command still has to wait for the factory reply.
+        if panes.active().plug.mounting()
+            || panes.active().plug.loading_reader()
+            || panes.active().plug.loading_composer()
+            || (first_frame && panes.waiting_for_dashboard(area))
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            continue;
+        }
+        first_frame = false;
+        // The frame checks the actual view dimensions before a pending
+        // activation can replace it with a reader.
+        if panes.finish_region_open(config).await {
+            continue;
+        }
         let app = panes.active();
         terminal.draw(lines, cursor)?;
         let mut poll_for = next
@@ -2701,22 +2984,80 @@ pub async fn run_view(
         {
             poll_for = poll_for.min(Duration::from_millis(40));
         }
-        let input = if let Some(event) = deferred.take() {
+        let input = if let Some((event, original)) = deferred.take() {
+            if let Some(target) = app.reader_decision(&event)
+                && original != Some(target)
+            {
+                app.notice = "Reader changed · review before acting".into();
+                continue;
+            }
             event
         } else if event::poll(poll_for)? {
             event::read()?
         } else {
             continue;
         };
+        match &input {
+            Event::FocusLost => {
+                focused = false;
+                app.plug.cancel_dashboard_input();
+                app.end_reader_access();
+                plugins.end_draft_access(app);
+            }
+            Event::FocusGained => focused = true,
+            // tmux can deliver keys after reporting a focus loss.
+            Event::Key(_) | Event::Paste(_)
+                if !focused
+                    && (app.plug.live_regions()
+                        || matches!(app.screen, Screen::Thread(_))
+                        || app.has_draft_view()
+                        || app.plug.at_dashboard()
+                        || (app.plug.panels().is_some() && matches!(app.screen, Screen::Home))
+                        || app.dashboard_review.is_some()) =>
+            {
+                continue;
+            }
+            _ => {}
+        }
         // Preserve type-ahead across asynchronous Lua calls. Query edits can
         // supersede previous edits, but selection must use the latest results.
-        if app.plug.defer_input(&input) {
-            deferred = Some(input);
+        if app.recovery.is_some() && matches!(input, Event::Key(_) | Event::Paste(_)) {
+            if let Event::Key(key) = input
+                && key.kind == KeyEventKind::Press
+            {
+                app.recovery_key(key.code, api, &plugins).await;
+            }
+            continue;
+        }
+        if plugins.defer_input(&app.plug, &input)
+            || (app.plug.panels().is_some()
+                && app.list.is_none()
+                && matches!(app.screen, Screen::Home)
+                && app.pending.is_some()
+                && !app.plug.overlay()
+                && app.connection_error.is_empty()
+                && matches!(input, Event::Key(_) | Event::Paste(_)))
+        {
+            let original = app.reader_decision(&input);
+            deferred = Some((input, original));
             tokio::time::sleep(Duration::from_millis(2)).await;
             continue;
         }
+        if matches!(input, Event::Paste(_) | Event::FocusLost)
+            || matches!(&input, Event::Key(key) if key.kind != KeyEventKind::Release)
+        {
+            app.plug.cancel_private_call();
+        }
         match input {
             Event::Resize(..) => terminal.resized(),
+            Event::Key(key) if closing_tab && key.kind != KeyEventKind::Release => {
+                tabs.closing = false;
+                if matches!(key.code, Key::Char('y' | 'Y'))
+                    && let Err(error) = tabs.confirm_close(&plugins, api, config).await
+                {
+                    tabs.panes().active().notice = error.to_string();
+                }
+            }
             Event::Key(key) if closing && key.kind != KeyEventKind::Release => {
                 panes.closing = false;
                 if matches!(key.code, Key::Char('y' | 'Y')) {
@@ -2724,23 +3065,60 @@ pub async fn run_view(
                     panes.close();
                 }
             }
-            Event::Paste(content) if !closing => {
+            Event::Paste(content) if !closing && !closing_tab => {
                 if app.plug.overlay() {
                     if let Err(error) = app.plug.paste(&content) {
                         app.notice = error.to_string();
                     }
+                } else if app.plug.composer_blocked() {
+                    continue;
+                } else if let Some(view) = app.composer() {
+                    view.insert(&content.replace("\r\n", "\n").replace('\r', "\n"));
                 } else if let Some(text) = app.editor() {
                     text.push_str(&content.replace("\r\n", "\n").replace('\r', "\n"));
                 }
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if !app.plug.modal()
+                    && app.dashboard_review.is_none()
                     && app.native_reader.is_none()
                     && let Some(action) = shortcuts.press(&app.settings, key, multiple)
                 {
+                    if matches!(action, Shortcut::Unbound)
+                        && let Some(tab) = app.plug.tab_mapping(&app.settings, key)
+                    {
+                        // A slow prefix may have temporarily put the session
+                        // list over this tab's reader. Keep it with its owner.
+                        if let ReaderPrefix::Browsing(reader) = std::mem::take(&mut reader_prefix) {
+                            app.screen = Screen::Thread(reader);
+                        }
+                        if let Err(error) = tabs.action(tab, &plugins, api, config).await {
+                            tabs.panes().active().notice = error.to_string();
+                        }
+                        continue;
+                    }
+                    if matches!(action, Shortcut::Unbound)
+                        && let Some(window) = app.plug.window_mapping(&app.settings, key)
+                    {
+                        if let Err(error) = panes.window_action(window, area, api, config).await {
+                            panes.active().notice = error.to_string();
+                        }
+                        continue;
+                    }
                     // Keep plugin buffers focused until a pane or tmux chord.
                     if app.plug.buffer_open()
+                        && !app.plug.at_dashboard()
                         && !matches!(action, Shortcut::Toggle | Shortcut::Pane(_))
+                    {
+                        if matches!(action, Shortcut::Prefix) {
+                            app.plug.cancel_movement();
+                        }
+                        continue;
+                    }
+                    // A Lua dashboard has its own bindings and selection.
+                    // Never route a digit, archive or rename to a hidden row.
+                    if !app.plug.uses_rows()
+                        && matches!(action, Shortcut::Sessions | Shortcut::SelectIndex(_))
                     {
                         continue;
                     }
@@ -2754,12 +3132,17 @@ pub async fn run_view(
                         plugins.leave_panel(app);
                     }
                     if matches!(action, Shortcut::Unbound)
-                        && plugins.mapped(app, &mut reader_prefix, key)
+                        && plugins
+                            .mapped(app, api, config, &mut reader_prefix, key)
+                            .await
                     {
                         continue;
                     }
+                    if matches!(action, Shortcut::Prefix) {
+                        app.plug.cancel_movement();
+                    }
                     let Some(action) = reader_prefix.resolve(app, api, config, action).await else {
-                        if let Err(e) = app.key(api, config, key, h).await {
+                        if let Err(e) = app.key(api, config, &plugins, key, h).await {
                             app.notice = e.to_string();
                         }
                         continue;
@@ -2778,6 +3161,7 @@ pub async fn run_view(
                         }
                         Shortcut::Pane(key) => panes.command(key, area),
                         Shortcut::Toggle => {
+                            app.plug.cancel_movement();
                             if standalone && last_tmux.is_none() {
                                 match Origin::current() {
                                     Ok(origin) => last_tmux = Some(origin),
@@ -2785,12 +3169,19 @@ pub async fn run_view(
                                 }
                             }
                             if let Some(origin) = handoff.as_deref_mut().or(last_tmux.as_mut()) {
+                                app.end_reader_access();
+                                plugins.end_draft_access(app);
+                                app.drafts.retry();
+                                if app.drafts.dirty() {
+                                    app.notice = "Draft not saved · :Drafts to retry".into();
+                                    continue;
+                                }
                                 drop(terminal);
-                                match origin.visit_tmux() {
+                                let returned = match origin.visit_tmux() {
                                     Ok(None) => break Exit::Detached,
                                     Ok(Some(next_origin)) => {
                                         *origin = next_origin;
-                                        for pane in &mut panes.items {
+                                        for pane in tabs.all().flat_map(|panes| &mut panes.items) {
                                             let app = &mut pane.app;
                                             app.has_tmux_target = true;
                                             app.settings = origin.settings.clone();
@@ -2802,10 +3193,18 @@ pub async fn run_view(
                                             }
                                         }
                                         theme = terminal::theme(&origin.settings);
+                                        true
                                     }
-                                    Err(e) => app.notice = e.to_string(),
-                                }
+                                    Err(e) => {
+                                        app.notice = e.to_string();
+                                        false
+                                    }
+                                };
                                 terminal = Terminal::open()?;
+                                if returned && plugins.has_attachment() {
+                                    plugins.returned(&mut tabs, api, config).await;
+                                    first_frame = true;
+                                }
                                 next = Instant::now();
                             }
                         }
@@ -2852,27 +3251,50 @@ pub async fn run_view(
                     }
                     continue;
                 }
-                match plugins.key(&mut panes, api, config, key).await {
+                match plugins.key(&mut tabs, api, config, area, key).await {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(e) => {
-                        panes.active().notice = format!("{e:#}");
+                        tabs.panes().active().notice = format!("{e:#}");
                         continue;
                     }
                 }
-                let app = panes.active();
+                let app = tabs.panes().active();
+                let mut edited = String::new();
+                if prompt_editor::shortcut(key) {
+                    plugins.end_draft_access(app);
+                    if let Screen::Thread(reader) = &mut app.screen
+                        && reader.view.draft.is_none()
+                        && matches!(reader.pilot_panel, PilotPanel::Closed)
+                        && reader.command_output.is_none()
+                        && !app.help
+                        && let Err(error) = reader.check_decision()
+                    {
+                        app.notice = error.to_string();
+                        continue;
+                    }
+                }
                 if prompt_editor::shortcut(key)
-                    && let Some(prompt) = app.external_prompt()
+                    && let Some(prompt) = app.external_prompt(&mut edited)
                 {
                     drop(terminal);
                     let result = prompt.edit(handoff.as_deref());
                     terminal = Terminal::open()?;
+                    if result.is_ok() {
+                        app.replace_prompt(edited);
+                    }
                     app.notice = result.err().map_or_else(String::new, |e| format!("{e:#}"));
                     next = Instant::now();
                     continue;
                 }
-                match app.key(api, config, key, h).await {
-                    Ok(true) if app.can_quit => break Exit::Close,
+                match app.key(api, config, &plugins, key, h).await {
+                    Ok(true) if app.can_quit => {
+                        app.drafts.retry();
+                        if !app.drafts.dirty() {
+                            break Exit::Close;
+                        }
+                        app.notice = "Draft not saved · :Drafts to retry".into();
+                    }
                     Ok(_) => {}
                     Err(e) => app.notice = format!("{e:#}"),
                 }
@@ -2883,7 +3305,7 @@ pub async fn run_view(
     // Only a finished dashboard supplies a default for the next client. A live
     // tmux handoff keeps all panes in memory, and direct readers are independent.
     if dashboard {
-        let _ = panes.active().save_last_session(config);
+        let _ = tabs.panes().active().save_last_session(config);
     }
     Ok(exit)
 }

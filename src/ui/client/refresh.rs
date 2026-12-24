@@ -1,10 +1,10 @@
 //! Fetch periodic data off the terminal loop. Only the pane owns the editor,
 //! selection and scroll state, including edits made while a fetch is pending.
 use super::{
-    Api, Config, Conversation, Dashboard, HostInfo, HostPanel, Panel, Projects, ReaderUpdate,
+    Api, ClientWindow, Config, Conversation, HostInfo, HostPanel, Panel, Projects, ReaderUpdate,
     Screen, Session, ThreadSummary, address, api, session_key, session_panel,
 };
-use crate::ui::pairs::Picker;
+use crate::{plugins::runtime::Summary, ui::pairs::Picker};
 use anyhow::Result;
 use std::{
     collections::{BTreeMap, HashSet},
@@ -13,22 +13,38 @@ use std::{
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod dashboard;
+
+#[derive(Clone)]
 pub(super) struct List {
     pub hosts: Vec<HostInfo>,
     pub records: BTreeMap<String, Session>,
     pub rows: Vec<ThreadSummary>,
     pub local: Vec<Session>,
+    public_thread_names: BTreeMap<String, String>,
 }
 
 impl List {
     pub async fn load(api: &Api<'_>) -> Result<Self> {
-        let panels: Vec<HostPanel> =
-            api::json(api.get("/hosts").query(&[("summary_only", true)])).await?;
+        let panels: Vec<HostPanel> = api::json(
+            api.get("/hosts")
+                .query(&[("summary_only", true), ("plugin_names", true)]),
+        )
+        .await?;
         let local = api::json(api.get("/sessions")).await?;
+        Ok(Self::from_panels(panels, local))
+    }
+
+    fn from_panels(panels: Vec<HostPanel>, local: Vec<Session>) -> Self {
         let mut hosts = Vec::new();
         let mut records = BTreeMap::new();
         let mut rows = Vec::new();
+        let mut public_thread_names = BTreeMap::new();
         for mut panel in panels {
+            public_thread_names.extend(panel.public_thread_names.into_iter().filter(|(key, _)| {
+                key.split_once('/')
+                    .is_some_and(|(host, _)| host == panel.info.host)
+            }));
             hosts.push(panel.info);
             records.extend(panel.sessions.into_iter().map(|s| (s.key(), s)));
             panel.threads.sort_by(|a, b| {
@@ -41,12 +57,34 @@ impl List {
                 row.session_name.clone_from(&session.session_name);
             }
         }
-        Ok(Self {
+        Self {
             hosts,
             records,
             rows,
             local,
-        })
+            public_thread_names,
+        }
+    }
+
+    pub fn plugin_summaries(&self, projects: &Projects, workspace: Option<&str>) -> Vec<Summary> {
+        let mut rows: Vec<_> = self
+            .visible(projects, workspace)
+            .map(|(row, online, workspace)| {
+                let name = self.public_thread_names.get(&address(row));
+                super::plug::summary(row, online, workspace, name)
+            })
+            .collect();
+        Self::public_order(&mut rows);
+        rows
+    }
+
+    // The operator's order can reveal private text even after replacing the titles.
+    fn public_order(rows: &mut [Summary]) {
+        for host in rows.chunk_by_mut(|a, b| a.execution_host == b.execution_host) {
+            host.sort_unstable_by(|a, b| {
+                (&a.thread_name, &a.thread_id).cmp(&(&b.thread_name, &b.thread_id))
+            });
+        }
     }
 
     /// Active threads across the pane's workspace, before narrowing to one session.
@@ -142,18 +180,26 @@ impl Drop for Pending {
     }
 }
 
-impl Dashboard {
+impl ClientWindow {
     fn refresh_target(&self) -> Option<Target> {
+        // A disconnected reader underneath a live view must not prevent
+        // the pane from learning which threads are still online.
+        if self.plug.live_regions() {
+            return Some(Target::List);
+        }
         match &self.screen {
-            Screen::List
+            Screen::Home
             | Screen::New {
                 picker: Some(_), ..
             } => Some(Target::List),
+            Screen::New { .. } if self.plug.composer_counts() => Some(Target::List),
             Screen::Thread(reader) => Some(Target::Thread {
                 key: reader.key.clone(),
                 with_list: self.plug.needs_list(),
                 revision: reader.data.revision,
             }),
+            // A reviewed picker must never silently select a replacement peer.
+            Screen::Pairs(_) if self.dashboard_review.is_some() => None,
             Screen::Pairs(picker) => Some(Target::Pairs(picker.source.clone())),
             _ => None,
         }
@@ -197,7 +243,10 @@ impl Dashboard {
                     .and_then(|result| self.apply_snapshot(config, pending.started, result?));
                 self.connection_error = match result {
                     Ok(()) => String::new(),
-                    Err(error) => format!("Disconnected · {error}"),
+                    Err(error) => {
+                        self.clear_dashboard_data();
+                        format!("Disconnected · {error}")
+                    }
                 };
             }
         }
@@ -208,5 +257,86 @@ impl Dashboard {
                 target,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn lua_home_refreshes_its_workspace_without_a_native_list() {
+        let config: Config = serde_json::from_value(json!({
+            "thread":"local/main","listen":"127.0.0.1:1234","control_token":"fixture"
+        }))
+        .unwrap();
+        let mut app = ClientWindow::new(&config, Default::default(), None, None, false);
+        app.plug
+            .set_registry(std::rc::Rc::new(crate::plugins::runtime::Registry {
+                generation: 1,
+                dashboard: Some(Ok(crate::plugins::config::Dashboard {
+                    plugin: "board.lua".into(),
+                    view: "home".into(),
+                })),
+                ..Default::default()
+            }));
+        assert!(app.list.is_none());
+        for id in ["first", "second"] {
+            let panels = serde_json::from_value(json!([
+                {"host":"local","online":true,"threads":[{
+                    "execution_host":"local","thread_id":id,"thread_name":"private",
+                    "session_host":"local","session_id":"s","session_name":"S","status":"parked"
+                }]}
+            ]))
+            .unwrap();
+            app.apply_list(&config, app.list_mode, List::from_panels(panels, vec![]))
+                .unwrap();
+            assert!(
+                app.list.is_none(),
+                "a hidden native list received a snapshot"
+            );
+            assert!(app.focused_thread().is_none());
+            assert!(app.sibling(&config).list.is_none());
+        }
+    }
+
+    #[test]
+    fn plugin_titles_match_only_the_current_name_on_the_publishing_host() {
+        let row = |host: &str, id: &str, name: &str| {
+            json!({
+                "execution_host": host, "thread_id": id, "thread_name": name,
+                "session_host": "local", "session_id": "s", "session_name": "S",
+                "status": "parked"
+            })
+        };
+        let panels = serde_json::from_value(json!([
+            {"host": "local", "online": true, "threads": [
+                row("local", "same", "Public"),
+                row("local", "stale", "A private title")
+            ], "public_thread_names": {
+                "local/same": "Public", "local/stale": "Previous", "remote/same": "Private"
+            }},
+            {"host": "remote", "online": false, "threads": [
+                row("remote", "same", "Private"),
+                row("remote", "aaa", "ZZZ")
+            ]}
+        ]))
+        .unwrap();
+        let list = List::from_panels(panels, vec![]);
+        assert_eq!(list.rows[0].thread_name, "A private title");
+        let rows = list.plugin_summaries(&Projects::default(), None);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.address(), r.thread_name.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("local/same".into(), "Public"),
+                ("local/stale".into(), "Thread stale"),
+                ("remote/aaa".into(), "Thread aaa"),
+                ("remote/same".into(), "Thread same"),
+            ]
+        );
+        assert!(!rows[3].online);
     }
 }

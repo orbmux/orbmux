@@ -56,7 +56,7 @@ fn regular(path: &Path) -> Result<Option<File>> {
     }
 }
 
-fn bounded(file: File, limit: u64) -> Result<Vec<u8>> {
+pub(super) fn bounded(file: File, limit: u64) -> Result<Vec<u8>> {
     ensure!(file.metadata()?.len() <= limit, "plugin file too large");
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;

@@ -1,5 +1,5 @@
 use crate::{config::Config, model::Control, provider::RequestReply, server, sessions::archive};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
 use serde::de::DeserializeOwned;
 use std::borrow::Cow;
@@ -64,11 +64,30 @@ impl<'a> Api<'a> {
     }
 }
 
+/// An explicit rejection can be corrected. A gateway or transport failure
+/// can also mean the operation succeeded and only its response was lost.
+#[derive(Debug)]
+pub struct Rejected(String);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Rejected {}
+
 pub async fn body(request: RequestBuilder) -> Result<String> {
     let response = request.send().await?;
     let status = response.status();
     let body = response.text().await?;
-    ensure!(status.is_success(), "orb returned {status}: {body}");
+    if !status.is_success() {
+        let message = format!("orb returned {status}: {body}");
+        if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT {
+            return Err(Rejected(message).into());
+        }
+        anyhow::bail!(message);
+    }
     Ok(body)
 }
 

@@ -1,7 +1,10 @@
+pub(crate) mod excerpts;
+mod public_protocol;
+
 use crate::{
     a2a::{pairs, status_remote, test_requests, transport},
     catalog::{ParkDraft, Session, SessionName},
-    config::Config,
+    config::{Config, address_parts},
     hosts::{self, Placement},
     model::{Control, State as ThreadState, ThreadSummary},
     provider::{Decision, OperatorReply, RequestReply, commands},
@@ -17,6 +20,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use reqwest::Client;
@@ -428,17 +432,38 @@ async fn create_session(
     Ok(Json(session))
 }
 
+pub(crate) const RENAME_SESSION_PATH: &str = "/sessions/rename";
+
 async fn rename_session(
     State(host): State<Arc<Runtime>>,
     headers: HeaderMap,
     Json(rename): Json<SessionName>,
-) -> std::result::Result<StatusCode, HttpError> {
-    authenticate(&headers, &host.config.control_token)?;
-    host.lock()
-        .store
-        .edit(|catalog| catalog.rename_session(&rename.session, &rename.name))
-        .map_err(http_error)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Response, HttpError> {
+    hosts::operator(&host.config, &headers)?;
+    let (owner, _) = address_parts(&rename.session).map_err(http_error)?;
+    // Standalone catalogs have always allowed arbitrary host/id labels.
+    // In a tree, an execution-local reference must never shadow the owner.
+    let standalone = host.config.parent.is_none() && host.config.children.is_empty();
+    let session = if owner != host.config.host() && !standalone {
+        host.forward_rename(owner, &rename).await?
+    } else {
+        if !standalone && host.lock().store.data.session(&rename.session).is_err() {
+            host.host_panels(hosts::DISCOVERY_TIME).await?;
+        }
+        host.lock()
+            .store
+            .edit(|catalog| {
+                catalog.rename_session(&rename.session, &rename.name)?;
+                catalog.session(&rename.session).cloned()
+            })
+            .map_err(http_error)?
+    };
+    // Only the forwarding hop needs the committed record for its cache.
+    Ok(if hosts::from_parent(&headers) {
+        Json(session).into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    })
 }
 
 pub async fn serve(config: Config) -> Result<()> {
@@ -455,6 +480,7 @@ pub async fn serve(config: Config) -> Result<()> {
     );
     let app = Router::new()
         .route("/status", get(status))
+        .route(excerpts::PATH, get(excerpts::read))
         .route(commands::PATH, get(commands).post(invoke_command))
         .route("/control", post(control))
         .route("/control/respond", post(respond))
@@ -482,22 +508,26 @@ pub async fn serve(config: Config) -> Result<()> {
         .route("/hosts", get(hosts::panels))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/lookup", get(lookup_session))
-        .route("/sessions/rename", post(rename_session))
+        .route(RENAME_SESSION_PATH, post(rename_session))
         .route(archive::PATH, post(archive::apply))
         .route("/sessions/delete", post(delete::endpoint))
         .route(delete::PATH, post(delete::endpoint))
         .route(delete::STEP_PATH, post(delete::members))
         .merge(transport::routes())
+        .nest("/api/v1", public_protocol::routes(host.clone()))
         .nest(
             "/plugins/review/v1",
             crate::plugins::review::routes(host.clone()),
         )
         .layer(DefaultBodyLimit::max(hosts::BODY_LIMIT))
         .with_state(host.clone());
+    let run_queue = host.config.mesh.is_some() || !host.lock().store.data.offline_queue.is_empty();
     tokio::select! {
         served = axum::serve(listener, app).into_future() => served?,
         result = host.clone().run_turns() => result?,
         () = host.poll_hosts(), if !host.config.children.is_empty() => anyhow::bail!("host discovery stopped"),
+        () = public_protocol::queue_worker(host.clone()), if run_queue => anyhow::bail!("queue worker stopped"),
+        () = crate::mesh::poll(&host), if host.config.mesh.as_ref().is_some_and(|m| !m.links.is_empty()) => anyhow::bail!("mesh discovery stopped"),
         () = host.deliver(client) => anyhow::bail!("peer delivery stopped"),
         () = async {
             if let Some(peer) = &host.config.peer {

@@ -1,7 +1,89 @@
 use super::thread::Entry;
-use crate::model::lifecycle::{Submission, failure_message};
+use crate::model::lifecycle::{PendingRequest, RequestKind, Submission, failure_message};
 use crate::model::{Event, Input, Source, State, lifecycle::TurnOutcome};
+use crate::server::excerpts::verified_turns;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+mod tests;
+
+/// One handle per host entry. Only the verified text can cross the reader
+/// grant boundary. A private entry stays entirely outside the plugin model.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Handle {
+    pub id: String,
+    pub kind: &'static str,
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct VerifiedInput {
+    prompt: Option<String>,
+    allow_results: bool,
+}
+
+#[derive(Default)]
+struct Transcript {
+    entries: Vec<Entry>,
+    handles: Vec<Handle>,
+    scope: Sha256,
+    counts: HashMap<&'static str, usize>,
+}
+
+impl Transcript {
+    fn begin(&mut self, thread: &str, turn: &str) {
+        self.scope = Sha256::new();
+        for field in [thread, turn] {
+            self.scope.update((field.len() as u64).to_be_bytes());
+            self.scope.update(field);
+        }
+        self.counts.clear();
+    }
+
+    fn push(&mut self, kind: &'static str, entry: Entry, text: Option<String>) {
+        // Per-kind ordinals survive unrelated activity, coalesced deltas and
+        // changing text. Never recycle a retracted question prefix's identity.
+        let mut key = self.scope.clone().chain_update(kind);
+        if let Entry::Result { id, .. } = &entry {
+            key.update(id.as_bytes());
+        } else {
+            let count = self.counts.entry(kind).or_default();
+            key.update((*count as u64).to_be_bytes());
+            *count += 1;
+        }
+        self.handles.push(Handle {
+            id: format!("{:x}", key.finalize()),
+            kind,
+            text,
+        });
+        self.entries.push(entry);
+    }
+
+    fn render(&mut self, kind: &'static str, entry: Entry) {
+        self.push(kind, entry, None);
+    }
+
+    fn request(&mut self, request: &PendingRequest) {
+        let kind = match request.kind {
+            RequestKind::Question => "question",
+            RequestKind::Approval => "approval",
+        };
+        self.render(kind, Entry::Request(request.clone()));
+    }
+
+    fn result(&mut self, submission: &Submission, verified: bool) {
+        self.push(
+            "result",
+            Entry::Result {
+                id: submission.id,
+                text: submission.text.clone(),
+                findings: submission.findings.clone(),
+            },
+            verified.then(|| submission.text.clone()),
+        );
+    }
+}
 
 fn peer_entry(state: &State, input: &Input, queued: bool) -> Entry {
     let source = input.from.as_ref().or(state.peer.as_ref());
@@ -40,10 +122,27 @@ fn delivery(event: &Event, undelivered: &HashSet<&str>) -> Entry {
 
 /// Use the ordered event log for streaming text and activity, and the durable
 /// turn records for submitted versions, original request IDs and older replies.
-pub fn transcript(mut state: State) -> Vec<Entry> {
-    let mut events: HashMap<String, Vec<Event>> = HashMap::new();
+pub fn reader(mut state: State) -> (Vec<Entry>, Vec<Handle>) {
+    // Verify against the original, ordered history before consuming it. Use
+    // exactly the public conversation's slices, never the rendered strings.
+    // Keep permission on the verified record even in malformed snapshots
+    // that reuse a turn ID.
+    let mut inputs = vec![VerifiedInput::default(); state.turns.len()];
+    let mut replies = HashMap::new();
+    for verified in verified_turns(&state) {
+        inputs[verified.index] = VerifiedInput {
+            prompt: verified.user.map(str::to_owned),
+            allow_results: true,
+        };
+        for (index, text) in verified.reply_runs() {
+            if !verified.is_submission(text) {
+                replies.insert(index, text.to_owned());
+            }
+        }
+    }
+    let mut events: HashMap<String, Vec<(usize, Event)>> = HashMap::new();
     let undelivered = state.outbox.iter().map(|m| m.id.as_str()).collect();
-    let inputs: HashSet<_> = state
+    let message_ids: HashSet<_> = state
         .inbox
         .iter()
         .chain(state.turns.iter().filter_map(|t| t.input.as_ref()))
@@ -52,17 +151,17 @@ pub fn transcript(mut state: State) -> Vec<Entry> {
     let mut unbound = Vec::new();
     let mut legacy_inputs = Vec::new();
     // Consume the snapshot so large tool outputs move into the reader intact.
-    for mut event in std::mem::take(&mut state.history) {
+    for (index, mut event) in std::mem::take(&mut state.history).into_iter().enumerate() {
         if event.kind == "peer_received"
             && event
                 .peer
                 .as_ref()
-                .is_some_and(|p| inputs.contains(p.id.as_str()))
+                .is_some_and(|p| message_ids.contains(p.id.as_str()))
         {
             continue;
         }
         if let Some(id) = event.turn_id.take() {
-            events.entry(id).or_default().push(event);
+            events.entry(id).or_default().push((index, event));
         } else if event.kind == "peer_received" && event.peer.is_some() {
             unbound.push(delivery(&event, &undelivered));
         } else if matches!(
@@ -73,40 +172,50 @@ pub fn transcript(mut state: State) -> Vec<Entry> {
         }
     }
     let mut legacy_inputs = legacy_inputs.into_iter();
-    let mut entries = Vec::new();
-    for turn in &state.turns {
+    let mut transcript = Transcript::default();
+    for (turn, verified) in state.turns.iter().zip(inputs) {
+        transcript.begin(&state.thread, &turn.id);
         let turn_events = events.remove(&turn.id).unwrap_or_default();
         if let Some(input) = &turn.input {
-            entries.push(match input.source {
-                Source::User => Entry::User(input.text.clone()),
-                Source::Peer => peer_entry(&state, input, false),
+            match input.source {
+                Source::User => {
+                    transcript.push("user", Entry::User(input.text.clone()), verified.prompt)
+                }
+                Source::Peer => transcript.render("peer", peer_entry(&state, input, false)),
                 Source::Autopilot => {
                     let goal = turn_events
                         .iter()
-                        .find(|e| e.kind == "scheduled_turn")
-                        .map_or(&input.text, |e| &e.text);
-                    Entry::Labeled("Autopilot · scheduled turn".into(), goal.clone())
+                        .find(|(_, e)| e.kind == "scheduled_turn")
+                        .map_or(&input.text, |(_, e)| &e.text);
+                    transcript.render(
+                        "notice",
+                        Entry::Labeled("Autopilot · scheduled turn".into(), goal.clone()),
+                    );
                 }
-            });
+            }
         } else if let Some(input) = legacy_inputs.next() {
-            entries.push(match input.kind.as_str() {
-                "peer_turn" => Entry::Labeled("Peer".into(), input.text),
-                "scheduled_turn" => Entry::Labeled("Autopilot".into(), input.text),
-                _ => Entry::User(input.text),
-            });
+            match input.kind.as_str() {
+                "peer_turn" => transcript.render("peer", Entry::Labeled("Peer".into(), input.text)),
+                "scheduled_turn" => {
+                    transcript.render("notice", Entry::Labeled("Autopilot".into(), input.text))
+                }
+                _ => transcript.render("user", Entry::User(input.text)),
+            }
         }
         let mut requests = turn.requests();
         let mut last_request = None;
         let mut submissions = turn.submissions.iter();
         let mut streamed = false;
-        for event in turn_events {
+        for (index, event) in turn_events {
             match event.kind.as_str() {
-                "peer_sent" | "peer_received" => entries.push(delivery(&event, &undelivered)),
+                "peer_sent" | "peer_received" => {
+                    transcript.render("peer", delivery(&event, &undelivered))
+                }
                 "no_progress" | "turn_limit" | "waiting_for_peer" => {
-                    entries.push(Entry::Labeled("Autopilot".into(), event.text));
+                    transcript.render("notice", Entry::Labeled("Autopilot".into(), event.text));
                 }
                 "agent_delta" => {
-                    if streamed && let Some(Entry::Agent(text)) = entries.last_mut() {
+                    if streamed && let Some(Entry::Agent(text)) = transcript.entries.last_mut() {
                         text.push_str(&event.text);
                     } else {
                         // Codex separates text items in the flat turn reply. An intervening
@@ -115,16 +224,19 @@ pub fn transcript(mut state: State) -> Vec<Entry> {
                         if streamed && text.starts_with("\n\n") {
                             text.drain(..2);
                         }
-                        entries.push(Entry::Agent(text));
+                        transcript.push("assistant", Entry::Agent(text), replies.remove(&index));
                     }
                     streamed = true;
                 }
-                "activity" => entries.push(Entry::Tool {
-                    summary: event.text,
-                    output: String::new(),
-                }),
+                "activity" => transcript.render(
+                    "tool",
+                    Entry::Tool {
+                        summary: event.text,
+                        output: String::new(),
+                    },
+                ),
                 "command_detail" => {
-                    if let Some(Entry::Tool { output, .. }) = entries.last_mut() {
+                    if let Some(Entry::Tool { output, .. }) = transcript.entries.last_mut() {
                         *output = event.text;
                     }
                 }
@@ -136,17 +248,18 @@ pub fn transcript(mut state: State) -> Vec<Entry> {
                             streamed = true;
                             if let Some(prefix) = request.text.strip_suffix(&event.text)
                                 && !prefix.is_empty()
-                                && let Some(Entry::Agent(text)) = entries.last_mut()
+                                && let Some(Entry::Agent(text)) = transcript.entries.last_mut()
                                 && let Some(before) = text.strip_suffix(prefix)
                             {
                                 text.truncate(before.trim_end_matches('\n').len());
                                 if text.is_empty() {
-                                    entries.pop();
+                                    transcript.entries.pop();
+                                    transcript.handles.pop();
                                 }
                             }
                         }
                         last_request = Some(&request.id);
-                        entries.push(Entry::Request(request.clone()));
+                        transcript.request(request);
                     }
                 }
                 "question_answered" | "permission_allowed" | "permission_declined" => {
@@ -154,18 +267,21 @@ pub fn transcript(mut state: State) -> Vec<Entry> {
                         && Some(id) != last_request
                         && let Some(request) = turn.requests().find(|r| &r.id == id)
                     {
-                        entries.push(Entry::Labeled("In reply to".into(), request.text.clone()));
+                        transcript.render(
+                            "notice",
+                            Entry::Labeled("In reply to".into(), request.text.clone()),
+                        );
                     }
                     if event.kind == "question_answered" {
-                        entries.push(Entry::User(event.text));
+                        transcript.render("answer", Entry::User(event.text));
                     } else {
-                        entries.push(Entry::Notice(event.text));
+                        transcript.render("notice", Entry::Notice(event.text));
                     }
                 }
                 "result_submitted" => {
                     // Older stores have ordered versions but no event marking their position.
                     for submission in submissions.by_ref() {
-                        entries.push(result_entry(submission));
+                        transcript.result(submission, verified.allow_results);
                         if submission.id.to_string() == event.text {
                             break;
                         }
@@ -175,39 +291,44 @@ pub fn transcript(mut state: State) -> Vec<Entry> {
             }
         }
         if !streamed && !turn.reply.is_empty() {
-            entries.push(Entry::Agent(turn.reply.clone()));
+            transcript.render("assistant", Entry::Agent(turn.reply.clone()));
         }
-        entries.extend(requests.cloned().map(Entry::Request));
-        entries.extend(submissions.map(result_entry));
+        for request in requests {
+            transcript.request(request);
+        }
+        for submission in submissions {
+            transcript.result(submission, verified.allow_results);
+        }
         match &turn.outcome {
             Some(TurnOutcome::Failed { error }) => {
-                entries.push(Entry::Failed(failure_message(error)))
+                transcript.render("failed", Entry::Failed(failure_message(error)))
             }
-            Some(TurnOutcome::Interrupted { reason }) => entries.push(Entry::Interrupted(
-                match reason.as_deref() {
-                    Some("Stopped by user.") => "You interrupted this turn.",
-                    other => other.unwrap_or_default(),
-                }
-                .into(),
-            )),
+            Some(TurnOutcome::Interrupted { reason }) => transcript.render(
+                "interrupted",
+                Entry::Interrupted(
+                    match reason.as_deref() {
+                        Some("Stopped by user.") => "You interrupted this turn.",
+                        other => other.unwrap_or_default(),
+                    }
+                    .into(),
+                ),
+            ),
             _ => {}
         }
     }
-    entries.extend(unbound);
-    entries.extend(state.inbox.iter().map(|input| match input.source {
-        Source::Peer => peer_entry(&state, input, true),
-        _ => Entry::Labeled("Queued".into(), input.text.clone()),
-    }));
+    transcript.begin(&state.thread, "");
+    for entry in unbound {
+        transcript.render("peer", entry);
+    }
+    for input in &state.inbox {
+        let entry = match input.source {
+            Source::Peer => peer_entry(&state, input, true),
+            _ => Entry::Labeled("Queued".into(), input.text.clone()),
+        };
+        transcript.render("private", entry);
+    }
     if let Some(draft) = state.draft {
-        entries.push(Entry::Draft(draft));
+        transcript.render("private", Entry::Draft(draft));
     }
-    entries
-}
-
-fn result_entry(submission: &Submission) -> Entry {
-    Entry::Result {
-        id: submission.id,
-        text: submission.text.clone(),
-        findings: submission.findings.clone(),
-    }
+    (transcript.entries, transcript.handles)
 }

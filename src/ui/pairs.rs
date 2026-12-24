@@ -57,6 +57,20 @@ impl Picker {
         Ok(())
     }
 
+    pub fn restrict(&mut self, peers: &[crate::plugins::runtime::Summary]) {
+        self.choices
+            .retain(|(key, _)| peers.iter().any(|t| t.address() == *key));
+        self.selected = self
+            .choices
+            .first()
+            .map(|(key, _)| key.clone())
+            .unwrap_or_default();
+    }
+
+    pub fn selected(&self) -> &str {
+        &self.selected
+    }
+
     fn index(&self) -> Option<usize> {
         self.choices
             .iter()

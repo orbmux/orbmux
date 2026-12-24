@@ -343,6 +343,7 @@ async fn picker(api: &Api<'_>, config: &Config, local: &Path, viewer: &Viewer) -
                     host: Some(host.clone()),
                     empty_thread_id: Some(id),
                     request_id: None,
+                    public_name: true,
                 })
                 .json(&draft),
         )

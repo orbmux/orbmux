@@ -279,7 +279,7 @@ mod tests {
         };
         picker.rows[39].label = "Selected".into();
         picker.rows[39].preview = vec!["Details".into()];
-        let mut panel = Panel::new(1, "Threads".into(), Some(picker));
+        let mut panel = Panel::new(1, "fixture.lua".into(), "Threads".into(), Some(picker));
         panel.selected = 39;
         panel.pending = false;
         for (w, h) in [(1, 1), (3, 5), (24, 8), (40, 16), (80, 24), (100, 32)] {

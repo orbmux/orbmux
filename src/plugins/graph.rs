@@ -1,10 +1,11 @@
 //! Merge repeated declarations, then visit dependencies before each owner.
 use super::config::Declarations;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
+    Bundled,
     Git(String),
     Local(PathBuf),
     Personal(PathBuf),
@@ -25,6 +26,7 @@ pub struct Node {
     pub origin: PathBuf,
     pub enabled: bool,
     pub pin: bool,
+    pub dev: bool,
     pub dependencies: Vec<String>,
     pub cmd: Vec<String>,
     pub keys: Vec<Key>,
@@ -46,6 +48,7 @@ impl Node {
             requested: "HEAD".into(),
             enabled: true,
             pin: false,
+            dev: false,
             dependencies: vec![],
             cmd: vec![],
             keys: vec![],
@@ -91,11 +94,33 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub groups: Vec<Vec<String>>,
     pub diagnostics: Vec<String>,
+    local_roots: HashMap<String, PathBuf>,
 }
 
 impl Graph {
     pub fn get(&self, name: &str) -> Option<&Node> {
         self.nodes.iter().find(|node| node.name == name)
+    }
+
+    /// A named reload follows consumers, never siblings using a common library.
+    /// Seed aliases from the active configuration so a retargeted symlink
+    /// cannot change which owners the client considers affected.
+    pub fn affected_by(&self, name: &str) -> BTreeSet<String> {
+        let mut affected = BTreeSet::from([name.to_owned()]);
+        if let Some(root) = self.local_roots.get(name) {
+            for (alias, path) in &self.local_roots {
+                if path == root {
+                    affected.insert(alias.clone());
+                }
+            }
+        }
+        // resolve() visits dependencies before consumers.
+        for node in &self.nodes {
+            if node.dependencies.iter().any(|d| affected.contains(d)) {
+                affected.insert(node.name.clone());
+            }
+        }
+        affected
     }
 }
 
@@ -151,6 +176,13 @@ pub fn resolve(input: &Declarations) -> Graph {
     };
     for name in roots {
         visit(&name, &mut pending, &mut vec![], &mut graph);
+    }
+    for node in &graph.nodes {
+        if let Source::Local(path) = &node.source
+            && let Some(Some(root)) = input.local_paths.get(path)
+        {
+            graph.local_roots.insert(node.name.clone(), root.clone());
+        }
     }
     graph.groups = groups(&graph.nodes);
     graph

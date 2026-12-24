@@ -2,17 +2,21 @@
 //! installation, approvals or connection to an orb.
 use super::{
     CallbackErrors, Callbacks, Navigation, Node, PickerRow, Plugin, Request, Source, Status,
-    StatusCounts, Summary, TeamMember, View, canvas, source::SourceRoot, store,
+    StatusCounts, Summary, TeamMember, View, canvas, dashboard, regions, source::SourceRoot, store,
 };
-use crate::{config::valid_id, ui::layout};
+use crate::{config::valid_id, server::excerpts::tail, ui::layout};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, sync::Arc};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
     Command(String),
     Key(String),
     Statusline,
+    Dashboard(String),
+    Reader(String),
+    Composer(String),
 }
 
 // Serde also accepts positional arrays for structs. Require named fields
@@ -29,6 +33,12 @@ struct Object<T> {
 struct Fixture {
     #[serde(default, deserialize_with = "threads")]
     threads: Vec<Summary>,
+    dashboard: Option<dashboard::Snapshot>,
+    dashboard_key: Option<char>,
+    #[serde(default)]
+    previews: bool,
+    #[serde(default)]
+    events: Vec<super::connections::FixtureEvent>,
     query: Option<String>,
     width: Option<u16>,
     height: Option<u16>,
@@ -44,9 +54,63 @@ fn threads<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Summary>, D
 impl Fixture {
     fn read(path: &Path) -> Result<Self> {
         let bytes = store::read_bounded(path, 1024 * 1024)?;
-        let mut fixture = serde_json::from_slice::<Object<Self>>(&bytes)?.fields;
+        Self::parse(&bytes)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut fixture = serde_json::from_slice::<Object<Self>>(bytes)?.fields;
+        if let Some(data) = &mut fixture.dashboard {
+            if fixture.threads.is_empty() {
+                fixture.threads.clone_from(&data.threads);
+            } else if data.threads.is_empty() {
+                data.threads.clone_from(&fixture.threads);
+            }
+            Self::check_dashboard(data)?;
+        }
+        Self::check_threads(&mut fixture.threads, fixture.previews, &mut HashSet::new())?;
+        Ok(fixture)
+    }
+
+    fn check_dashboard(data: &mut dashboard::Snapshot) -> Result<()> {
+        let mut hosts = HashSet::new();
+        for row in &data.hosts {
+            ensure!(
+                valid_id(&row.host) && hosts.insert(&row.host),
+                "invalid or duplicate host"
+            );
+        }
+        let mut workspaces = HashSet::new();
+        for row in &data.workspaces {
+            ensure!(
+                !row.name.contains(char::is_control) && workspaces.insert(&row.name),
+                "invalid or duplicate workspace"
+            );
+        }
+        let mut sessions = HashSet::new();
+        for (archived, rows) in [
+            (false, &mut data.sessions),
+            (true, &mut data.archived_sessions),
+        ] {
+            for row in rows {
+                ensure!(
+                    valid_id(&row.session_host) && valid_id(&row.session_id),
+                    "invalid session address"
+                );
+                ensure!(sessions.insert(row.address()), "duplicate session address");
+                row.archived = archived;
+            }
+        }
         let mut seen = HashSet::new();
-        for (i, row) in fixture.threads.iter_mut().enumerate() {
+        Self::check_threads(&mut data.threads, false, &mut seen)?;
+        Self::check_threads(&mut data.archived_threads, false, &mut seen)
+    }
+
+    fn check_threads(
+        rows: &mut [Summary],
+        previews: bool,
+        seen: &mut HashSet<String>,
+    ) -> Result<()> {
+        for (i, row) in rows.iter_mut().enumerate() {
             ensure!(
                 valid_id(&row.execution_host),
                 "threads[{i}]: invalid execution_host"
@@ -82,14 +146,99 @@ impl Fixture {
             if row.session_name.is_empty() {
                 row.session_name.clone_from(&row.session_id);
             }
+            for excerpt in [&mut row.last_user_message, &mut row.last_agent_message] {
+                *excerpt = excerpt
+                    .as_deref()
+                    .filter(|_| previews && row.online)
+                    .and_then(tail);
+            }
         }
-        Ok(fixture)
+        Ok(())
     }
+}
+
+pub(super) struct Playground {
+    pub dashboard: dashboard::Snapshot,
+    pub query: Option<String>,
+    pub previews: bool,
+    pub events: Vec<super::connections::FixtureEvent>,
+}
+
+pub(super) fn playground(path: Option<&Path>) -> Result<Playground> {
+    let input = match path {
+        Some(path) => Fixture::read(path)
+            // A serde error can quote fixture contents in a terminal diagnostic.
+            .map_err(|_| anyhow::anyhow!("could not read or validate the playground fixture"))
+            .with_context(|| format!("fixture {}", path.display()))?,
+        None => Fixture::parse(br#"{
+          "threads": [
+            {"execution_host":"laptop","thread_id":"main","thread_name":"Build",
+             "session_name":"Build","status":"working","provider":"codex","workspace_name":"Studio"},
+            {"execution_host":"devbox","thread_id":"main","thread_name":"Release",
+             "session_name":"Release","status":"waiting_for_you","pending_request":"question",
+             "provider":"codex","workspace_name":"Studio"},
+            {"execution_host":"laptop","thread_id":"docs","thread_name":"Review notes",
+             "session_name":"Docs","status":"ready_for_review","provider":"pi","workspace_name":"Studio"}
+          ]
+        }"#)?,
+    };
+    Ok(Playground {
+        dashboard: input
+            .dashboard
+            .unwrap_or_else(|| synthetic_dashboard(input.threads)),
+        query: input.query,
+        previews: input.previews,
+        events: input.events,
+    })
+}
+
+fn synthetic_dashboard(threads: Vec<Summary>) -> dashboard::Snapshot {
+    // A threads-only fixture still has enough identity to navigate hosts
+    // and sessions. Preserve first appearance and the full session address.
+    let mut snapshot = dashboard::Snapshot {
+        threads,
+        ..Default::default()
+    };
+    let mut hosts = HashSet::new();
+    let mut sessions = HashSet::new();
+    let mut workspaces = HashSet::new();
+    for row in &snapshot.threads {
+        for host in [&row.execution_host, &row.session_host] {
+            if hosts.insert(host) {
+                snapshot.hosts.push(dashboard::Host {
+                    host: host.clone(),
+                    online: row.online,
+                });
+            }
+        }
+        if sessions.insert((&row.session_host, &row.session_id)) {
+            snapshot.sessions.push(dashboard::Session {
+                session_host: row.session_host.clone(),
+                session_id: row.session_id.clone(),
+                session_name: row.session_name.clone(),
+                workspace_name: row.workspace_name.clone(),
+                online: row.online,
+                archived: false,
+                deletion_pending: false,
+            });
+        }
+        if !row.workspace_name.is_empty() && workspaces.insert(&row.workspace_name) {
+            snapshot.workspaces.push(dashboard::Workspace {
+                name: row.workspace_name.clone(),
+            });
+        }
+    }
+    snapshot.workspace = snapshot.workspaces.first().map(|row| row.name.clone());
+    snapshot.selected_session = snapshot.sessions.first().map(dashboard::Session::address);
+    snapshot
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Report {
+    Reader,
+    Composer,
+    DashboardAction(dashboard::Request),
     Buffer {
         name: String,
         editable: bool,
@@ -97,6 +246,10 @@ enum Report {
         mappings: std::collections::BTreeMap<char, String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         canvas: Option<canvas::Canvas>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        regions: Option<regions::Layout>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        panels: Option<Box<dashboard::panels::Panels>>,
     },
     Statusline {
         text: String,
@@ -150,6 +303,19 @@ fn load(path: &Path) -> Result<Plugin> {
     Plugin::load(&node, vec![SourceRoot::local(root)], 1)
 }
 
+// The fixture has no asynchronous worker. Deliver the same pending
+// snapshots between its synthetic actions and before drawing a result.
+fn storage_updates(callbacks: &Callbacks<'_>, view: Option<uuid::Uuid>) -> Result<()> {
+    let result = super::storage::notify(
+        callbacks.plugin,
+        &view.into_iter().collect(),
+        false,
+        &callbacks.errors.messages,
+    );
+    ensure!(!result.failed, "Storage watch failed");
+    Ok(())
+}
+
 pub fn run(
     path: &Path,
     fixture: &Path,
@@ -157,20 +323,84 @@ pub fn run(
     query: Option<String>,
     width: Option<u16>,
 ) -> Result<impl Serialize> {
-    let input = Fixture::read(fixture).with_context(|| format!("fixture {}", fixture.display()))?;
+    let checking_layout = matches!(target, Target::Reader(_) | Target::Composer(_));
+    let input = Fixture::read(fixture)
+        .map_err(|error| {
+            if checking_layout {
+                // Serde diagnostics can quote arbitrary input fields.
+                anyhow::anyhow!("could not read or validate the layout fixture")
+            } else {
+                error
+            }
+        })
+        .with_context(|| format!("fixture {}", fixture.display()))?;
     let width = usize::from(width.or(input.width).unwrap_or(80));
     ensure!(width > 0, "pane width must be positive");
     let height = usize::from(input.height.unwrap_or(24));
     ensure!(height > 0, "pane height must be positive");
+    let home = matches!(target, Target::Dashboard(_));
+    ensure!(
+        home || input.dashboard_key.is_none(),
+        "dashboard_key requires --dashboard"
+    );
+    let snapshot = input
+        .dashboard
+        .or_else(|| {
+            home.then(|| dashboard::Snapshot {
+                threads: input.threads.clone(),
+                ..Default::default()
+            })
+        })
+        .map(Arc::new);
     let plugin = load(path).with_context(|| format!("loading {}", path.display()))?;
     let callbacks = Callbacks {
         plugin: &plugin,
         errors: &CallbackErrors::default(),
     };
     let threads = &input.threads;
-    let request = match target {
-        Target::Command(name) => callbacks.command(name.strip_prefix(':').unwrap_or(&name))?,
-        Target::Key(lhs) => callbacks.key(&lhs)?,
+    // Reader and composer checks use only synthetic metadata. Even an excerpt grant
+    // or an event callback could otherwise put fixture data into this VM.
+    if !checking_layout {
+        storage_updates(&callbacks, None)?;
+        if input.previews {
+            plugin.previews.grant();
+        }
+        super::connections::replay(&plugin, callbacks.errors, threads, input.events)?;
+        storage_updates(&callbacks, None)?;
+    }
+    let (request, action) = match target {
+        Target::Command(name) => {
+            callbacks.command(name.strip_prefix(':').unwrap_or(&name), snapshot.clone())?
+        }
+        Target::Key(lhs) => callbacks.key(&lhs, snapshot.clone())?,
+        Target::Dashboard(name) => (
+            Some(Request::Open(View::Buffer(Box::new(
+                callbacks.dashboard(&name)?,
+            )))),
+            None,
+        ),
+        Target::Composer(name) => {
+            ensure!(
+                plugin.registrations.composers.contains_key(&name),
+                "missing composer {name}"
+            );
+            callbacks
+                .composer_fixture(&name, width, height)
+                .map_err(|_| {
+                    anyhow::anyhow!("composer {name} failed or returned an invalid layout")
+                })?;
+            return Ok(Report::Composer);
+        }
+        Target::Reader(name) => {
+            ensure!(
+                plugin.registrations.readers.contains_key(&name),
+                "missing reader {name}"
+            );
+            callbacks.reader_check(&name).map_err(|_| {
+                anyhow::anyhow!("reader {name} failed or returned an invalid layout")
+            })?;
+            return Ok(Report::Reader);
+        }
         Target::Statusline => {
             let text = callbacks.statusline(StatusCounts::from_rows(threads), width)?;
             return Ok(Report::Statusline {
@@ -178,21 +408,60 @@ pub fn run(
             });
         }
     };
+    let view = match &request {
+        Some(Request::Open(View::Buffer(decl))) => decl.view_id,
+        _ => None,
+    };
+    storage_updates(&callbacks, view)?;
+    if let Some(action) = action {
+        return Ok(Report::DashboardAction(action));
+    }
     Ok(match request {
-        Some(Request::Open(View::Buffer(decl))) => Report::Buffer {
-            canvas: decl
-                .render
-                .as_ref()
-                .map(|callback| {
-                    let input = canvas::Input::new(width, height, StatusCounts::from_rows(threads));
-                    callbacks.render(callback, input)
-                })
-                .transpose()?,
-            mappings: decl.descriptions(),
-            name: decl.name,
-            editable: decl.editable,
-            text: decl.text,
-        },
+        Some(Request::Open(View::Buffer(decl))) => {
+            ensure!(
+                input.dashboard_key.is_none() || decl.regions.is_some(),
+                "dashboard_key requires regions"
+            );
+            let canvas = canvas::Input::new(width, height, StatusCounts::from_rows(threads));
+            let query = decl
+                .filter
+                .then(|| query.or(input.query).unwrap_or_default());
+            Report::Buffer {
+                canvas: decl
+                    .render
+                    .as_ref()
+                    .map(|callback| callbacks.render(callback, canvas))
+                    .transpose()?,
+                regions: if decl.regions.is_some() {
+                    let view = regions::Input {
+                        dashboard: if home { snapshot } else { None },
+                        width,
+                        height: canvas.height,
+                        initial: true,
+                        selected: None,
+                        movement: None,
+                        query,
+                        threads: if decl.threads {
+                            input.threads
+                        } else {
+                            Vec::new()
+                        },
+                    };
+                    let mut result = render_regions(&callbacks, &decl, view, input.dashboard_key)?;
+                    if let Some(action) = result.action.take() {
+                        return Ok(Report::DashboardAction(*action));
+                    }
+                    Some(result)
+                } else {
+                    None
+                },
+                mappings: decl.descriptions(),
+                panels: decl.panels,
+                name: decl.name,
+                editable: decl.editable,
+                text: decl.text,
+            }
+        }
         Some(Request::Open(View::Picker {
             title,
             prompt,
@@ -219,4 +488,28 @@ pub fn run(
         Some(Request::Navigate(Navigation::Compose)) => Report::Compose,
         None => Report::Handled,
     })
+}
+
+// Replay one local key against the selected region, with a fresh callback
+// scope between the initial draw, the mapping and the resulting redraw.
+fn render_regions(
+    callbacks: &Callbacks<'_>,
+    decl: &super::buffers::Declaration,
+    mut view: regions::Input,
+    key: Option<char>,
+) -> Result<regions::Layout> {
+    view.prepare(decl);
+    let Some(key) = key else {
+        return callbacks.regions(decl, view);
+    };
+    let initial = callbacks.regions(decl, view.clone())?;
+    view.initial = false;
+    view.selected = initial.selected;
+    let (_, action) = dashboard::run(&callbacks.plugin.lua, view.dashboard.clone(), true, || {
+        callbacks.move_region(decl, &mut view, key, &initial.regions)
+    })?;
+    storage_updates(callbacks, decl.view_id)?;
+    let mut next = callbacks.regions(decl, view)?;
+    next.action = action.map(Box::new);
+    Ok(next)
 }

@@ -31,7 +31,7 @@ pub fn local(roots: &Roots, path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn read(roots: &Roots) -> Result<BTreeSet<Identity>> {
+pub(super) fn read(roots: &Roots) -> Result<BTreeSet<Identity>> {
     match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

@@ -5,7 +5,7 @@ pub(super) enum Choice {
     Stay,
     Close,
     Preview(Action, Option<String>),
-    Confirm(Plan),
+    Confirm(Box<Plan>),
 }
 
 struct Row {
@@ -17,7 +17,7 @@ struct Row {
 enum Page {
     List,
     Text(Vec<String>),
-    Review(Plan),
+    Review(Box<Plan>),
 }
 
 pub(super) struct ManagerView {
@@ -68,13 +68,43 @@ impl ManagerView {
     pub fn refresh(&mut self, registry: Rc<Registry>, settings: &Settings) {
         self.registry = registry.clone();
         self.diagnostics = registry.diagnostics.clone();
-        for (lhs, binding) in &registry.keys {
+        for lhs in registry.tabs.keys.keys() {
             if let Some(builtin) = terminal::reserved(settings, lhs) {
                 self.diagnostics.push(format!(
-                    "{lhs} · built-in {builtin} takes priority over {}",
-                    binding.owner
+                    "{lhs} · built-in {builtin} takes priority over plug.tabs"
                 ));
             }
+        }
+        if let Some(layout) = &registry.layout {
+            for lhs in layout.keys.keys() {
+                if let Some(builtin) = terminal::reserved(settings, lhs) {
+                    self.diagnostics.push(format!(
+                        "{lhs} · built-in {builtin} takes priority over plug.layout"
+                    ));
+                } else if registry.tabs.keys.contains_key(lhs) {
+                    self.diagnostics
+                        .push(format!("{lhs} · plug.tabs takes priority over plug.layout"));
+                }
+            }
+        }
+        for (lhs, binding) in &registry.keys {
+            let winner = if let Some(builtin) = terminal::reserved(settings, lhs) {
+                format!("built-in {builtin}")
+            } else if registry.tabs.keys.contains_key(lhs) {
+                "plug.tabs".into()
+            } else if registry
+                .layout
+                .as_ref()
+                .is_some_and(|layout| layout.keys.contains_key(lhs))
+            {
+                "plug.layout".into()
+            } else {
+                continue;
+            };
+            self.diagnostics.push(format!(
+                "{lhs} · {winner} takes priority over {}",
+                binding.owner
+            ));
         }
         self.rebuild(&registry.graph);
     }
@@ -87,6 +117,7 @@ impl ManagerView {
             let name = &node.name;
             let source = match &node.source {
                 Source::Git(url) => url.clone(),
+                Source::Bundled => crate::plugins::BUNDLED_DASHBOARD_ID.into(),
                 Source::Local(path) | Source::Personal(path) => path.display().to_string(),
             };
             let entry = registry.lock.plugins.get(name);
@@ -143,6 +174,15 @@ impl ManagerView {
             }
             if let Some(elapsed) = registry.loaded.get(name) {
                 details.push(format!("Loaded in {:.2} ms", elapsed.as_secs_f64() * 1000.));
+                if registry
+                    .previews
+                    .get(name)
+                    .is_some_and(|access| access.granted())
+                {
+                    details.push(format!("Excerpts enabled · :Plug revoke {name}"));
+                } else {
+                    details.push(format!("Excerpts off · :Plug previews {name}"));
+                }
             }
             if let Some(reason) = error {
                 details.push(reason.clone());
@@ -194,7 +234,48 @@ impl ManagerView {
         self.page(Page::Text(lines));
     }
 
-    pub fn review(&mut self, plan: Plan) {
+    pub fn health(&mut self, mut lines: Vec<String>, profile: Vec<String>) {
+        if !lines.is_empty() {
+            lines.push("Fix the callback at the reported location, then :Plug reload".into());
+        }
+        let registry = &self.registry;
+        if let Some(layout) = &registry.layout {
+            for (window, choice) in layout.windows() {
+                lines.push(format!(
+                    "Window {window} · {} / {}",
+                    choice.plugin, choice.view
+                ));
+            }
+        }
+        for (role, choice) in [
+            ("Dashboard", &registry.dashboard),
+            ("Reader", &registry.reader),
+            ("Composer", &registry.composer),
+        ] {
+            if let Some(Ok(choice)) = choice {
+                lines.push(format!("{role} · {} / {}", choice.plugin, choice.view));
+            }
+        }
+        lines.extend(
+            registry
+                .watching
+                .iter()
+                .map(|name| format!("Watching · {name}")),
+        );
+        lines.extend(self.diagnostics.iter().cloned());
+        if self
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("takes priority over"))
+        {
+            lines.push("Rename the losing command or remap the shortcut, then :Plug reload".into());
+        }
+        lines.extend(profile);
+        lines.extend(registrations(registry));
+        self.page(Page::Text(lines));
+    }
+
+    pub fn review(&mut self, plan: Box<Plan>) {
         if plan.action != Action::Log {
             self.rebuild(&plan.graph);
         }
@@ -395,4 +476,26 @@ impl ManagerView {
         lines.push(layout::muted(&clip(footer, w)));
         (lines, None)
     }
+}
+
+// Use the resolved names and owners only. Descriptions, arguments and
+// buffer contents are not required to diagnose a missing registration.
+pub(super) fn registrations(registry: &Registry) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (name, binding) in &registry.commands {
+        lines.push(format!(":{name} · {}", binding.owner));
+    }
+    for (key, binding) in &registry.keys {
+        lines.push(format!("{key} · {}", binding.owner));
+    }
+    if let Some(owner) = &registry.statusline {
+        lines.push(format!("Statusline · {owner}"));
+    }
+    for (owner, handlers) in &registry.handlers {
+        lines.extend(handlers.iter().map(|name| format!("{name} · {owner}")));
+    }
+    for name in &registry.deferred {
+        lines.push(format!("On demand · {name} · waiting for a trigger"));
+    }
+    lines
 }

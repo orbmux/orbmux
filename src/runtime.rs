@@ -22,6 +22,7 @@ use uuid::Uuid;
 pub struct Runtime {
     pub config: Config,
     pub hosts: crate::hosts::HostTree,
+    pub(crate) events: Arc<crate::events::Events>,
     pub(crate) placement_joins: crate::a2a::status::PlacementJoins,
     pub(crate) command_cache: crate::provider::commands::CommandCache,
     threads: Mutex<Threads>,
@@ -128,6 +129,11 @@ impl Threads {
 
     pub fn control(&mut self, key: &str, action: Control) -> Result<Option<watch::Sender<bool>>> {
         match &action {
+            Control::RenameThread { name } => {
+                self.store
+                    .edit(|catalog| catalog.rename_thread(key, name))?;
+                Ok(None)
+            }
             Control::Accept { result_id }
                 if self.store.data.thread(key)?.accepted_current_result() == Some(*result_id) =>
             {
@@ -355,7 +361,8 @@ impl Runtime {
             eprintln!("cleaning up interrupted teammate test directories: {error:#}");
         }
         Ok(Self {
-            hosts: crate::hosts::HostTree::open(&config)?,
+            hosts: crate::hosts::HostTree::open(&config, store.events.clone())?,
+            events: store.events.clone(),
             placement_joins: Default::default(),
             command_cache: Default::default(),
             deletion_prompts: Default::default(),

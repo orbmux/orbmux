@@ -15,35 +15,42 @@ pub(super) enum Request {
     Navigate(Navigation),
 }
 
+// Named factories run after the invoking command has relinquished its
+// dashboard privileges and any buffer handles it created.
+pub(super) enum Pending {
+    Ready(Request),
+    Show(String),
+}
+
+#[derive(Clone)]
 pub(super) struct Callback {
     pub function: Function,
     pub registration: Option<String>,
 }
 
+// A callback can be defined in one module, then registered by several
+// callers. Lua only exposes the caller's line during the registration.
+fn registration(lua: &Lua) -> Option<String> {
+    lua.inspect_stack(1, |frame| {
+        let source = frame.source();
+        let file = source.source.as_deref()?.strip_prefix('@')?;
+        Some(format!("{file}:{}", frame.current_line()?))
+    })
+    .flatten()
+}
+
 impl FromLua for Callback {
     fn from_lua(value: Value, lua: &Lua) -> mlua::Result<Self> {
         let function = Function::from_lua(value, lua)?;
-        // Native functions passed directly to the API have no Lua definition.
-        // The script's call site is only available during registration.
-        let registration = if function.info().what == "C" {
-            lua.inspect_stack(1, |frame| {
-                let source = frame.source();
-                let file = source.source.as_deref()?.strip_prefix('@')?;
-                Some(format!("{file}:{} (registration)", frame.current_line()?))
-            })
-            .flatten()
-        } else {
-            None
-        };
         Ok(Self {
             function,
-            registration,
+            registration: registration(lua),
         })
     }
 }
 
 pub(super) enum View {
-    Buffer(buffers::Declaration),
+    Buffer(Box<buffers::Declaration>),
     Threads {
         title: String,
         filter: Callback,
@@ -58,40 +65,66 @@ pub(super) enum View {
 
 pub(super) enum Action {
     Call(Callback),
-    Command(String),
+    Command(String, Option<String>),
+}
+
+impl Action {
+    pub fn registration(&self) -> Option<&str> {
+        match self {
+            Self::Call(callback) => callback.registration.as_deref(),
+            Self::Command(_, site) => site.as_deref(),
+        }
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Registrations {
     pub commands: BTreeMap<String, (Callback, String)>,
+    pub views: BTreeMap<String, Callback>,
+    pub dashboards: BTreeMap<String, Callback>,
+    pub readers: BTreeMap<String, Callback>,
+    pub composers: BTreeMap<String, Callback>,
     pub keys: BTreeMap<String, (Action, String)>,
     pub statusline: Option<Callback>,
     pub events: Vec<(String, Callback)>,
+    pub lifecycle: Option<BTreeMap<String, Callback>>,
 }
 
 pub(super) struct Plugin {
     pub(super) lua: Lua,
+    pub previews: super::Access,
     pub name: String,
     pub registrations: Registrations,
     pub elapsed: Duration,
     pub order: usize,
+    pub(super) lifecycle_enabled: bool,
 }
 
 // Limit Rust allocations held on behalf of a script, outside Lua's allocator.
-fn register(lua: &Lua, add: impl FnOnce(&mut Registrations)) -> mlua::Result<()> {
+fn register<T>(
+    lua: &Lua,
+    count: usize,
+    add: impl FnOnce(&mut Registrations) -> T,
+) -> mlua::Result<T> {
+    super::deny_debug(lua)?;
     let mut regs = lua
         .app_data_mut::<Registrations>()
         .ok_or_else(|| mlua::Error::runtime("registrations are closed"))?;
     if regs.commands.len()
+        + regs.views.len()
+        + regs.dashboards.len()
+        + regs.readers.len()
+        + regs.composers.len()
         + regs.keys.len()
         + regs.events.len()
         + usize::from(regs.statusline.is_some())
-        >= 256
+        + regs.lifecycle.as_ref().map_or(0, BTreeMap::len)
+        + count
+        > 256
     {
         return Err(mlua::Error::runtime("too many plugin registrations"));
     }
-    add(&mut regs);
-    Ok(())
+    Ok(add(&mut regs))
 }
 
 fn description(options: Option<Table>) -> mlua::Result<String> {
@@ -103,8 +136,13 @@ fn description(options: Option<Table>) -> mlua::Result<String> {
 }
 
 pub(super) fn request(lua: &Lua, action: Request) -> mlua::Result<()> {
+    stage(lua, Pending::Ready(action))
+}
+
+fn stage(lua: &Lua, action: Pending) -> mlua::Result<()> {
+    super::deny_debug(lua)?;
     let mut pending = lua
-        .app_data_mut::<Option<Request>>()
+        .app_data_mut::<Option<Pending>>()
         .ok_or_else(|| mlua::Error::runtime("only commands and keys can change the view"))?;
     *pending = Some(action);
     Ok(())
@@ -187,16 +225,46 @@ fn team_proposal(lua: &Lua, options: &Table) -> Result<Team> {
 
 fn install_api(lua: &Lua) -> Result<()> {
     let orb = lua.create_table()?;
-    orb.set("api_version", 1)?;
+    orb.set("api_version", crate::plugins::API_VERSION)?;
+    super::diagnostics::install(lua, &orb)?;
+    super::storage::install(lua, &orb)?;
+    super::exposed::install(lua, &orb)?;
     buffers::install(lua, &orb)?;
+    super::dashboard::install(lua, &orb)?;
+    super::draft_api::install(lua, &orb)?;
+    super::connections::install(lua, &orb)?;
     lua.set_app_data(Registrations::default());
+    orb.set(
+        "lifecycle",
+        lua.create_function(|lua, (table, extra): (Table, mlua::MultiValue)| {
+            if !extra.is_empty() {
+                return Err(mlua::Error::runtime("expected orb.lifecycle(hooks)"));
+            }
+            let count = config::fields(
+                &table,
+                &["on_load", "on_save", "on_restore", "on_unload"],
+                0,
+            )
+            .map_err(mlua::Error::external)?;
+            let hooks = table
+                .pairs::<String, Callback>()
+                .collect::<mlua::Result<_>>()?;
+            register(lua, count, |regs| {
+                if regs.lifecycle.is_some() {
+                    return Err(mlua::Error::runtime("duplicate orb.lifecycle declaration"));
+                }
+                regs.lifecycle = Some(hooks);
+                Ok(())
+            })?
+        })?,
+    )?;
     let command = lua.create_function(
         |lua, (name, callback, options): (String, Callback, Option<Table>)| {
             // Resolve conflicts when merging registrations, so one shadowed
             // name cannot disable the rest of the script.
             config::command_name(&name).map_err(mlua::Error::external)?;
             let desc = description(options)?;
-            register(lua, |regs| {
+            register(lua, 1, |regs| {
                 regs.commands.entry(name).or_insert((callback, desc));
             })
         },
@@ -206,6 +274,7 @@ fn install_api(lua: &Lua) -> Result<()> {
     keymap.set(
         "set",
         lua.create_function(|lua, (lhs, rhs, options): (String, Value, Option<Table>)| {
+            super::deny_debug(lua)?;
             if let Some(opts) = &options
                 && !opts.raw_get::<Value>("buffer")?.is_nil()
             {
@@ -218,12 +287,13 @@ fn install_api(lua: &Lua) -> Result<()> {
                     config::rhs(&s.to_str()?)
                         .map_err(mlua::Error::external)?
                         .to_owned(),
+                    registration(lua),
                 ),
                 Value::Function(_) => Action::Call(Callback::from_lua(rhs, lua)?),
                 _ => return Err(mlua::Error::runtime("expected a command or callback")),
             };
             let desc = description(options)?;
-            register(lua, |regs| {
+            register(lua, 1, |regs| {
                 regs.keys.entry(lhs).or_insert((action, desc));
             })
         })?,
@@ -232,8 +302,8 @@ fn install_api(lua: &Lua) -> Result<()> {
     orb.set(
         "on",
         lua.create_function(|lua, (event, f): (String, Callback)| {
-            config::event(&event).map_err(mlua::Error::external)?;
-            register(lua, |regs| regs.events.push((event, f)))
+            super::connections::event_name(&event).map_err(mlua::Error::external)?;
+            register(lua, 1, |regs| regs.events.push((event, f)))
         })?,
     )?;
     let thread = lua.create_table()?;
@@ -275,10 +345,59 @@ fn install_api(lua: &Lua) -> Result<()> {
     )?;
     orb.set("team", team)?;
     let ui = lua.create_table()?;
+    let view = orb.raw_get::<Table>("view")?;
+    for (table, method, role) in [
+        (&ui, "dashboard", "dashboard"),
+        (&ui, "reader", "reader"),
+        (&ui, "composer", "composer"),
+        (&view, "define", "named"),
+    ] {
+        table.set(
+            method,
+            lua.create_function(
+                move |lua, (name, callback, extra): (Value, Callback, mlua::MultiValue)| {
+                    let name = text(&name).map_err(mlua::Error::external)?;
+                    config::view_name(&name, role).map_err(mlua::Error::external)?;
+                    if !extra.is_empty() {
+                        return Err(mlua::Error::runtime(format!(
+                            "expected {method}(name, callback)"
+                        )));
+                    }
+                    register(lua, 1, |regs| {
+                        let views = match role {
+                            "dashboard" => &mut regs.dashboards,
+                            "reader" => &mut regs.readers,
+                            "composer" => &mut regs.composers,
+                            "named" => &mut regs.views,
+                            _ => unreachable!(),
+                        };
+                        let std::collections::btree_map::Entry::Vacant(slot) =
+                            views.entry(name.to_string())
+                        else {
+                            return Err(mlua::Error::runtime(format!("duplicate {role} view")));
+                        };
+                        slot.insert(callback);
+                        Ok(())
+                    })?
+                },
+            )?,
+        )?;
+    }
+    view.set(
+        "show",
+        lua.create_function(|lua, (name, extra): (Value, mlua::MultiValue)| {
+            let name = text(&name).map_err(mlua::Error::external)?;
+            config::view_name(&name, "named").map_err(mlua::Error::external)?;
+            if !extra.is_empty() {
+                return Err(mlua::Error::runtime("expected show(name)"));
+            }
+            stage(lua, Pending::Show(name.to_string()))
+        })?,
+    )?;
     ui.set(
         "statusline",
         lua.create_function(|lua, callback: Callback| {
-            register(lua, |regs| {
+            register(lua, 1, |regs| {
                 regs.statusline.get_or_insert(callback);
             })
         })?,
@@ -304,16 +423,15 @@ fn install_api(lua: &Lua) -> Result<()> {
     Ok(())
 }
 
-fn position(value: &Value) -> Result<usize> {
+fn position(value: &Value) -> Option<usize> {
     value
         .as_integer()
         .and_then(|i| usize::try_from(i).ok())
         .filter(|&i| i > 0)
-        .context("expected a positive integer")
 }
 
 // Lua's length operator alone cannot detect sparse or mixed-key tables.
-fn array(value: Value, limit: usize) -> Result<Vec<Value>> {
+pub(super) fn array(value: Value, limit: usize) -> Result<Vec<Value>> {
     let t = value.as_table().context("expected an array")?;
     let len = t.raw_len();
     ensure!(len <= limit, "expected at most {limit} entries");
@@ -335,17 +453,22 @@ fn optional_array(item: &Table, field: &str, limit: usize) -> Result<Vec<Value>>
     }
 }
 
+// Resolve against the original snapshot, even if Lua changed its input.
+pub(super) fn thread_at<'a>(rows: &'a [Summary], value: &Value) -> Result<(usize, &'a Summary)> {
+    let index = position(value).context("thread index must be a positive integer")?;
+    let row = rows.get(index - 1).context("thread index out of bounds")?;
+    Ok((index, row))
+}
+
 fn picker_row(item: &Value, rows: &[Summary]) -> Result<PickerRow> {
     let item = item.as_table().context("expected a table")?;
-    let index = position(&item.raw_get("index")?).context("index")?;
-    // Resolve against the original snapshot, even if Lua changed its input.
-    let row = rows.get(index - 1).context("thread index out of bounds")?;
+    let (_, row) = thread_at(rows, &item.raw_get("index")?)?;
     let raw = item.raw_get("label")?;
     let raw = text(&raw).context("label")?;
     let length = raw.chars().count();
     let mut marked = HashSet::new();
     for value in optional_array(item, "highlights", 4096)? {
-        let index = position(&value).context("highlights")?;
+        let index = position(&value).context("highlights must contain positive integers")?;
         ensure!(index <= length, "highlight index out of bounds");
         marked.insert(index);
     }
@@ -383,8 +506,55 @@ impl Plugin {
     }
 
     pub fn load(node: &Node, roots: Vec<source::SourceRoot>, order: usize) -> Result<Self> {
+        Self::load_recording(node, roots, order, None)
+    }
+
+    pub(super) fn load_recording(
+        node: &Node,
+        roots: Vec<source::SourceRoot>,
+        order: usize,
+        history: Option<&super::diagnostics::History>,
+    ) -> Result<Self> {
+        Self::load_stored(node, roots, order, history, super::storage::Store::memory())
+    }
+
+    pub(super) fn load_stored(
+        node: &Node,
+        roots: Vec<source::SourceRoot>,
+        order: usize,
+        history: Option<&super::diagnostics::History>,
+        storage: super::storage::Store,
+    ) -> Result<Self> {
         let started = Instant::now();
-        let lua = lua::restricted()?;
+        let mut plugin = Self::load_with(node, roots, order, || {
+            let vm = lua::restricted()?;
+            super::storage::attach(&vm, storage);
+            lua::reset_budget(&vm)?;
+            if matches!(node.source, super::Source::Local(_)) {
+                super::exposed::prepare(&vm)?;
+            }
+            if let Some(history) = history {
+                history.attach(&vm, &node.name);
+            }
+            Ok(vm)
+        })?;
+        // Draft and reader VMs use load_with directly. They parse the same
+        // declarations but never activate hooks or participate in transfers.
+        plugin.lifecycle_enabled = true;
+        plugin.lifecycle_load()?;
+        super::storage::bind(&plugin);
+        plugin.elapsed = started.elapsed();
+        Ok(plugin)
+    }
+
+    pub(super) fn load_with(
+        node: &Node,
+        roots: Vec<source::SourceRoot>,
+        order: usize,
+        create_vm: impl FnOnce() -> Result<Lua>,
+    ) -> Result<Self> {
+        let started = Instant::now();
+        let lua = create_vm()?;
         install_api(&lua)?;
         let root = roots[0].clone();
         let require = source::require(&lua, roots)?;
@@ -408,28 +578,43 @@ impl Plugin {
         }
         Ok(Self {
             lua,
+            previews: super::Access::new(node, &root),
             name: node.name.clone(),
             registrations,
             elapsed: started.elapsed(),
             order,
+            lifecycle_enabled: false,
         })
     }
 
-    pub fn invoke(&self, callback: &Callback) -> Result<Option<Request>> {
+    pub fn invoke(&self, callback: &Callback) -> Result<Option<Pending>> {
         lua::reset_budget(&self.lua)?;
-        self.lua.set_app_data(None::<Request>);
+        self.lua.set_app_data(None::<Pending>);
         self.lua.set_app_data(buffers::Declarations::default());
-        let result = callback.function.call::<()>(());
+        let result = super::storage::run(&self.lua, None, || callback.function.call::<()>(()));
         self.lua.remove_app_data::<buffers::Declarations>();
-        let request = self.lua.remove_app_data::<Option<Request>>().flatten();
+        let request = self.lua.remove_app_data::<Option<Pending>>().flatten();
         result?;
         lua::check_budget(&self.lua)?;
+        ensure!(
+            request.is_none() || !super::dashboard::requested(&self.lua),
+            "cannot combine a dashboard action with another view request"
+        );
+        if let Some(Pending::Show(name)) = &request {
+            // Validate while failures still use the invoking command's
+            // diagnostic policy. Even the requested name can be private.
+            ensure!(
+                self.registrations.views.contains_key(name),
+                "unknown view {name}"
+            );
+        }
         Ok(request)
     }
 
     pub fn event(&self, callback: &Callback, row: Option<&Summary>) -> Result<()> {
         lua::reset_budget(&self.lua)?;
-        callback.function.call::<()>(self.summary(row)?)?;
+        let summary = self.summary(row)?;
+        super::storage::run(&self.lua, None, || callback.function.call::<()>(summary))?;
         lua::check_budget(&self.lua)
     }
 
@@ -464,18 +649,29 @@ impl Plugin {
         Ok(matched)
     }
 
-    pub fn pick(&self, items: &Callback, rows: &[Summary], query: &str) -> Result<Vec<PickerRow>> {
-        lua::reset_budget(&self.lua)?;
+    pub(super) fn pane_threads(&self, rows: &[Summary]) -> Result<Table> {
         let threads = self.lua.create_table()?;
         for (i, row) in rows.iter().enumerate() {
             let summary = self.summary(Some(row))?;
-            summary
-                .as_table()
-                .context("missing thread summary")?
-                .raw_set("workspace_name", row.workspace_name.as_str())?;
+            let table = summary.as_table().context("missing thread summary")?;
+            table.raw_set("workspace_name", row.workspace_name.as_str())?;
+            if row.online && self.previews.granted() {
+                super::payload::observe(self, row);
+                table.raw_set("last_user_message", row.last_user_message.as_deref())?;
+                table.raw_set("last_agent_message", row.last_agent_message.as_deref())?;
+            }
             threads.raw_set(i + 1, summary)?;
             lua::check_budget(&self.lua)?;
         }
+        Ok(threads)
+    }
+
+    pub fn pick(&self, items: &Callback, rows: &[Summary], query: &str) -> Result<Vec<PickerRow>> {
+        lua::reset_budget(&self.lua)?;
+        if !query.is_empty() {
+            super::diagnostics::mark_input(&self.lua);
+        }
+        let threads = self.pane_threads(rows)?;
         let result = items.function.call::<Value>((threads, plain(query)))?;
         lua::check_budget(&self.lua)?;
         let entries = array(result, rows.len())?;

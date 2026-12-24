@@ -16,15 +16,17 @@ pub(super) fn selection(key: KeyEvent) -> Option<Key> {
     }
 }
 
+pub(super) type Query = Input<512>;
+
 #[derive(Default)]
-pub(super) struct Query {
+pub(super) struct Input<const LIMIT: usize> {
     pub text: String,
     pub cursor: usize,
 }
 
-impl Query {
+impl<const LIMIT: usize> Input<LIMIT> {
     pub(super) fn insert(&mut self, text: &str) -> bool {
-        let remaining = 512_usize.saturating_sub(self.text.chars().count());
+        let remaining = LIMIT.saturating_sub(self.text.chars().count());
         let clean: String = text
             .chars()
             .filter(|c| !c.is_control())
@@ -85,6 +87,67 @@ impl Query {
             _ => {}
         }
         false
+    }
+}
+
+// A command can execute code. Never submit the prefix of a rejected paste
+// or join its lines. Keep focus here until the operator explicitly leaves.
+const COMMAND_LIMIT: usize = 1024;
+
+#[derive(Default)]
+pub(super) struct CommandLine {
+    input: Input<COMMAND_LIMIT>,
+    rejected: bool,
+}
+
+impl CommandLine {
+    pub(super) fn paste(&mut self, text: &str) {
+        let room = COMMAND_LIMIT.saturating_sub(self.input.text.chars().count());
+        if text.chars().take(room + 1).count() > room || text.contains(char::is_control) {
+            self.rejected = true;
+        } else if !self.rejected {
+            self.input.insert(text);
+        }
+    }
+
+    pub(super) fn edit(&mut self, key: KeyEvent) {
+        if let Key::Char(c) = key.code
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.paste(c.encode_utf8(&mut [0; 4]));
+        } else if !self.rejected {
+            self.input.edit(key);
+        }
+    }
+
+    pub(super) fn complete<'a>(
+        &mut self,
+        registry: &'a Registry,
+        tabs: impl Iterator<Item = &'a str>,
+    ) {
+        if !self.rejected && self.input.cursor == self.input.text.len() {
+            command_line::complete(&mut self.input.text, registry, tabs);
+            self.input.cursor = self.input.text.len();
+        }
+    }
+
+    pub(super) fn finish(self) -> Option<String> {
+        (!self.rejected).then_some(self.input.text)
+    }
+
+    pub(super) fn frame(&self, width: usize, theme: Theme) -> (String, usize) {
+        if width == 0 {
+            return (String::new(), 0);
+        }
+        if self.rejected {
+            return (
+                clip("Use :Lua for long or multiline code · Esc cancel", width),
+                0,
+            );
+        }
+        picker::input(":", &self.input.text, self.input.cursor, width, theme)
     }
 }
 

@@ -1,6 +1,19 @@
 use super::*;
 use std::fs;
 
+#[path = "tests/attachment.rs"]
+mod attachment_tests;
+mod composer_selection;
+mod dashboard_actions;
+mod dev;
+mod layout;
+mod lifecycle_worker;
+mod local_reload;
+mod messages;
+mod reader_selection;
+#[path = "tests/connections.rs"]
+mod wiring;
+
 const WAITING: &str = include_str!("../../../examples/waiting.orbmux/plugin/waiting.lua");
 const ROUTE: Route = Route {
     pane: 5,
@@ -31,7 +44,532 @@ fn registry(runtime: &Runtime) -> Registry {
     let Reply::Registry(registry) = reply else {
         panic!("{reply:?}")
     };
-    registry
+    *registry
+}
+
+#[test]
+fn dashboard_factory_uses_only_the_selected_plugin_and_preserves_a_working_root() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let init = roots.config.join("init.lua");
+    let script = roots.config.join("plugin/check.lua");
+    let config = r#"require('plug').dashboard({plugin="check.lua",view="home"})"#;
+    let source = r#"
+        local count = 0
+        orb.ui.dashboard("home", function()
+          count = count + 1
+          local b = orb.buf.get_or_create("home", {editable=false, text=tostring(count)})
+          return b, {threads=true,filter=true,regions=function(c,rows)
+            c:thread(1,1,1,4,1)
+          end}
+        end)
+        orb.command("Show", function()
+          orb.ui.threads({title="Overlay", filter=function() return true end})
+        end)
+    "#;
+    fs::write(&init, config)?;
+    fs::write(&script, source)?;
+    fs::write(
+        roots.config.join("plugin/other.lua"),
+        r#"orb.ui.dashboard("home", function() error("wrong owner") end)"#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    let initial = registry(&rt);
+    assert!(initial.diagnostics.is_empty(), "{:?}", initial.diagnostics);
+    assert_eq!(initial.dashboard.unwrap().unwrap().plugin, "check.lua");
+    let mount = |route| -> Result<_> {
+        rt.submit(Job::Dashboard(route))?;
+        let reply = receive(&rt);
+        let Reply::Dashboard(r, id, d) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(r, route);
+        assert!(d.threads && d.filter && d.regions && !d.editable);
+        Ok((id, d.text))
+    };
+    let (id, text) = mount(ROUTE)?;
+    assert_eq!(text, "1");
+    assert_eq!(mount(Route { pane: 8, ..ROUTE })?.1, "2");
+    rt.submit(Job::Invoke(ROUTE, "Show".into()))?;
+    assert!(matches!(receive(&rt), Reply::Open(ROUTE, ..)));
+    let draw = || -> Result<_> {
+        rt.submit(Job::Regions(
+            ROUTE,
+            id,
+            regions::Input {
+                dashboard: None,
+                width: 40,
+                height: 8,
+                initial: true,
+                selected: None,
+                movement: None,
+                threads: vec![Summary {
+                    execution_host: "laptop".into(),
+                    thread_id: "one".into(),
+                    ..Default::default()
+                }],
+                query: Some(String::new()),
+            },
+        ))?;
+        Ok(receive(&rt))
+    };
+    for (setup, body) in [
+        (config, "invalid syntax!"),
+        (
+            config,
+            r#"orb.ui.dashboard("home", function() error("BROKEN") end)"#,
+        ),
+        (
+            config,
+            r#"orb.ui.dashboard("home", function() return {} end)"#,
+        ),
+        (config, r#"orb.ui.dashboard("other", function() end)"#),
+        (
+            r#"require('plug').dashboard({plugin="check.lua",view=2})"#,
+            source,
+        ),
+    ] {
+        fs::write(&init, setup)?;
+        fs::write(&script, body)?;
+        rt.submit(Job::Reload)?;
+        let retained = registry(&rt);
+        assert_eq!(retained.generation, initial.generation);
+        let notice = retained.dashboard_reload_error.unwrap();
+        if body.contains("BROKEN") {
+            assert!(notice.len() <= 100 && notice.contains("BROKEN"), "{notice}");
+        }
+        let result = draw()?;
+        assert!(
+            matches!(&result, Reply::Regions(ROUTE, _, Ok(layout)) if layout.regions[0].id=="laptop/one"),
+            "{result:?}"
+        );
+    }
+    // A replacement in the same pane releases the previous root even
+    // before Close catches up, so late draws cannot run an old callback.
+    assert_eq!(mount(ROUTE)?.1, "3");
+    assert!(matches!(draw()?, Reply::Regions(ROUTE, _, Err(_))));
+    fs::write(&init, config)?;
+    fs::write(script, source)?;
+    rt.submit(Job::Reload)?;
+    let fresh = registry(&rt);
+    assert!(fresh.dashboard_reload_error.is_none());
+    assert!(fresh.generation > initial.generation);
+    assert_eq!(
+        mount(Route {
+            generation: fresh.generation,
+            ..ROUTE
+        })?
+        .1,
+        "1"
+    );
+    Ok(())
+}
+
+#[test]
+fn dashboard_discovery_errors_offer_recovery_after_a_valid_selection() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let scripts = roots.config.join("plugin");
+    fs::rename(&scripts, roots.config.join("moved"))?;
+    fs::write(scripts, "not a directory")?;
+    fs::write(
+        roots.config.join("init.lua"),
+        "require('plug').dashboard({plugin='home.lua',view='x'})",
+    )?;
+    let registry = Runtime::start(roots, false).initial()?;
+    assert!(matches!(registry.dashboard, Some(Err(message)) if message.contains("plugin")));
+    Ok(())
+}
+
+#[test]
+fn dashboard_failed_reload_keeps_its_callbacks_but_retires_ineligible_owners() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let init = roots.config.join("init.lua");
+    let script = roots.config.join("plugin/check.lua");
+    let removed = roots.config.join("plugin/other.lua");
+    let setup = r#"
+        local plug = require('plug')
+        plug.setup({{dir="before",name="alias"}})
+        plug.dashboard({plugin="check.lua",view="home"})
+    "#;
+    fs::write(&init, setup)?;
+    for folder in ["before", "after"] {
+        let dir = roots.config.join(folder);
+        fs::create_dir_all(dir.join("plugin"))?;
+        fs::write(
+            dir.join("plugin/test.lua"),
+            "orb.command('Alias', function() end)",
+        )?;
+        trust::record(&roots, &[Identity::Local(dir.canonicalize()?)])?;
+    }
+    fs::write(
+        &script,
+        r#"orb.ui.dashboard("home", function()
+          return orb.buf.get_or_create("home"), {render=function(c) c:buffer(1,1,c.width,c.height) end}
+        end)"#,
+    )?;
+    fs::write(
+        &removed,
+        r#"orb.command("Other", function()
+          orb.ui.threads({title="Other", filter=function() return true end})
+        end)"#,
+    )?;
+    fs::write(
+        roots.config.join("plugin/private.lua"),
+        "orb.command('Private', function() end)",
+    )?;
+    let rt = Runtime::start(roots.clone(), false);
+    let old = rt.initial()?;
+    assert!(old.previews["private.lua"].grant());
+    assert!(old.commands.contains_key("Alias"));
+    rt.submit(Job::Dashboard(ROUTE))?;
+    let Reply::Dashboard(_, root, _) = receive(&rt) else {
+        panic!("dashboard not mounted")
+    };
+    rt.submit(Job::Invoke(ROUTE, "Other".into()))?;
+    let Reply::Open(_, overlay, _, owner) = receive(&rt) else {
+        panic!("overlay not mounted")
+    };
+    assert_eq!(owner, "other.lua");
+    fs::write(
+        &script,
+        "orb.ui.dashboard('home', function() error('broken') end)",
+    )?;
+    fs::write(&init, setup.replace("before", "after"))?;
+    fs::rename(removed, roots.config.join("other.lua"))?;
+    rt.submit(Job::Reload)?;
+    let retained = registry(&rt);
+    assert_eq!(retained.generation, old.generation);
+    assert_eq!(retained.dashboard, old.dashboard);
+    assert!(retained.dashboard_reload_error.is_some());
+    assert!(old.previews["private.lua"].retired());
+    for name in ["other.lua", "private.lua", "alias"] {
+        assert!(!retained.loaded.contains_key(name), "{name}");
+        assert!(!retained.previews.contains_key(name), "{name}");
+        assert!(
+            !retained
+                .commands
+                .values()
+                .any(|binding| binding.owner == name)
+        );
+    }
+    rt.submit(Job::Canvas(
+        ROUTE,
+        root,
+        canvas::Input::new(40, 4, StatusCounts::default()),
+    ))?;
+    assert!(matches!(receive(&rt), Reply::Canvas(_, _, Ok(_))));
+    rt.submit(Job::Filter(ROUTE, overlay, vec![]))?;
+    assert!(matches!(receive(&rt), Reply::Error(_, msg) if msg.contains("panel closed")));
+    Ok(())
+}
+
+#[test]
+fn dashboard_failed_first_selection_keeps_the_bundled_provider_available() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let init = roots.config.join("init.lua");
+    let rt = Runtime::start(roots, false);
+    let first = rt.initial()?;
+    assert_eq!(
+        first.dashboard.as_ref().unwrap().as_ref().unwrap().plugin,
+        "bundled/dashboard"
+    );
+    for spec in [
+        "require('plug').dashboard('invalid')",
+        "require('plug').dashboard({plugin='missing.lua',view='x'})",
+    ] {
+        fs::write(&init, spec)?;
+        rt.submit(Job::Reload)?;
+        let next = registry(&rt);
+        assert_eq!(next.generation, first.generation);
+        assert_eq!(next.dashboard, first.dashboard);
+        assert!(next.dashboard_reload_error.is_some());
+        rt.submit(Job::Dashboard(ROUTE))?;
+        assert!(matches!(receive(&rt), Reply::Dashboard(ROUTE, ..)));
+    }
+    Ok(())
+}
+
+#[test]
+fn dashboard_bundled_provider_is_local_and_retires_when_disabled() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let init = roots.config.join("init.lua");
+    fs::remove_dir(roots.config.join("plugin"))?;
+    fs::remove_dir(&roots.config)?;
+    for rt in [
+        Runtime::start_reader(roots.clone(), false),
+        Runtime::start(roots.clone(), true),
+    ] {
+        assert!(rt.initial()?.dashboard.is_none());
+        rt.submit(Job::Dashboard(ROUTE))?;
+        assert!(matches!(receive(&rt), Reply::Error(Some(ROUTE), _)));
+    }
+    let rt = Runtime::start(roots.clone(), false);
+    let initial = rt.initial()?;
+    assert!(initial.diagnostics.is_empty(), "{:?}", initial.diagnostics);
+    assert!(initial.graph.nodes.is_empty() && initial.loaded.is_empty());
+    rt.submit(Job::Dashboard(ROUTE))?;
+    let Reply::Dashboard(ROUTE, id, spec) = receive(&rt) else {
+        panic!("no dashboard with an empty profile");
+    };
+    assert!(!spec.editable);
+    assert_eq!(spec.source, Source::Bundled);
+    assert_eq!(spec.owner, "bundled/dashboard");
+    assert!(!roots.config.exists() && !roots.data.exists() && !roots.state.exists());
+
+    fs::create_dir_all(roots.config.join("plugin"))?;
+    fs::write(
+        roots.config.join("plugin/other.lua"),
+        "orb.command('Other', function() end)",
+    )?;
+    fs::write(&init, "require('plug').dashboard(false)")?;
+    rt.submit(Job::Reload)?;
+    let off = registry(&rt);
+    assert!(off.generation > initial.generation);
+    assert!(matches!(off.dashboard, Some(Err(ref msg)) if msg.contains("disabled")));
+    assert!(off.commands.contains_key("Other"));
+    let route = Route {
+        generation: off.generation,
+        ..ROUTE
+    };
+    rt.submit(Job::Dashboard(ROUTE))?;
+    rt.submit(Job::Dashboard(route))?;
+    assert!(matches!(receive(&rt), Reply::Error(Some(r), _) if r == route));
+    rt.submit(Job::Canvas(
+        route,
+        id,
+        canvas::Input::new(40, 4, StatusCounts::default()),
+    ))?;
+    assert!(
+        matches!(receive(&rt), Reply::Canvas(_, _, Err(message)) if message.contains("closed"))
+    );
+    let fresh = Runtime::start(roots, false).initial()?;
+    assert_eq!(fresh.dashboard, off.dashboard);
+    fs::write(
+        &init,
+        "require('plug').dashboard({plugin='missing',view='x'})",
+    )?;
+    rt.submit(Job::Reload)?;
+    let rejected = registry(&rt);
+    assert_eq!(rejected.generation, off.generation);
+    assert_eq!(rejected.dashboard, off.dashboard);
+    assert!(rejected.dashboard_reload_error.is_some());
+
+    fs::write(init, "")?;
+    rt.submit(Job::Reload)?;
+    let restored = registry(&rt);
+    assert_eq!(restored.dashboard, initial.dashboard);
+    rt.submit(Job::Dashboard(Route {
+        generation: restored.generation,
+        ..ROUTE
+    }))?;
+    assert!(matches!(receive(&rt), Reply::Dashboard(_, new, _) if new != id));
+    Ok(())
+}
+
+#[test]
+fn dashboard_replacement_returns_a_lazy_provider_to_its_original_triggers() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let init = roots.config.join("init.lua");
+    let local = roots.config.join("local");
+    fs::create_dir_all(local.join("plugin"))?;
+    fs::write(
+        local.join("plugin/main.lua"),
+        r#"
+        orb.ui.dashboard("home", function() return orb.buf.get_or_create("home") end)
+        orb.command("Open", function()
+            orb.ui.threads({title="Extra", filter=function() return true end})
+        end)
+        orb.command("WhileLoaded", function() end)
+    "#,
+    )?;
+    trust::record(&roots, &[Identity::Local(local.canonicalize()?)])?;
+    let setup = "require('plug').setup({{dir='local',cmd='Open'}})";
+    fs::write(
+        &init,
+        format!("{setup}\nrequire('plug').dashboard({{plugin='local',view='home'}})"),
+    )?;
+    let rt = Runtime::start(roots, false);
+    let first = rt.initial()?;
+    assert!(first.commands.contains_key("WhileLoaded"));
+    fs::write(init, setup)?;
+    rt.submit(Job::Reload)?;
+    let next = registry(&rt);
+    assert!(next.deferred.iter().any(|name| name == "local"));
+    assert!(!next.commands.contains_key("WhileLoaded"));
+    let route = Route {
+        generation: next.generation,
+        ..ROUTE
+    };
+    rt.submit(Job::Invoke(route, "Open".into()))?;
+    assert!(registry(&rt).commands.contains_key("WhileLoaded"));
+    assert!(matches!(receive(&rt), Reply::Open(_, _, title, _) if title=="Extra"));
+    Ok(())
+}
+
+#[test]
+fn dashboard_rejects_malformed_configuration_and_unsafe_factories() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let init = roots.config.join("init.lua");
+    let script = roots.config.join("plugin/check.lua");
+    for spec in [
+        "root({plugin='before-parse-error.lua'",
+        "root()",
+        "root({})",
+        "root('check.lua')",
+        "root(nil)",
+        "root(true)",
+        "root(false, false)",
+        "root(false) root(false)",
+        "root(false) require('plug').layout({name='extra',plugin='p',view='x'})",
+        "root({plugin='bundled/dashboard',view='dashboard'})",
+        "root({plugin='check.lua',view=123})",
+        "root({plugin='check.lua',view='x'}) error('later failure')",
+        "root({plugin='../bad.lua',view='x'})",
+        "root({plugin='check.lua',view='x/y'})",
+        "root({plugin='check.lua',view='x',place='split'})",
+        "root({plugin='check.lua',view='x'}, {})",
+        "root({plugin='check.lua',view='x'}) root({plugin='check.lua',view='x'})",
+    ] {
+        fs::write(
+            &init,
+            format!("local root = require('plug').dashboard\n{spec}"),
+        )?;
+        assert!(config::read(&roots).is_err(), "{spec}");
+        let rt = Runtime::start(roots.clone(), false);
+        assert!(matches!(rt.initial()?.dashboard, Some(Err(_))), "{spec}");
+    }
+    fs::write(
+        &init,
+        r#"require('plug').dashboard({plugin="check.lua",view="home"})"#,
+    )?;
+    for body in [
+        "return b, false",
+        r#"return b, {place="popup"}"#,
+        "return b, {threads=true}",
+        "return b, {regions=function() end}",
+        "orb.view.open(b)",
+        "orb.thread.compose()",
+        "orb.ui.dashboard('x', function() end)",
+        "error('factory error')",
+    ] {
+        fs::write(
+            &script,
+            format!(
+                "orb.ui.dashboard('home', function() local b=orb.buf.get_or_create('x') {body} end)"
+            ),
+        )?;
+        let rt = Runtime::start(roots.clone(), false);
+        let info = rt.initial()?;
+        assert!(matches!(info.dashboard, Some(Err(_))), "{body}");
+        rt.submit(Job::Dashboard(ROUTE))?;
+        assert!(matches!(receive(&rt), Reply::Error(Some(ROUTE), _)));
+    }
+    Ok(())
+}
+
+#[test]
+fn dashboard_requires_approved_dependencies_and_skips_direct_or_clean_launches() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let init = roots.config.join("init.lua");
+    let board = roots.config.join("board");
+    let dep = roots.config.join("library");
+    fs::create_dir_all(board.join("plugin"))?;
+    fs::create_dir_all(dep.join("lua"))?;
+    fs::write(dep.join("lua/greeting.lua"), "return 'hello'")?;
+    let setup = r#"
+        local plug = require('plug')
+        plug.setup({{dir="board",name="mine",cmd="Open",dependencies={{dir="library"}}}})
+        plug.dashboard({plugin="mine",view="home"})
+    "#;
+    fs::write(&init, setup)?;
+    fs::write(
+        board.join("plugin/view.lua"),
+        r#"
+        orb.command("Open", function() end)
+        orb.ui.dashboard("home", function()
+          return orb.buf.get_or_create("home", {text=require('greeting')})
+        end)
+    "#,
+    )?;
+    trust::record(&roots, &[Identity::Local(board.canonicalize()?)])?;
+    let rt = Runtime::start(roots.clone(), false);
+    let blocked = rt.initial()?;
+    assert!(matches!(blocked.dashboard, Some(Err(_))));
+    assert_eq!(blocked.pending, [dep.canonicalize()?]);
+    trust::record(&roots, &[Identity::Local(dep.canonicalize()?)])?;
+    let clean = Runtime::start(roots.clone(), true).initial()?;
+    assert!(clean.dashboard.is_none() && clean.loaded.is_empty());
+    let reader = Runtime::start_reader(roots.clone(), false).initial()?;
+    assert!(reader.dashboard.is_none());
+    assert!(reader.deferred.iter().any(|name| name == "mine"));
+    rt.submit(Job::Reload)?;
+    let enabled = registry(&rt);
+    assert_eq!(enabled.dashboard.unwrap().unwrap().plugin, "mine");
+    assert!(enabled.loaded.contains_key("library"));
+    let route = Route {
+        generation: enabled.generation,
+        ..ROUTE
+    };
+    rt.submit(Job::Dashboard(route))?;
+    assert!(matches!(receive(&rt), Reply::Dashboard(_,_,spec) if spec.text == "hello"));
+
+    // Both plugins are reloaded as one group because they depend on the
+    // same library. A new board cannot retain handles from the rejected VM.
+    let sibling = roots.config.join("sibling");
+    fs::create_dir_all(sibling.join("plugin"))?;
+    trust::record(&roots, &[Identity::Local(sibling.canonicalize()?)])?;
+    fs::write(sibling.join("plugin/fail.lua"), "error('sibling failed')")?;
+    fs::write(
+        &init,
+        setup.replace(
+            "plug.setup({",
+            "plug.setup({{dir='sibling',dependencies={{dir='library'}}},",
+        ),
+    )?;
+    rt.submit(Job::Reload)?;
+    let rejected = registry(&rt);
+    assert_eq!(rejected.generation, enabled.generation);
+    assert!(
+        rejected
+            .dashboard_reload_error
+            .unwrap()
+            .contains("sibling failed")
+    );
+
+    fs::write(
+        &init,
+        setup.replace("dir=\"board\"", "dir=\"board\",enabled=false"),
+    )?;
+    rt.submit(Job::Reload)?;
+    let disabled = registry(&rt);
+    assert!(matches!(disabled.dashboard, Some(Err(_))));
+    assert!(!disabled.loaded.contains_key("mine"));
+    assert!(disabled.generation > enabled.generation);
+    Ok(())
+}
+
+#[test]
+fn dashboard_preview_revocation_drops_the_prepared_factory_and_callbacks() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let script = roots.config.join("plugin/check.lua");
+    fs::write(
+        roots.config.join("init.lua"),
+        r#"require("plug").dashboard({plugin="check.lua",view="x"})"#,
+    )?;
+    fs::write(
+        &script,
+        r#"orb.ui.dashboard("x", function() return orb.buf.get_or_create("hi") end)"#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    let info = rt.initial()?;
+    let grant = &info.previews["check.lua"];
+    assert!(grant.grant() && grant.revoke());
+    rt.submit(Job::Dashboard(ROUTE))?;
+    assert!(matches!(registry(&rt).dashboard, Some(Err(_))));
+    assert!(matches!(receive(&rt), Reply::Error(Some(ROUTE), _)));
+    fs::write(&script, "invalid syntax!")?;
+    rt.submit(Job::Reload)?;
+    assert!(matches!(registry(&rt).dashboard, Some(Err(_))));
+    Ok(())
 }
 
 #[test]
@@ -236,6 +774,451 @@ fn canvas_render_is_scoped_to_one_callback_panel_and_generation() -> Result<()> 
 }
 
 #[test]
+fn region_views_require_a_read_only_buffer_and_exclusive_renderer() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/check.lua"),
+        r#"
+        local function draw(c) end
+        local function board()
+          return orb.buf.get_or_create("board", {editable=false})
+        end
+        orb.command("Editable", function()
+          orb.view.open(orb.buf.get_or_create("notes"), {regions=draw})
+        end)
+        orb.command("Both", function() orb.view.open(board(), {regions=draw, render=draw}) end)
+        orb.command("Invalid", function() orb.view.open(board(), {regions=true}) end)
+        orb.command("NoRegions", function() orb.view.open(board(), {threads=true}) end)
+        orb.command("Disabled", function() orb.view.open(board(), {threads=false}) end)
+        orb.command("Render", function() orb.view.open(board(), {render=draw, threads=true}) end)
+        orb.command("Wrong", function() orb.view.open(board(), {regions=draw, threads=1}) end)
+        orb.command("String", function() orb.view.open(board(), {regions=draw, threads="false"}) end)
+        orb.command("FilterPlain", function() orb.view.open(board(), {filter=true}) end)
+        orb.command("FilterStatic", function() orb.view.open(board(), {regions=draw, filter=true}) end)
+        orb.command("FilterInvalid", function()
+          orb.view.open(board(), {regions=draw, threads=true, filter=1})
+        end)
+        orb.command("FilterSlash", function()
+          local b = board()
+          orb.keymap.set("/", draw, {buffer=b})
+          orb.view.open(b, {regions=draw, threads=true, filter=true})
+        end)
+        orb.command("Plain", function()
+          local b = board()
+          orb.keymap.set("j", draw, {buffer=b})
+          orb.view.open(b)
+        end)
+        orb.command("Canvas", function()
+          local b = board()
+          orb.keymap.set("j", draw, {buffer=b})
+          orb.view.open(b, {render=draw})
+        end)
+        orb.command("Reserved", function()
+          local b = board()
+          orb.keymap.set(":", draw, {buffer=b})
+          orb.view.open(b, {regions=draw})
+        end)
+        orb.command("Late", function()
+          local b = board()
+          orb.view.open(b, {regions=draw})
+          orb.keymap.set("l", draw, {buffer=b})
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).diagnostics.is_empty());
+    for command in [
+        "Editable",
+        "Both",
+        "Invalid",
+        "NoRegions",
+        "Disabled",
+        "Render",
+        "Wrong",
+        "String",
+        "FilterPlain",
+        "FilterStatic",
+        "FilterInvalid",
+        "FilterSlash",
+        "Plain",
+        "Canvas",
+        "Reserved",
+        "Late",
+    ] {
+        rt.submit(Job::Invoke(ROUTE, command.into()))?;
+        assert!(
+            matches!(receive(&rt), Reply::Error(Some(ROUTE), _)),
+            "{command}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn region_movement_uses_a_fresh_copy_and_keeps_only_surviving_ids() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/board.lua"),
+        r#"
+        orb.command("Board", function()
+          local b = orb.buf.get_or_create("board", {editable=false, text="fallback"})
+          local old
+          orb.keymap.set("l", function(ctx)
+            assert(ctx.width == 80 and ctx.height == 3 and #ctx.regions == 2)
+            assert(ctx.line == nil and ctx.draft == nil and ctx.drawings == nil)
+            assert(ctx.threads == nil and ctx.regions[1].thread == nil and ctx.query == nil)
+            assert(ctx.selected == "one" or ctx.selected == nil)
+            local second = ctx.regions[2]
+            assert(second.id == "two" and second.row == 1 and second.column == 5)
+            assert(second.width == 4 and second.height == 2 and second.highlight == "Accent")
+            old = ctx
+            ctx.regions[1].id = "changed"
+            return second.id
+          end, {buffer=b,desc="Right"})
+          orb.keymap.set("j", function(ctx)
+            assert(ctx ~= old and ctx.regions ~= old.regions and ctx.regions[1].id == "one")
+            assert(ctx.selected == "two")
+            ctx.selected = "one"
+          end, {buffer=b})
+          orb.view.open(b, {threads=false, regions=function(c, ...)
+            assert(select('#', ...) == 0 and c.thread == nil)
+            local function item(id, col)
+              if c:region(id,1,col,4,2,"Accent") then c:text(1,col,id) end
+            end
+            if c.width == 80 then item("one",1) item("two",5)
+            elseif c.width == 40 then item("two",1) item("one",5)
+            else item("one",1) end
+          end})
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).keys.is_empty());
+    rt.submit(Job::Invoke(ROUTE, "Board".into()))?;
+    let Reply::BufferOpen(ROUTE, id, spec) = receive(&rt) else {
+        panic!("missing board")
+    };
+    assert!(spec.regions && !spec.render && !spec.editable && !spec.threads);
+    assert_eq!(spec.mappings[&'l'], "Right");
+    let draw = |width, previous: Option<&regions::Layout>, key: Option<char>| -> Result<_> {
+        rt.submit(Job::Regions(
+            ROUTE,
+            id,
+            regions::Input {
+                dashboard: None,
+                width,
+                height: 3,
+                initial: previous.is_none(),
+                selected: previous.and_then(|layout| layout.selected.clone()),
+                movement: key.map(|key| (key, previous.unwrap().regions.clone())),
+                threads: vec![Summary::default()],
+                query: None,
+            },
+        ))?;
+        let reply = receive(&rt);
+        let Reply::Regions(ROUTE, panel, Ok(layout)) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(panel, id);
+        assert_eq!(
+            layout.drawings.first().map(|d| d.text.as_str()),
+            layout.selected.as_deref()
+        );
+        Ok(layout)
+    };
+    let initial = draw(80, None, None)?;
+    assert_eq!(initial.selected.as_deref(), Some("one"));
+    let moved = draw(80, Some(&initial), Some('l'))?;
+    assert_eq!(moved.selected.as_deref(), Some("two"));
+    let stayed = draw(80, Some(&moved), Some('j'))?;
+    assert_eq!(stayed.selected, moved.selected);
+    let resized = draw(40, Some(&stayed), None)?;
+    assert_eq!(resized.selected, moved.selected);
+    assert_eq!(resized.drawings[0].column, 1);
+    let disappeared = draw(10, Some(&resized), None)?;
+    assert!(disappeared.selected.is_none());
+    let restored = draw(80, Some(&disappeared), None)?;
+    assert!(restored.selected.is_none());
+    let chosen = draw(80, Some(&restored), Some('l'))?;
+    assert_eq!(chosen.selected.as_deref(), Some("two"));
+    Ok(())
+}
+
+#[test]
+fn live_region_moves_resolve_original_addresses_across_snapshot_changes() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/board.lua"),
+        r#"
+        orb.command("Board", function()
+          local b = orb.buf.get_or_create("board", {editable=false})
+          local previous, old
+          orb.keymap.set("j", function(ctx)
+            assert(ctx.selected == "laptop/review" and ctx.regions[2].id == "devbox/review")
+            assert(ctx.query == nil)
+            assert(ctx.regions[2].thread == 2 and ctx.regions[3].thread == nil)
+            assert(ctx.threads ~= old and ctx.threads[2] ~= old[2])
+            assert(ctx.threads[2].workspace_name == "Work" and ctx.threads[2].provider == nil)
+            assert(ctx.threads[2].execution_host == "devbox" and ctx.threads[2].thread_id == "review")
+            ctx.threads[2].thread_id = "forged"
+            ctx.regions[2].thread = 1
+            old = ctx.threads
+            return ctx.regions[2].id
+          end, {buffer=b})
+          orb.keymap.set("x", function() previous:thread(1,9,1,1,1) end, {buffer=b})
+          orb.keymap.set("c", function() orb.thread.compose() end, {buffer=b})
+          orb.keymap.set("/", function() end, {buffer=b})
+          orb.view.open(b, {threads=true, filter=false, regions=function(c, threads, ...)
+            assert(select('#', ...) == 0)
+            assert(threads ~= old)
+            previous, old = c, threads
+            for i, t in ipairs(threads) do
+              assert(t.thread_id == "review" and t.workspace_name == "Work" and t.provider == nil)
+              local host = t.execution_host
+              t.execution_host = "fake"
+              if c:thread(i,i,1,10,1) then c:text(i,1,host) end
+            end
+            c:region("other",4,1,10,1)
+          end})
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).diagnostics.is_empty());
+    rt.submit(Job::Invoke(ROUTE, "Board".into()))?;
+    let Reply::BufferOpen(ROUTE, id, spec) = receive(&rt) else {
+        panic!("missing board")
+    };
+    assert!(spec.threads && spec.regions && !spec.editable && !spec.filter);
+    assert!(spec.mappings.contains_key(&'/'));
+    let draw =
+        |hosts: &[&str], previous: Option<&regions::Layout>, key: Option<char>| -> Result<_> {
+            let threads = hosts
+                .iter()
+                .map(|host| Summary {
+                    execution_host: (*host).into(),
+                    thread_id: "review".into(),
+                    workspace_name: "Work".into(),
+                    online: true,
+                    ..Summary::default()
+                })
+                .collect();
+            rt.submit(Job::Regions(
+                ROUTE,
+                id,
+                regions::Input {
+                    dashboard: None,
+                    width: 80,
+                    height: 10,
+                    initial: previous.is_none(),
+                    selected: previous.and_then(|layout| layout.selected.clone()),
+                    movement: key.map(|key| (key, previous.unwrap().regions.clone())),
+                    threads,
+                    query: None,
+                },
+            ))?;
+            let Reply::Regions(ROUTE, _, layout) = receive(&rt) else {
+                panic!("missing layout reply")
+            };
+            layout.map_err(anyhow::Error::msg)
+        };
+    let hosts = ["laptop", "devbox"];
+    let initial = draw(&hosts, None, None)?;
+    assert_eq!(initial.selected.as_deref(), Some("laptop/review"));
+    for key in ['x', 'c'] {
+        assert!(draw(&hosts, Some(&initial), Some(key)).is_err());
+    }
+    let moved = draw(&hosts, Some(&initial), Some('j'))?;
+    assert_eq!(moved.selected.as_deref(), Some("devbox/review"));
+    assert_eq!(moved.regions[1].thread, Some(2));
+    assert_eq!(moved.drawings[0].text, "devbox");
+    let reordered = draw(&["devbox", "laptop"], Some(&moved), None)?;
+    assert_eq!(reordered.selected, moved.selected);
+    assert_eq!(reordered.regions[0].thread, Some(1));
+    assert_eq!(reordered.drawings[0].row, 1);
+    let removed = draw(&["laptop"], Some(&reordered), None)?;
+    assert!(removed.selected.is_none() && removed.drawings.is_empty());
+    assert!(draw(&["laptop", "laptop"], None, None).is_err());
+    assert!(draw(&["malformed/host"], None, None).is_err());
+    Ok(())
+}
+
+#[test]
+fn region_mapping_and_draw_share_the_bounded_query_and_mask_it_in_errors() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/filter.lua"),
+        r#"
+        orb.command("Filter", function()
+          local b = orb.buf.get_or_create("filter", {editable=false})
+          orb.keymap.set("j", function(ctx)
+            assert(ctx.query == "search" and ctx.selected == "one")
+            ctx.query = "mutation"
+            return "two"
+          end, {buffer=b})
+          orb.keymap.set("x", function(ctx) error(ctx.query) end, {buffer=b})
+          orb.view.open(b, {threads=true, filter=true, regions=function(c, threads, query)
+            assert(type(query) == "string" and #threads == 0)
+            if query == "draw secret" then error(query) end
+            c:region("one",1,1,1,1)
+            c:region("two",2,1,1,1)
+            c:text(1,1,query)
+          end})
+        end)
+        "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).diagnostics.is_empty());
+    rt.submit(Job::Invoke(ROUTE, "Filter".into()))?;
+    let Reply::BufferOpen(ROUTE, id, spec) = receive(&rt) else {
+        panic!("missing filterable view")
+    };
+    assert!(spec.filter && spec.threads && spec.regions);
+    let draw = |query: &str, movement: Option<(char, &regions::Layout)>| -> Result<_> {
+        rt.submit(Job::Regions(
+            ROUTE,
+            id,
+            regions::Input {
+                dashboard: None,
+                width: 600,
+                height: 3,
+                initial: movement.is_none(),
+                selected: movement.and_then(|(_, layout)| layout.selected.clone()),
+                movement: movement.map(|(key, layout)| (key, layout.regions.clone())),
+                threads: Vec::new(),
+                query: Some(query.into()),
+            },
+        ))?;
+        let Reply::Regions(ROUTE, _, layout) = receive(&rt) else {
+            panic!("missing layout reply")
+        };
+        layout.map_err(anyhow::Error::msg)
+    };
+    let initial = draw("search", None)?;
+    let moved = draw("search", Some(('j', &initial)))?;
+    assert_eq!(moved.selected.as_deref(), Some("two"));
+    assert_eq!(moved.drawings[0].text, "search");
+    let long = draw(&"\ré".repeat(513), None)?;
+    assert_eq!(long.drawings[0].text, "é".repeat(512));
+    for (query, key) in [
+        ("draw secret", None),
+        ("move secret", Some(('x', &initial))),
+    ] {
+        let error = draw(query, key).unwrap_err().to_string();
+        assert!(!error.contains(query), "{error}");
+        assert!(!rt.callback_errors().join("\n").contains(query));
+    }
+    Ok(())
+}
+
+#[test]
+fn region_callbacks_expire_reject_bad_moves_and_recover_with_diagnostics() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    fs::write(
+        roots.config.join("plugin/board.lua"),
+        r#"
+        orb.command("Board", function()
+          local b = orb.buf.get_or_create("board", {editable=false})
+          local previous, draws = nil, 0
+          local function map(key, f) orb.keymap.set(key, f, {buffer=b}) end
+          map("a", function(ctx) ctx.regions[1].id = "fake" return "fake" end)
+          map("b", function() return 7 end)
+          map("c", function() orb.thread.compose() end)
+          map("d", function() orb.buf.get_or_create("late") end)
+          map("e", function() previous:region("late",3,1,1,1) end)
+          map("f", function() while true do end end)
+          map("g", function() assert(draws == 1) return "one" end)
+          orb.view.open(b, {regions=function(c)
+            draws = draws + 1
+            previous = c
+            c:region("one",1,1,1,1)
+            if c.width == 1 then c:region("bad",1,1,1,1) end
+          end})
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots, false);
+    assert!(registry(&rt).diagnostics.is_empty());
+    rt.submit(Job::Invoke(ROUTE, "Board".into()))?;
+    let Reply::BufferOpen(ROUTE, id, _) = receive(&rt) else {
+        panic!("missing board")
+    };
+    let submit = |route, width, movement: Option<(char, Vec<regions::Item>)>| {
+        rt.submit(Job::Regions(
+            route,
+            id,
+            regions::Input {
+                dashboard: None,
+                width,
+                height: 3,
+                initial: movement.is_none(),
+                selected: None,
+                movement,
+                threads: Vec::new(),
+                query: None,
+            },
+        ))
+    };
+    submit(Route { pane: 8, ..ROUTE }, 40, None)?;
+    assert!(matches!(receive(&rt), Reply::Regions(_, _, Err(_))));
+    submit(ROUTE, 40, None)?;
+    let Reply::Regions(ROUTE, _, Ok(layout)) = receive(&rt) else {
+        panic!("missing layout")
+    };
+    rt.submit(Job::BufferKey(
+        ROUTE,
+        id,
+        BufferKey {
+            key: 'g',
+            revision: 1,
+            row: 1,
+            column: 1,
+            line: String::new(),
+        },
+    ))?;
+    assert!(matches!(receive(&rt), Reply::Error(Some(ROUTE), _)));
+    for key in ['a', 'b', 'c', 'd', 'e', 'f'] {
+        submit(ROUTE, 40, Some((key, layout.regions.clone())))?;
+        assert!(
+            matches!(receive(&rt), Reply::Regions(ROUTE, _, Err(_))),
+            "{key}"
+        );
+    }
+    submit(ROUTE, 40, Some(('g', layout.regions)))?;
+    assert!(matches!(receive(&rt), Reply::Regions(ROUTE, _, Ok(_))));
+    submit(ROUTE, 1, None)?;
+    assert!(matches!(receive(&rt), Reply::Regions(ROUTE, _, Err(_))));
+    let errors = rt.callback_errors().join("\n");
+    for text in [
+        "board.lua · region key a",
+        "unknown region ID",
+        "expected a string",
+        "only commands",
+        "exceeded",
+        "board.lua · regions",
+        "overlap",
+    ] {
+        assert!(errors.contains(text), "{text}: {errors}");
+    }
+    rt.submit(Job::Close(id))?;
+    submit(ROUTE, 40, None)?;
+    assert!(matches!(receive(&rt), Reply::Regions(_, _, Err(error)) if error.contains("closed")));
+    rt.submit(Job::Reload)?;
+    let generation = registry(&rt).generation;
+    submit(ROUTE, 40, None)?;
+    submit(
+        Route {
+            generation,
+            ..ROUTE
+        },
+        40,
+        None,
+    )?;
+    assert!(matches!(receive(&rt), Reply::Regions(r, _, Err(_)) if r.generation == generation));
+    Ok(())
+}
+
+#[test]
 fn buffer_mapping_is_bound_to_the_opening_pane_and_runtime() -> Result<()> {
     let (_home, roots) = fixture()?;
     fs::write(
@@ -343,7 +1326,7 @@ orb.command("Native", string.upper)"#,
         assert!(matches!(receive(&rt), Reply::Error(..)));
     }
     rt.submit(Job::Invoke(ROUTE, "Panel".into()))?;
-    let Reply::Open(_, id, _) = receive(&rt) else {
+    let Reply::Open(_, id, ..) = receive(&rt) else {
         panic!("expected panel")
     };
     rt.submit(Job::Filter(ROUTE, id, vec![row]))?;
@@ -458,6 +1441,60 @@ fn callback_health_bounds_history_and_counts_repeated_renderer_failures() -> Res
 }
 
 #[test]
+fn failed_reload_cannot_retain_an_instance_with_preview_access() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let script = roots.config.join("plugin/review.lua");
+    let source = r#"
+        local remembered
+        orb.command("Review", function()
+          orb.ui.thread_picker({title="Review",items=function(rows)
+            remembered = rows[1].last_user_message or "metadata"
+            return {{index=1, label=remembered}}
+          end})
+        end)
+        orb.command("Echo", function() error(remembered) end)
+    "#;
+    fs::write(&script, source)?;
+    let rt = Runtime::start(roots, false);
+    let info = registry(&rt);
+    let grant = &info.previews["review.lua"];
+    rt.submit(Job::Invoke(ROUTE, "Review".into()))?;
+    let Reply::PickerOpen(_, id, ..) = receive(&rt) else {
+        panic!("missing picker");
+    };
+    // Supply the same row both times to check permission at the Lua boundary.
+    let row = Summary {
+        execution_host: "laptop".into(),
+        thread_id: "one".into(),
+        online: true,
+        last_user_message: Some("sensitive text".into()),
+        ..Default::default()
+    };
+    for label in ["metadata", "sensitive text"] {
+        rt.submit(Job::Pick(ROUTE, id, vec![row.clone()], String::new()))?;
+        assert!(matches!(receive(&rt), Reply::PickerRows(_,_, rows) if rows[0].label == label));
+        if label == "metadata" {
+            assert!(grant.grant());
+        }
+    }
+    rt.submit(Job::Invoke(ROUTE, "Echo".into()))?;
+    assert!(matches!(receive(&rt), Reply::Error(_, msg) if !msg.contains("sensitive text")));
+    assert!(!rt.callback_errors().join("\n").contains("sensitive text"));
+
+    fs::write(&script, "invalid syntax!")?;
+    rt.submit(Job::Reload)?;
+    let broken = registry(&rt);
+    assert!(grant.retired() && !grant.grant());
+    assert!(!broken.commands.contains_key("Review"));
+    assert!(!broken.previews.contains_key("review.lua"));
+    fs::write(script, source)?;
+    rt.submit(Job::Reload)?;
+    let fresh = registry(&rt);
+    assert!(!fresh.previews["review.lua"].granted());
+    Ok(())
+}
+
+#[test]
 fn personal_reload() -> Result<()> {
     let (_home, roots) = fixture()?;
     let script = roots.config.join("plugin/waiting.lua");
@@ -478,7 +1515,7 @@ fn personal_reload() -> Result<()> {
         ..ROUTE
     };
     rt.submit(Job::Invoke(route, "Waiting".into()))?;
-    let Reply::Open(r, id, title) = receive(&rt) else {
+    let Reply::Open(r, id, title, _) = receive(&rt) else {
         panic!("working registration was lost")
     };
     assert_eq!(r, route);
@@ -943,7 +1980,7 @@ fn next_thread_is_unavailable_to_background_callbacks() -> Result<()> {
     rt.submit(Job::Event(Event::DashboardEnter))?;
     assert!(matches!(receive(&rt), Reply::Error(None, msg) if msg.contains("commands and keys")));
     rt.submit(Job::Invoke(ROUTE, "List".into()))?;
-    let Reply::Open(_, id, _) = receive(&rt) else {
+    let Reply::Open(_, id, ..) = receive(&rt) else {
         panic!("missing panel")
     };
     rt.submit(Job::Filter(ROUTE, id, vec![Summary::default()]))?;
@@ -1020,6 +2057,56 @@ fn restricted_and_bounded() -> Result<()> {
 }
 
 #[test]
+fn inspection_keeps_deferred_plugins_idle_and_follows_the_configured_command() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let dir = roots.config.join("board");
+    fs::create_dir_all(dir.join("plugin"))?;
+    fs::write(
+        roots.config.join("init.lua"),
+        r#"
+        require("plug").setup({{dir="board", cmd="Show",
+            keys={{"<prefix>W", "<cmd>Show<cr>"}} }})
+    "#,
+    )?;
+    fs::write(
+        dir.join("plugin/a.lua"),
+        r#"orb.command("Show", function() end)
+orb.keymap.set("<prefix>W", function() error("shadowed") end)
+orb.on("ThreadStatusChanged", function() end)
+"#,
+    )?;
+    trust::record(&roots, &[Identity::Local(dir)])?;
+    let rt = Runtime::start(roots, false);
+    assert_eq!(registry(&rt).deferred, ["board"]);
+    let inspect = || -> Result<inspect::Snapshot> {
+        let (tx, rx) = mpsc::channel();
+        rt.submit(Job::Inspect(ROUTE, None, tx))?;
+        Ok(rx.recv_timeout(Duration::from_secs(3))?)
+    };
+    let before = inspect()?;
+    assert!(before.keys["<prefix>W"].location.is_none());
+    assert!(
+        before
+            .handlers
+            .iter()
+            .any(|e| e.label.contains(":Show · board · deferred"))
+    );
+    rt.submit(Job::Key(ROUTE, "<prefix>W".into()))?;
+    assert!(registry(&rt).loaded.contains_key("board"));
+    assert!(matches!(receive(&rt), Reply::Handled(_)));
+    let snapshot = inspect()?;
+    let location = snapshot.keys["<prefix>W"].location.as_ref().unwrap();
+    assert_eq!(location.label, "plugin/a.lua:1");
+    assert!(snapshot.handlers.iter().any(|e| {
+        e.label.contains("ThreadStatusChanged · board")
+            && e.location
+                .as_ref()
+                .is_some_and(|l| l.label == "plugin/a.lua:3")
+    }));
+    Ok(())
+}
+
+#[test]
 fn lazy_command_key_and_event_replay_once() -> Result<()> {
     let (_home, roots) = fixture()?;
     let dir = roots.config.join("waiting.orbmux");
@@ -1058,7 +2145,7 @@ fn lazy_command_key_and_event_replay_once() -> Result<()> {
     let rt = Runtime::start(roots.clone(), false);
     let initial = registry(&rt);
     assert!(initial.commands.is_empty());
-    assert_eq!(initial.pending, [dir.clone()]);
+    assert_eq!(initial.pending, std::slice::from_ref(&dir));
     trust::record(&roots, &[Identity::Local(dir)])?;
     rt.submit(Job::Reload)?;
     let info = registry(&rt);
@@ -1074,9 +2161,9 @@ fn lazy_command_key_and_event_replay_once() -> Result<()> {
     })))?;
     assert_eq!(registry(&rt).loaded.len(), 1);
     rt.submit(Job::Key(route, "<prefix>W".into()))?;
-    assert!(matches!(receive(&rt), Reply::Open(_,_,title) if title=="14"));
+    assert!(matches!(receive(&rt), Reply::Open(_,_,title,_) if title=="14"));
     rt.submit(Job::Invoke(route, "Show".into()))?;
-    assert!(matches!(receive(&rt), Reply::Open(_,_,title) if title=="15"));
+    assert!(matches!(receive(&rt), Reply::Open(_,_,title,_) if title=="15"));
     Ok(())
 }
 
@@ -1188,13 +2275,13 @@ fn callback_timeout_leaves_the_worker_usable() -> Result<()> {
     rt.submit(Job::Invoke(ROUTE, "Stall".into()))?;
     assert!(matches!(receive(&rt), Reply::Error(Some(_), _)));
     rt.submit(Job::Invoke(ROUTE, "SlowFilter".into()))?;
-    let Reply::Open(_, id, _) = receive(&rt) else {
+    let Reply::Open(_, id, ..) = receive(&rt) else {
         panic!("expected slow panel")
     };
     rt.submit(Job::Filter(ROUTE, id, vec![Summary::default()]))?;
     assert!(matches!(receive(&rt), Reply::Error(Some(_), _)));
     rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
-    assert!(matches!(receive(&rt), Reply::Open(_,_,title) if title=="Waiting for you"));
+    assert!(matches!(receive(&rt), Reply::Open(_,_,title,_) if title=="Waiting for you"));
     Ok(())
 }
 
@@ -1224,7 +2311,7 @@ fn optional_fields_are_nil_and_events_cannot_open_panels() -> Result<()> {
     rt.submit(Job::Event(Event::ThreadEnter(Summary::default())))?;
     assert!(matches!(receive(&rt), Reply::Error(None, _)));
     rt.submit(Job::Key(ROUTE, "<prefix>T".into()))?;
-    let Reply::Open(_, id, title) = receive(&rt) else {
+    let Reply::Open(_, id, title, _) = receive(&rt) else {
         panic!("optional fields should be nil")
     };
     assert_eq!(title, "Okay");
@@ -1264,7 +2351,7 @@ fn picker_preserves_plugin_order_and_resolves_against_the_visible_snapshot() -> 
     let rt = Runtime::start(roots, false);
     assert!(registry(&rt).commands.contains_key("Pick"));
     rt.submit(Job::Invoke(ROUTE, "Pick".into()))?;
-    let Reply::PickerOpen(route, id, title, prompt, query) = receive(&rt) else {
+    let Reply::PickerOpen(route, id, title, prompt, query, ..) = receive(&rt) else {
         panic!("expected picker")
     };
     assert_eq!(route, ROUTE);
@@ -1336,7 +2423,7 @@ fn invalid_picker_results_and_timeouts_do_not_break_later_queries() -> Result<()
     let rt = Runtime::start(roots, false);
     assert!(registry(&rt).keys.contains_key("<prefix>T"));
     rt.submit(Job::Key(ROUTE, "<prefix>T".into()))?;
-    let Reply::PickerOpen(_, id, _, prompt, query) = receive(&rt) else {
+    let Reply::PickerOpen(_, id, _, prompt, query, ..) = receive(&rt) else {
         panic!("expected picker")
     };
     assert_eq!(prompt, "> ");
@@ -1512,7 +2599,7 @@ fn a_failed_lazy_library_blocks_its_dependents() -> Result<()> {
 
 #[allow(dead_code)]
 #[path = "../../../tests/common/git.rs"]
-mod git_fixture;
+pub(super) mod git_fixture;
 
 #[test]
 fn deferred_snapshot_uses_only_verified_scripts_and_modules() -> Result<()> {
@@ -1561,14 +2648,14 @@ fn deferred_snapshot_uses_only_verified_scripts_and_modules() -> Result<()> {
     )?;
     rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
     assert_eq!(registry(&rt).loaded.len(), 1);
-    let Reply::Open(_, _, title) = receive(&rt) else {
+    let Reply::Open(_, _, title, _) = receive(&rt) else {
         panic!("missing deferred view")
     };
     assert_eq!(title, "Waiting for you");
 
     fs::write(tree.join("lua/label.lua"), "return 'Modified module'")?;
     rt.submit(Job::Invoke(ROUTE, "Title".into()))?;
-    let Reply::Open(_, _, title) = receive(&rt) else {
+    let Reply::Open(_, _, title, _) = receive(&rt) else {
         panic!("missing module view")
     };
     assert_eq!(title, "Original module");
@@ -1627,7 +2714,7 @@ fn status_batches_drop_stale_generations_and_continue_after_errors() -> Result<(
         },
         "Seen".into(),
     ))?;
-    assert!(matches!(receive(&rt),Reply::Open(_,_,title) if title=="beforeafter"));
+    assert!(matches!(receive(&rt),Reply::Open(_,_,title,_) if title=="beforeafter"));
     Ok(())
 }
 
