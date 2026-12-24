@@ -8,5 +8,5 @@
 ## 2. Author experience
 
 - [x] 2.1 Publish the guide, example placements and offline help, and verify the LuaLS definitions in Neovim. Max effort **No** (`default`).
-- [ ] 2.2 Record observed friction and remaining questions from the author trials. Max effort **No** (`default`).
-- [ ] 2.3 Run the regression suite, update the roadmap and validate and archive the OpenSpec change. Max effort **No** (`default`).
+- [x] 2.2 Record observed friction and remaining questions from the author trials. Max effort **No** (`default`).
+- [x] 2.3 Run the regression suite, update the roadmap and validate and archive the OpenSpec change. Max effort **No** (`default`).

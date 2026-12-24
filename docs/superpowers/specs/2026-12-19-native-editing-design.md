@@ -1,6 +1,6 @@
 # Native Vim editing for Orbmux
 
-Design for review · 19 December 2026 · ORB-30 through ORB-37
+Implemented · 19 December 2026 · ORB-30 through ORB-37
 
 **Start with a multiline edit in memory.** Paste into the middle of a sentence, change a word on the second line, undo the change and recover the original cursor position. The Rust engine supports these operations in plugin scratchpads.
 
@@ -10,7 +10,7 @@ Design for review · 19 December 2026 · ORB-30 through ORB-37
 - Use a native Rust editing engine for plugin buffers so they work without installing Neovim. Keep prompt editing in the user’s preferred external editor.
 - Give authors persistent text buffers and direct drawing within their allocated terminal cells. A plugin should work in a narrow split beside an editor, with the user's theme and prefix.
 
-ORB-30 through ORB-36 are complete. The [prompt editor spec](../../../openspec/specs/prompt-editor/spec.md) covers the working composer. The [plugin buffer spec](../../../openspec/specs/plugin-buffers/spec.md) covers shared notes and local mappings. The [canvas spec](../../../openspec/specs/plugin-canvas/spec.md) covers custom drawing around the native editor. The [placement spec](../../../openspec/specs/plugin-placement/spec.md) covers user control over where the buffer appears.
+ORB-30 through ORB-37 are complete. The [prompt editor spec](../../../openspec/specs/prompt-editor/spec.md) covers the working composer. The [plugin buffer spec](../../../openspec/specs/plugin-buffers/spec.md) covers shared notes and local mappings. The [canvas spec](../../../openspec/specs/plugin-canvas/spec.md) covers custom drawing around the native editor. The [placement spec](../../../openspec/specs/plugin-placement/spec.md) covers user control over where the buffer appears.
 
 ## Edit an agent prompt
 
@@ -58,7 +58,7 @@ The [client](../../../src/ui/client/plug/buffers.rs) scopes names to one plugin 
 
 **ORB-36 is complete.** A user can [configure placement](../../plugins.md#choose-where-a-plugin-opens) for each plugin in `init.lua`. The client opens `orb.view.open` views in the current pane, a split below or to the right, or a pane-local popup. The [tmux tests](../../../tests/plugin_placement.rs) check that closing a temporary split restores focus and that a parked reply survives a change of placement. Direct invocation from a separate tmux editor pane remains a later integration decision.
 
-**ORB-37.** Try the same scratchpad in two placements and use a compact, read-only agent board to exercise custom drawing. Test in real tmux at 50 and 120 columns, including a remapped prefix and an unsent reply. Document the working examples in the plugin guide, LuaLS definitions and offline help. Record remaining friction before expanding the API.
+**ORB-37 is complete.** [Scratch and AgentBoard](../../plugins.md#read-the-agent-board) run together using the public Lua API. The [tmux tests](../../../tests/plugin_examples.rs) use 50 and 120 columns, a remapped prefix, two Scratch placements and an unsent reply. The [author trials](../../decisions/plugin-interfaces.md) cover LuaLS, offline help and the difference between drawing counts and selecting a thread. See the [example requirements](../../../openspec/specs/plugin-examples/spec.md).
 
 ## Release checks
 
