@@ -53,3 +53,58 @@ Placement SHALL use existing client-owned documents and reject stale callbacks. 
 
 - **WHEN** a placed view is closed, detached on reload or replaced
 - **THEN** a late reply cannot mutate or draw into another view and the document remains recoverable through the normal buffer list
+
+### Requirement: Configured dashboard root
+
+The client SHALL let users select an approved Lua dashboard for a normal launch. It SHALL provide scoped thread summaries and navigation with no running default dashboard. An explicit reader target and clean startup SHALL bypass this selection.
+
+#### Scenario: Switch from tmux
+
+- **WHEN** a configured user enters Orbmux from tmux with a waiting thread in the active workspace
+- **THEN** the first application frame belongs to the selected Lua dashboard
+- **AND** the native list receives no initialization, refresh, render or input calls
+
+#### Scenario: Bypass the dashboard
+
+- **WHEN** the user opens a specific thread or starts with `--clean`
+- **THEN** the requested reader or clean client opens without mounting the configured dashboard
+
+### Requirement: Return to the chosen view
+
+Opening a bound thread SHALL validate its execution address against the current window and preserve the source view. Failure SHALL leave a usable client and SHALL NOT answer or send anything.
+
+#### Scenario: Read and return
+
+- **WHEN** the user filters two same-ID threads on different hosts, opens the remote match and presses Backspace in reader navigation mode
+- **THEN** the filtered root returns at that match if still visible
+- **AND** the waiting request remains pending and switching back restores the original tmux pane
+
+#### Scenario: Broken registration
+
+- **WHEN** the root cannot load on startup or a reload returns an invalid view
+- **THEN** startup offers recovery and a failed reload retains the prior working view
+- **AND** the client reports the error without revealing unsent text
+
+### Requirement: User-defined layouts
+
+The client SHALL let users compose named views in nested columns and rows, size them in cells or share available space, and control window focus and geometry at runtime. Geometry changes SHALL preserve live buffer and view state.
+
+#### Scenario: Resize a nested layout
+
+- **WHEN** a user places an explorer beside two stacked views, moves a divider, zooms and restores the lower view
+- **THEN** the intended dimensions and focus return with the same cursor and selection
+- **AND** the enclosing tmux geometry is unchanged
+
+#### Scenario: Terminal becomes too narrow
+
+- **WHEN** a split tree cannot fit after a resize and is later given enough space
+- **THEN** the focused leaf stays usable while narrow and the complete split tree returns on expansion
+
+### Requirement: Safe layout edits
+
+The client SHALL keep the previous working layout on invalid configuration and reject callbacks targeting removed or replaced windows.
+
+#### Scenario: Reload and close
+
+- **WHEN** a reload repeats a window name and the user then closes a sibling with a render pending
+- **THEN** the invalid tree is rejected and the old reply cannot draw over the surviving window
