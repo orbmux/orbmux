@@ -206,6 +206,7 @@ impl Sources {
             current.contains(id)
                 && match id {
                     Identity::Local(_) => true,
+                    Identity::Distribution { .. } => false,
                     Identity::Git { source, commit } => {
                         store::read(&self.roots).is_ok_and(|lock| {
                             lock.plugins

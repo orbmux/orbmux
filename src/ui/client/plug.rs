@@ -894,14 +894,17 @@ impl Client {
         self.work.push(work);
         tokio::task::spawn_blocking(move || {
             let run = || -> Result<Outcome> {
-                if let Some(plan) = confirmed {
-                    manager::apply(&roots, *plan)?;
-                    return Ok(Outcome::Reload);
-                }
                 if action == Action::Health {
                     return Ok(Outcome::Health(manager::health(&roots)));
                 }
-                let plan = manager::preview(&roots, action, name.as_deref())?;
+                let plan = match confirmed {
+                    Some(plan) if plan.awaiting_fetch() => manager::fetch(&roots, *plan)?,
+                    Some(plan) => {
+                        manager::apply(&roots, *plan)?;
+                        return Ok(Outcome::Reload);
+                    }
+                    None => manager::preview(&roots, action, name.as_deref())?,
+                };
                 if !plan.needs_confirmation()
                     && matches!(action, Action::Reload | Action::Install | Action::Restore)
                 {

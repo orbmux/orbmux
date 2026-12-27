@@ -9,12 +9,19 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum Identity {
     Local(PathBuf),
-    Git { source: String, commit: String },
+    Git {
+        source: String,
+        commit: String,
+    },
+    Distribution {
+        source: String,
+        commit: String,
+        hash: String,
+    },
 }
 
 pub fn local(roots: &Roots, path: &Path) -> Result<PathBuf> {
@@ -50,10 +57,11 @@ pub fn approved(roots: &Roots, identity: &Identity) -> Result<bool> {
     Ok(read(roots)?.contains(identity))
 }
 
-pub fn record(roots: &Roots, identities: &[Identity]) -> Result<()> {
-    if identities.is_empty() {
-        return Ok(());
-    }
+// Hold this writer through publication or rollback of the complete review.
+pub(super) fn prepare(
+    roots: &Roots,
+    identities: &[Identity],
+) -> Result<(File, BTreeSet<Identity>)> {
     fs::create_dir_all(&roots.state)?;
     let writer = OpenOptions::new()
         .write(true)
@@ -73,12 +81,13 @@ pub fn record(roots: &Roots, identities: &[Identity]) -> Result<()> {
         }
         grants.insert(identity.clone());
     }
-    let file = NamedTempFile::new_in(&roots.state)?;
-    serde_json::to_writer_pretty(file.as_file(), &grants)?;
-    file.as_file().sync_all()?;
-    file.persist(roots.state.join("approvals.json"))?;
-    File::open(&roots.state)?.sync_all()?;
-    Ok(())
+    Ok((writer, grants))
+}
+
+#[cfg(test)]
+pub fn record(roots: &Roots, identities: &[Identity]) -> Result<()> {
+    let unchanged = super::store::read(roots)?;
+    super::store::publish_review(roots, &unchanged, &unchanged, identities, None)
 }
 
 #[cfg(test)]

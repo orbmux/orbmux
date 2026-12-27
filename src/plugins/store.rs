@@ -23,7 +23,42 @@ pub struct Entry {
 #[serde(deny_unknown_fields)]
 pub struct Lock {
     version: u8,
+    #[serde(deserialize_with = "unique_entries")]
     pub plugins: BTreeMap<String, Entry>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "unique_entries"
+    )]
+    pub distributions: BTreeMap<String, Entry>,
+}
+
+// A publisher must not be able to hide one pin behind a duplicate JSON key.
+fn unique_entries<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Entry>, D::Error> {
+    struct Entries;
+    impl<'de> serde::de::Visitor<'de> for Entries {
+        type Value = BTreeMap<String, Entry>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+            out.write_str("unique lock entries")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some((name, pin)) = map.next_entry()? {
+                if entries.insert(name, pin).is_some() {
+                    return Err(serde::de::Error::custom("duplicate lock entry"));
+                }
+            }
+            Ok(entries)
+        }
+    }
+    deserializer.deserialize_map(Entries)
 }
 
 impl Default for Lock {
@@ -31,7 +66,19 @@ impl Default for Lock {
         Self {
             version: 1,
             plugins: BTreeMap::new(),
+            distributions: BTreeMap::new(),
         }
+    }
+}
+
+impl Lock {
+    pub(super) fn set_distributions(&mut self, entries: BTreeMap<String, Entry>) {
+        self.version = if entries.is_empty() { 1 } else { 2 };
+        self.distributions = entries;
+    }
+
+    pub(super) fn snapshots(&self) -> impl Iterator<Item = &Entry> {
+        self.plugins.values().chain(self.distributions.values())
     }
 }
 
@@ -73,9 +120,23 @@ fn read_file(path: &Path) -> Result<Option<Lock>> {
         return Ok(None);
     };
     let bytes = bounded(file, MAX_LOCK).context("reading plug-lock.json")?;
-    let lock: Lock = serde_json::from_slice(&bytes).context("invalid plug-lock.json")?;
-    ensure!(lock.version == 1, "unsupported plug-lock.json format");
-    for (name, entry) in &lock.plugins {
+    parse_lock(&bytes).map(Some)
+}
+
+pub(super) fn parse_lock(bytes: &[u8]) -> Result<Lock> {
+    ensure!(bytes.len() as u64 <= MAX_LOCK, "plug-lock.json too large");
+    let lock: Lock = serde_json::from_slice(bytes).context("invalid plug-lock.json")?;
+    ensure!(
+        matches!(
+            (lock.version, lock.distributions.is_empty()),
+            (1, true) | (2, false)
+        ),
+        "unsupported plug-lock.json format"
+    );
+    for (source, entry) in &lock.distributions {
+        ensure!(source == &entry.source, "invalid distribution lock key");
+    }
+    for (name, entry) in lock.plugins.iter().chain(&lock.distributions) {
         ensure!(
             !name.is_empty() && !name.chars().any(char::is_control),
             "invalid lock name"
@@ -93,7 +154,7 @@ fn read_file(path: &Path) -> Result<Option<Lock>> {
             );
         }
     }
-    Ok(Some(lock))
+    Ok(lock)
 }
 
 pub fn read(roots: &Roots) -> Result<Lock> {
@@ -126,7 +187,23 @@ pub fn verified_sources(
 ) -> Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>)> {
     let mut sources = BTreeMap::new();
     let tree = verify(roots, entry, Some(&mut sources))?;
+    sources.retain(|name, _| {
+        name.extension().is_some_and(|ext| ext == "lua")
+            && (name.starts_with("plugin") || name.starts_with("lua"))
+    });
     Ok((tree.canonicalize()?, sources))
+}
+
+pub(super) fn tree_digest(tree: &Path) -> Result<String> {
+    tree_hash(tree, None)
+}
+
+// Configuration and published lock advice must come from the very bytes
+// covered by the distribution approval, including root-level files.
+pub(super) fn distribution_files(tree: &Path) -> Result<(String, BTreeMap<PathBuf, Vec<u8>>)> {
+    let mut files = BTreeMap::new();
+    let hash = tree_hash(tree, Some(&mut files))?;
+    Ok((hash, files))
 }
 
 fn verify(
@@ -168,8 +245,16 @@ fn tree_hash(root: &Path, mut sources: Option<&mut BTreeMap<PathBuf, Vec<u8>>>) 
     let mut pending = vec![root.to_owned()];
     let mut hash = Sha256::new();
     let mut remaining = git::MAX_TREE;
+    let mut count = 0;
+    let mut entries = 1024 * 64;
     while let Some(dir) = pending.pop() {
-        let mut files = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;
+        check_dir(&dir)?;
+        let mut files = fs::read_dir(dir)?
+            .take(entries + 1)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        entries = entries
+            .checked_sub(files.len())
+            .context("too many snapshot entries")?;
         files.sort_by_key(|file| file.file_name());
         for file in files {
             let path = file.path();
@@ -179,6 +264,8 @@ fn tree_hash(root: &Path, mut sources: Option<&mut BTreeMap<PathBuf, Vec<u8>>>) 
                 continue;
             }
             ensure!(kind.is_file(), "unsafe file in snapshot");
+            count += 1;
+            ensure!(count <= 1024, "too many snapshot files");
             let name = path.strip_prefix(root)?;
             let bytes = bounded(
                 regular(&path)?.context("missing snapshot file")?,
@@ -191,10 +278,7 @@ fn tree_hash(root: &Path, mut sources: Option<&mut BTreeMap<PathBuf, Vec<u8>>>) 
             hash.update([0]);
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(&bytes);
-            if let Some(sources) = sources.as_mut()
-                && name.extension().is_some_and(|ext| ext == "lua")
-                && (name.starts_with("plugin") || name.starts_with("lua"))
-            {
+            if let Some(sources) = sources.as_mut() {
                 sources.insert(name.to_owned(), bytes);
             }
         }
@@ -245,30 +329,12 @@ pub fn materialize(roots: &Roots, entry: &Entry, scratch: &Path) -> Result<PathB
     Ok(dir.join("tree"))
 }
 
-fn save(path: &Path, value: &Lock) -> Result<()> {
-    let parent = path.parent().unwrap();
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(&mut temp, value)?;
-    temp.write_all(b"\n")?;
-    ensure!(
-        temp.as_file().metadata()?.len() <= MAX_LOCK,
-        "plug-lock.json too large"
-    );
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
-}
+mod publication;
+pub(super) use publication::publish_review;
 
-// The caller holds writer from revalidation through this publication.
+#[cfg(test)]
 pub fn publish(roots: &Roots, previous: &Lock, next: &Lock) -> Result<()> {
-    ensure!(read(roots)? == *previous, "stale plan: lock changed");
-    if previous != next {
-        fs::create_dir_all(&roots.state)?;
-        save(&roots.state.join("previous.json"), previous)?;
-        save(&roots.config.join("plug-lock.json"), next)?;
-    }
-    Ok(())
+    publish_review(roots, previous, next, &[], None)
 }
 
 pub fn previous(roots: &Roots) -> Result<Option<Lock>> {
@@ -335,7 +401,7 @@ pub fn acquire(roots: &Roots) -> Result<(Lock, leases::Leases)> {
 
 fn retained(roots: &Roots, keep: &[Lock], dir: &Path) -> bool {
     keep.iter()
-        .flat_map(|lock| lock.plugins.values())
+        .flat_map(Lock::snapshots)
         .any(|entry| directory(roots, entry) == dir)
 }
 
@@ -412,3 +478,6 @@ pub fn collect(roots: &Roots, keep: &[Lock], reviewed: &[Entry]) -> Result<Vec<P
     }
     Ok(removed)
 }
+
+#[cfg(test)]
+mod tests;

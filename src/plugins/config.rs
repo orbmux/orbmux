@@ -1,5 +1,5 @@
-//! Evaluate only the user's declarations. Save every input for review-time
-//! drift checks, including files that currently return an empty list.
+//! Evaluate each configuration root separately. Keep personal inputs for
+//! review-time drift checks, including files that return an empty list.
 mod attachment;
 mod connections;
 mod layout;
@@ -24,7 +24,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use mlua::{Lua, Table, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -83,12 +83,22 @@ impl std::fmt::Display for InvalidHome {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Distribution {
+    pub source: String,
+    pub requested: String,
+    pub origin: PathBuf,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Declarations {
     pub(super) root: PathBuf,
-    // Supplied by a distribution snapshot. A personal lock is installed
-    // state, never an upstream recommendation or permission to run code.
-    pub(super) recommendations: BTreeMap<String, super::store::Entry>,
+    pub(super) distributions: Vec<Distribution>,
+    pub(super) layers: Vec<Declarations>,
+    pub(super) resolved_lock: Option<super::store::Lock>,
+    // One layer can be reachable through several reviewed configurations.
+    pub(super) publishers: BTreeSet<String>,
+    pub(super) published: BTreeMap<String, Vec<(PathBuf, super::store::Entry)>>,
     pub(super) specs: Vec<Spec>,
     pub(super) diagnostics: Vec<String>,
     pub(super) placements: BTreeMap<String, Placement>,
@@ -106,6 +116,7 @@ pub struct Declarations {
 }
 
 pub(super) const MAX_TRIGGERS: usize = 256;
+const MAX_DISTRIBUTION_FILES: usize = 1024;
 
 // Keep omissions distinct from defaults until all roots have contributed.
 // Dependency indices are local to the declaring root, before alias resolution.
@@ -116,6 +127,8 @@ pub(super) struct Spec {
     pub source: Source,
     pub origin: PathBuf,
     pub top_level: bool,
+    // Preserve a rejected owner's alias for validation of its local consumers.
+    pub excluded: bool,
     pub bare: bool,
     pub error: Option<String>,
     pub selection_error: Option<String>,
@@ -146,6 +159,7 @@ impl Spec {
             source,
             origin,
             top_level: true,
+            excluded: false,
             bare: false,
             error: None,
             selection_error: None,
@@ -176,23 +190,31 @@ impl Spec {
             Value::Integer(n) if (1..=i64::from(u32::MAX)).contains(&n) => Some(n as u32),
             _ => bail!("api must be a positive integer"),
         };
-        for kind in ["branch", "tag", "commit"] {
-            if let Some(reference) = field(t, kind)? {
-                ensure!(
-                    matches!(self.source, Source::Git(_)) && self.requested.is_none(),
-                    "choose at most one Git ref"
-                );
-                let requested = format!("{kind}:{reference}");
-                validate_ref(&requested)?;
-                self.requested = Some(requested);
-            }
-        }
+        self.requested = git_ref(t)?;
+        ensure!(
+            matches!(self.source, Source::Git(_)) || self.requested.is_none(),
+            "a Git ref requires a Git source"
+        );
         Ok(())
     }
 }
 
+fn git_ref(t: &Table) -> Result<Option<String>> {
+    let mut requested = None;
+    for kind in ["branch", "tag", "commit"] {
+        if let Some(reference) = field(t, kind)? {
+            ensure!(requested.is_none(), "choose at most one Git ref");
+            let value = format!("{kind}:{reference}");
+            validate_ref(&value)?;
+            requested = Some(value);
+        }
+    }
+    Ok(requested)
+}
+
 struct Reader<'a> {
-    roots: &'a Roots,
+    snapshot: Option<&'a BTreeMap<PathBuf, Vec<u8>>>,
+    remaining_files: usize,
     lua: Lua,
     input: Declarations,
     imports: Vec<PathBuf>,
@@ -225,19 +247,56 @@ fn lua_error(file: &Path, error: &mlua::Error) -> anyhow::Error {
 }
 
 pub fn read(roots: &Roots) -> Result<Declarations> {
+    let mut input = personal(roots)?;
+    if !input.distributions.is_empty() {
+        super::distribution::load(roots, &mut input)?;
+    }
+    Ok(input)
+}
+
+// Use only the verified bytes. The logical source in root identifies the
+// publisher in diagnostics and must never be treated as a local directory.
+pub(super) fn downloaded(source: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<Declarations> {
+    let mut portable = false;
+    ensure!(
+        files.len() <= MAX_DISTRIBUTION_FILES,
+        "too many distribution files"
+    );
+    for path in files.keys() {
+        ensure!(
+            path.components()
+                .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "unsafe distribution path"
+        );
+        if path.extension().is_some_and(|ext| ext == "lua") {
+            ensure!(
+                !path.starts_with("plugin"),
+                "{} · distribution scripts are unsupported · publish a separate Git plugin",
+                path.display(),
+            );
+            portable |= path.parent() == Some(Path::new("lua/plugins"));
+        }
+    }
+    let mut reader = Reader::new(Path::new(source), Some(files))?;
+    if files.contains_key(Path::new("init.lua")) {
+        reader
+            .init(Some(&reader.input.root.join("init.lua")))
+            .context("init.lua")?;
+    } else {
+        ensure!(
+            portable,
+            "distribution requires init.lua or lua/plugins/*.lua"
+        );
+        reader.init(None)?;
+    }
+    Ok(reader.input)
+}
+
+pub(super) fn personal(roots: &Roots) -> Result<Declarations> {
     if !roots.config.try_exists()? {
         return Ok(Declarations::default());
     }
-    let mut reader = Reader {
-        roots,
-        lua: lua::restricted()?,
-        input: Declarations {
-            root: roots.config.clone(),
-            ..Declarations::default()
-        },
-        imports: vec![],
-        remaining: 16 * 1024 * 1024,
-    };
+    let mut reader = Reader::new(&roots.config, None)?;
     // Keep an attempted home selection visible to the client even if
     // a later step, such as enumerating personal plugins, fails.
     if let Err(error) = reader.read_files() {
@@ -249,18 +308,32 @@ pub fn read(roots: &Roots) -> Result<Declarations> {
     Ok(reader.input)
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(root: &Path, snapshot: Option<&'a BTreeMap<PathBuf, Vec<u8>>>) -> Result<Self> {
+        Ok(Self {
+            snapshot,
+            remaining_files: MAX_DISTRIBUTION_FILES,
+            lua: lua::restricted()?,
+            input: Declarations {
+                root: root.to_owned(),
+                ..Declarations::default()
+            },
+            imports: vec![],
+            remaining: 16 * 1024 * 1024,
+        })
+    }
+
     fn read_files(&mut self) -> Result<()> {
-        let init = self.roots.config.join("init.lua");
+        let init = self.input.root.join("init.lua");
         // A broken root symlink is an explicit setup error, not permission
         // to switch to automatic discovery.
         if init.try_exists()? || init.is_symlink() {
             self.init(Some(&init))
                 .with_context(|| init.display().to_string())?;
-        } else if self.roots.config.join("lua/plugins").try_exists()? {
+        } else if self.input.root.join("lua/plugins").try_exists()? {
             self.init(None)?;
         }
-        let scripts = self.roots.config.join("plugin");
+        let scripts = self.input.root.join("plugin");
         if !scripts.try_exists()? {
             return Ok(());
         }
@@ -276,11 +349,14 @@ impl Reader<'_> {
     }
 
     fn confined(&self, path: &Path) -> Result<PathBuf> {
+        if self.snapshot.is_some() {
+            return Ok(path.to_owned());
+        }
         let target = path
             .canonicalize()
             .with_context(|| path.display().to_string())?;
         ensure!(
-            target.starts_with(self.roots.config.canonicalize()?),
+            target.starts_with(self.input.root.canonicalize()?),
             "{} escapes config root",
             path.display()
         );
@@ -289,8 +365,21 @@ impl Reader<'_> {
 
     fn source(&mut self, path: &Path) -> Result<&[u8]> {
         let target = self.confined(path)?;
-        let file = path.strip_prefix(&self.roots.config).unwrap_or(path);
+        let file = path.strip_prefix(&self.input.root)?;
         let location = || file.display().to_string();
+        if let Some(snapshot) = self.snapshot {
+            let bytes = snapshot.get(file).with_context(location)?;
+            // Count repeated imports even when the file returns an empty list.
+            self.remaining_files = self
+                .remaining_files
+                .checked_sub(1)
+                .context("too many distribution imports")?;
+            self.remaining = self
+                .remaining
+                .checked_sub(bytes.len())
+                .context("Lua inputs exceed 16 MiB")?;
+            return Ok(bytes);
+        }
         let info = target.metadata().with_context(location)?;
         ensure!(
             info.is_file() && info.len() <= self.remaining as u64,
@@ -311,6 +400,25 @@ impl Reader<'_> {
     }
 
     fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
+        if let Some(snapshot) = self.snapshot {
+            let relative = dir.strip_prefix(&self.input.root)?;
+            // A tracked placeholder can keep an otherwise empty import directory.
+            let mut entries = snapshot
+                .keys()
+                .filter(|p| *p != relative && p.starts_with(relative))
+                .peekable();
+            ensure!(
+                entries.peek().is_some(),
+                "missing distribution import {}",
+                relative.display()
+            );
+            return Ok(entries
+                .filter(|p| {
+                    p.parent() == Some(relative) && p.extension().is_some_and(|e| e == "lua")
+                })
+                .map(|p| self.input.root.join(p))
+                .collect());
+        }
         self.confined(dir)?;
         let mut files = vec![];
         for entry in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
@@ -325,18 +433,7 @@ impl Reader<'_> {
         Ok(files)
     }
 
-    fn init(&mut self, init: Option<&Path>) -> Result<()> {
-        let lua = self.lua.clone();
-        let plug = lua.create_table()?;
-        plug.set(
-            "setup",
-            lua.create_function(|lua, specs: Value| {
-                if specs.is_nil() || !lua.named_registry_value::<Value>("specs")?.is_nil() {
-                    return Err(mlua::Error::runtime("expected one setup(specs) call"));
-                }
-                lua.set_named_registry_value("specs", specs)
-            })?,
-        )?;
+    fn interfaces(lua: &Lua, plug: &Table) -> Result<()> {
         for (name, slot) in [
             ("place", "placements"),
             ("style", "style"),
@@ -382,6 +479,35 @@ impl Reader<'_> {
                 })?,
             )?;
         }
+        Ok(())
+    }
+
+    fn execution_error(&self, file: &Path, error: &mlua::Error) -> anyhow::Error {
+        let error = lua_error(file, error);
+        if self.snapshot.is_some() {
+            error.context(
+                "distributions support only plug.setup · move interface calls to personal init.lua",
+            )
+        } else {
+            error
+        }
+    }
+
+    fn init(&mut self, init: Option<&Path>) -> Result<()> {
+        let lua = self.lua.clone();
+        let plug = lua.create_table()?;
+        plug.set(
+            "setup",
+            lua.create_function(|lua, specs: Value| {
+                if specs.is_nil() || !lua.named_registry_value::<Value>("specs")?.is_nil() {
+                    return Err(mlua::Error::runtime("expected one setup(specs) call"));
+                }
+                lua.set_named_registry_value("specs", specs)
+            })?,
+        )?;
+        if self.snapshot.is_none() {
+            Self::interfaces(&lua, &plug)?;
+        }
         lua.globals().set(
             "require",
             lua.create_function(move |_, name: String| {
@@ -394,7 +520,7 @@ impl Reader<'_> {
         if let Some(init) = init {
             lua::load(&lua, self.source(init)?, init)
                 .exec()
-                .map_err(|e| lua_error(Path::new("init.lua"), &e))?;
+                .map_err(|e| self.execution_error(Path::new("init.lua"), &e))?;
             match lua.named_registry_value::<Value>("specs")? {
                 Value::Nil => (),
                 Value::String(module) => self.import(&module.to_str()?)?,
@@ -405,6 +531,9 @@ impl Reader<'_> {
             let module = "plugins";
             lua.set_named_registry_value("specs", module)?;
             self.import(module)?;
+        }
+        if self.snapshot.is_some() {
+            return lua::check_budget(&lua);
         }
         self.input.dashboard = ProviderChoice::read(&lua, "dashboard")?;
         self.input.reader = ProviderChoice::read(&lua, "reader").context("plug.reader")?;
@@ -459,7 +588,7 @@ impl Reader<'_> {
             "invalid import path"
         );
         ensure!(self.imports.len() < 32, "import nesting limit exceeded");
-        let dir = self.roots.config.join("lua").join(module.replace('.', "/"));
+        let dir = self.input.root.join("lua").join(module.replace('.', "/"));
         let mut paths = self.list(&dir)?;
         paths.sort_by_key(|p| p.file_name().unwrap() != "init.lua");
         for path in paths {
@@ -477,8 +606,8 @@ impl Reader<'_> {
             let specs = lua::load(&lua, self.source(&path)?, &path)
                 .eval::<Value>()
                 .map_err(|e| {
-                    let file = path.strip_prefix(&self.roots.config).unwrap_or(&path);
-                    lua_error(file, &e)
+                    let file = path.strip_prefix(&self.input.root).unwrap_or(&path);
+                    self.execution_error(file, &e)
                 })?;
             self.specs(specs, &path)
                 .with_context(|| path.display().to_string())?;
@@ -491,6 +620,21 @@ impl Reader<'_> {
         for spec in list(specs)? {
             lua::check_budget(&self.lua)?;
             if let Some(t) = spec.as_table()
+                && let Some(source) = field(t, "distribution")?
+            {
+                fields(t, &["distribution", "branch", "tag", "commit"], 0)?;
+                ensure!(
+                    self.input.distributions.len() < 512,
+                    "too many distribution declarations"
+                );
+                self.input.distributions.push(Distribution {
+                    source: git_source(&source)?,
+                    requested: git_ref(t)?.unwrap_or_else(|| "HEAD".into()),
+                    origin: origin.to_owned(),
+                });
+                continue;
+            }
+            if let Some(t) = spec.as_table()
                 && let Some(module) = field(t, "import")?
             {
                 fields(t, &["import"], 0)?;
@@ -498,6 +642,9 @@ impl Reader<'_> {
                 continue;
             }
             if let Err(e) = self.spec(spec, origin, 0) {
+                if self.snapshot.is_some() {
+                    return Err(e);
+                }
                 self.input
                     .diagnostics
                     .push(format!("{}: {e:#}", origin.display()));
@@ -508,7 +655,7 @@ impl Reader<'_> {
 
     fn spec(&mut self, spec: Value, origin: &Path, depth: usize) -> Result<usize> {
         ensure!(
-            depth < 32 && self.input.specs.len() < 512,
+            depth < 32 && self.input.specs.len() + depth < 512,
             "too many nested plugin declarations"
         );
         let t = match spec {
@@ -516,6 +663,16 @@ impl Reader<'_> {
             Value::Table(t) => t,
             _ => bail!("expected a repository string or spec table"),
         };
+        ensure!(
+            t.raw_get::<Value>("distribution")?.is_nil(),
+            "distribution requires a top-level declaration"
+        );
+        if self.snapshot.is_some() {
+            ensure!(
+                t.raw_get::<Value>("dir")?.is_nil() && t.raw_get::<Value>("dev")?.is_nil(),
+                "distributions cannot use dir or dev · use a Git plugin or personal override"
+            );
+        }
         let dir = field(&t, "dir")?;
         let url = field(&t, "url")?;
         let first = t.raw_get::<Value>(1)?;
@@ -527,7 +684,7 @@ impl Reader<'_> {
                     .context("dir needs an absolute HOME")?;
                 home.join(rest)
             } else {
-                self.roots.config.join(dir)
+                self.input.root.join(dir)
             };
             self.input
                 .local_paths
@@ -654,6 +811,9 @@ impl Reader<'_> {
             Ok::<(), anyhow::Error>(())
         })();
         if let Err(error) = result {
+            if self.snapshot.is_some() {
+                return Err(error);
+            }
             node.error = Some(format!("{}: {}: {error:#}", origin.display(), node.name()));
         }
         let index = self.input.specs.len();
@@ -1403,3 +1563,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod distribution_tests;

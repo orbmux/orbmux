@@ -26,7 +26,7 @@ impl Leases {
 /// has been pinned. An absent snapshot can never be loaded by this generation.
 pub fn hold(roots: &Roots, lock: &Lock) -> Result<Leases> {
     let mut shared = BTreeMap::new();
-    for entry in lock.plugins.values() {
+    for entry in lock.snapshots() {
         let path = store::directory(roots, entry);
         if !shared.contains_key(&path)
             && path

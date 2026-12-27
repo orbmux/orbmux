@@ -8,14 +8,15 @@ use crate::plugins::{
     graph::{Graph, Node, Source},
     store,
 };
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
+type Advice<'a> = (&'a Path, &'a store::Entry);
 
 pub(super) struct Claim<'a> {
     pub spec: &'a Spec,
     pub origin: Arc<Origin>,
     pub consumer: Option<&'a str>,
     pub personal: bool,
-    pub recommendation: Option<&'a store::Entry>,
+    pub advice: Vec<Advice<'a>>,
 }
 
 // Leave room for both files and the recovery hint on a 512-character report.
@@ -31,14 +32,23 @@ fn short(value: &str, limit: usize) -> String {
 }
 
 impl Claim<'_> {
-    fn describe(&self, lock: bool) -> String {
-        let root = self
-            .origin
-            .root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
-        let file = if lock {
+    fn describe(&self, lock: Option<Advice<'_>>) -> String {
+        let origin = lock.map_or(self.origin.root.as_path(), |(publisher, _)| publisher);
+        let full = origin.to_string_lossy();
+        let root = full
+            .strip_prefix("https://github.com/")
+            .map(|slug| slug.trim_end_matches(".git"))
+            .unwrap_or_else(|| {
+                if origin.is_absolute() {
+                    origin
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                } else {
+                    &full
+                }
+            });
+        let file = if lock.is_some() {
             "plug-lock.json".into()
         } else {
             self.origin.file.to_string_lossy()
@@ -49,34 +59,39 @@ impl Claim<'_> {
             Source::Personal(_) => "personal script".into(),
             Source::Bundled => "bundled".into(),
         };
-        let mut description = format!("{}/{} · {source}", short(&root, 16), short(&file, 32));
+        let mut description = format!("{}/{} · {source}", short(root, 16), short(&file, 32));
         if let Some(selector) = self.spec.requested.as_deref() {
             description.push_str(&format!(" {}", short(selector, 47)));
         }
-        if let Some(entry) = self.recommendation {
+        if let Some((_, entry)) = lock.or_else(|| self.advice.first().copied()) {
             description.push_str(&format!(" @{}", entry.commit));
         }
         description
     }
 }
 
-enum Conflict {
+enum Conflict<'a> {
     Declarations,
-    Recommendations,
-    FixedAgainstLock,
+    Recommendations(Advice<'a>, Advice<'a>),
+    FixedAgainstLock(Advice<'a>),
 }
 
-fn dispute(name: &str, a: &Claim<'_>, b: &Claim<'_>, kind: Conflict) -> String {
+fn dispute(name: &str, a: &Claim<'_>, b: &Claim<'_>, kind: Conflict<'_>) -> String {
     let name = short(name, 28);
-    let left = a.describe(matches!(kind, Conflict::Recommendations));
-    let right = b.describe(!matches!(kind, Conflict::Declarations));
+    let (left_lock, right_lock) = match kind {
+        Conflict::Declarations => (None, None),
+        Conflict::Recommendations(a, b) => (Some(a), Some(b)),
+        Conflict::FixedAgainstLock(b) => (None, Some(b)),
+    };
+    let left = a.describe(left_lock);
+    let right = b.describe(right_lock);
     if let Some(owner) = a.consumer.or(b.consumer) {
         let owner = short(owner, 28);
         return format!(
             "{owner} -> {name} incompatible · {left} vs {right} · use an alias or edit the dependency · --clean"
         );
     }
-    let repair = if a.origin.root == b.origin.root {
+    let repair = if left_lock.is_none() && right_lock.is_none() && a.origin.root == b.origin.root {
         "edit one declaration or use a distinct alias"
     } else if a.spec.source != b.spec.source {
         "choose a source with resolve=true or use a distinct alias"
@@ -100,7 +115,7 @@ fn validate(name: &str, claims: &[Claim<'_>]) -> Result<(), String> {
         if let Some(error) = &claim.spec.selection_error {
             return Err(format!(
                 "{name} · {error} · {} · edit the declaration · --clean",
-                claim.describe(false)
+                claim.describe(None)
             ));
         }
         if let Some(api) = claim.spec.api
@@ -108,7 +123,7 @@ fn validate(name: &str, claims: &[Claim<'_>]) -> Result<(), String> {
         {
             return Err(format!(
                 "{name} requires API {api}, client provides API {API_VERSION} · {} · choose a compatible release or client · --clean",
-                claim.describe(false)
+                claim.describe(None)
             ));
         }
     }
@@ -152,13 +167,14 @@ fn advice(
     claims: &[Claim<'_>],
     version: Option<Version<'_>>,
 ) -> Result<Option<store::Entry>, String> {
-    let mut matched: Option<(&Claim<'_>, &store::Entry)> = None;
+    let mut matched: Option<(&Claim<'_>, Advice<'_>)> = None;
     let requested = version.map_or("HEAD", |(_, requested)| requested);
     let mut selected = None;
-    for claim in claims {
-        let Some(entry) = claim.recommendation else {
-            continue;
-        };
+    for (claim, advice) in claims
+        .iter()
+        .flat_map(|claim| claim.advice.iter().map(move |a| (claim, *a)))
+    {
+        let (_, entry) = advice;
         if !same_ref(
             claim.spec.requested.as_deref().unwrap_or("HEAD"),
             &entry.requested,
@@ -166,17 +182,27 @@ fn advice(
             continue;
         }
         if let Some((prior, previous)) = matched
-            && !previous.commit.eq_ignore_ascii_case(&entry.commit)
+            && !previous.1.commit.eq_ignore_ascii_case(&entry.commit)
         {
-            return Err(dispute(name, prior, claim, Conflict::Recommendations));
+            return Err(dispute(
+                name,
+                prior,
+                claim,
+                Conflict::Recommendations(previous, advice),
+            ));
         }
         if let Some((owner, requested)) = version
             && let Some(id) = requested.strip_prefix("commit:")
             && !id.eq_ignore_ascii_case(&entry.commit)
         {
-            return Err(dispute(name, owner, claim, Conflict::FixedAgainstLock));
+            return Err(dispute(
+                name,
+                owner,
+                claim,
+                Conflict::FixedAgainstLock(advice),
+            ));
         }
-        matched = Some((claim, entry));
+        matched = Some((claim, advice));
         if same_ref(requested, &entry.requested) {
             selected = Some(entry);
         }

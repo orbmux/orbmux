@@ -12,6 +12,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | --- | --- |
 | `:help getting-started` | [Your first command](#try-a-personal-command) |
 | `:help portable` | [Install from one copied Lua file](#install-from-one-copied-lua-file) |
+| `:help distributions` | [Install a Git configuration and keep personal overrides](#install-a-git-configuration) |
 | `:help resolution` | [Resolve plugin source and version conflicts](#resolve-plugin-source-and-version-conflicts) |
 | `:help neovim` | [LuaLS completion](#completion-in-neovim) and the bundled type definitions |
 | `:help scratch` | [Edit a scratchpad](#edit-a-scratchpad) and add a local Normal mode key |
@@ -63,6 +64,7 @@ Run **`:checkhealth`** or **`:Plug health`**. Scroll with `j/k` and press `q` to
 | Missing local source | Restore the intended checkout or fix `dir`, then run `:Plug reload`. |
 | Invalid factory | Match the configured view to the plugin's `orb.ui.dashboard`, `orb.ui.reader` or `orb.ui.composer` registration, check its return value and reload. |
 | Source, version or API conflict | Compare the files and requirements in the report. See [`:help resolution`](#resolve-plugin-source-and-version-conflicts). |
+| Missing distribution snapshot or approval | Run `orbmux plug install` in a terminal and review the [distribution and its plugins](#install-a-git-configuration). |
 | A command or mapping takes priority | Rename the losing command or change its key and reload. Use `:Inspect` to locate the active handler. |
 | On demand | The plugin is waiting for its trigger. Checking health leaves it unloaded. |
 | Git or LuaLS unavailable | Local tests and playground sessions still work. Install Git to share plugins or LuaLS for editor completion. |
@@ -108,6 +110,40 @@ return {
 Run `:Plug install`, review the directory and confirm if you trust it. Open `:Kanban` or press your prefix then `K`. Edit the mapping in your copy and run `:Plug reload`. If a file fails to load, check `:Plug health`, repair the indicated file and reload.
 
 For a Git plugin, copy the author's self-contained declaration including its dependencies. The [Git example](../examples/portable/lua/plugins/kanban.lua) uses fictional repositories and a board that supports a title option. Replace both sources and use the options supported by your plugin. Review the exact revisions before confirming. Plug updates the installed repositories and leaves your Lua file untouched. You can keep using it without the original distribution.
+
+## Install a Git configuration
+
+A distribution is an ordinary Orbmux configuration in a Git repository. It can supply Git plugins, dependencies, options, mappings and other distributions. Your personal Lua has final say over [settings](#how-plug-combines-settings). The sources below are fictional. Substitute the repositories you want to review.
+
+**Fresh profile.** Run this in an interactive terminal.
+
+```sh
+orbmux plug install-distribution alice/orbmux
+```
+
+After you confirm, Plug writes a minimal `init.lua` with the distribution and a personal import. Put your own declarations in the new `lua/plugins/` directory. The shortcut refuses to replace an existing setup or follow a symlink.
+
+**Existing profile.** Add a distribution entry to your existing `plug.setup` list, then run `:Plug install` or `orbmux plug install`. For example, this `init.lua` selects two configurations. Create `lua/plugins/` in your configuration directory if you use the personal import.
+
+```lua
+require("plug").setup({
+  { distribution = "alice/orbmux" },
+  { distribution = "bob/tools", tag = "v2" },
+  { import = "plugins" },
+})
+```
+
+Each distribution accepts a GitHub shorthand, HTTPS or SSH source and at most one `branch`, `tag` or full `commit`. Plug expands nested distributions first, follows list order among siblings and applies a shared distribution once. Each import stays inside its own configuration. Leave local checkouts (`dir`), file watches (`dev`), executable `plugin/*.lua` files and interface calls in your personal profile. Downloaded configurations currently support only plugin declarations through `plug.setup` or [automatic discovery](#install-from-one-copied-lua-file). Support for distribution scripts and interfaces is [planned for ORB-85](tasks/community-plugins.md).
+
+### Review the repositories and code
+
+1. Plug fetches sources you named. When downloaded configuration introduces another repository, **Fetch [y/N]** asks permission to contact that source for this review. Decline to stop. Plug reads configuration in a restricted interpreter and leaves plugin scripts unloaded during discovery.
+2. Compare the distribution and plugin sources, exact commits and dependencies. Press `d` for the diff. If Alice builds on Bob’s setup, you can see both tested revisions. For a first install, Plug proposes Alice’s matching locked revision where available and otherwise uses Bob’s recommendation. Selecting Bob separately can require an [explicit choice](#resolve-plugin-source-and-version-conflicts).
+3. Confirm with `y` only if you trust every listed change. Press `n` to cancel. A noninteractive invocation stops at the first unanswered decision. After installing from the shell, use `:Plug reload` in any open client.
+
+Plug records exact revisions in version 2 of `plug-lock.json`. The `distributions` map uses canonical Git sources as keys. The `plugins` map uses plugin names. Each entry holds `source`, `requested` and `commit`. Existing version 1 profiles remain readable. Each machine needs its own approvals for the distribution and plugins. Private access grants stay separate.
+
+Startup and reload verify local snapshots offline. If verification fails, run `orbmux plug health` to identify the source. Reinstall missing snapshots or review missing approvals with `orbmux plug install`. For damaged files, restore a known good copy before restarting. Use `orbmux --clean` to [recover](#manage-versions-and-recover) with user Lua disabled.
 
 ## Generate a local plugin
 
@@ -803,7 +839,7 @@ With `opts`, Plug calls `require("waiting").setup(opts)` once after sourcing the
 
 ### How Plug combines settings
 
-**Current scope.** Plug uses multiple configuration roots only in tests today. Installing distributions is [planned for ORB-84](tasks/community-plugins.md). Your `init.lua` and all its imports share one root. Within that root, Plug accepts identical declarations and bare references to a configured plugin. Conflicting declarations still report both files, even with `inherit = false`.
+Your `init.lua` and all its imports share one root. Each [distribution](#install-a-git-configuration) has its own root. Within one root, Plug accepts identical declarations and bare references to a configured plugin. Conflicting declarations still report both files, even with `inherit = false`.
 
 Across roots, Plug matches the plugin name (including any alias) and normalized source. It applies distributions in the order selected, then your personal Lua, even when your import comes first. Import order cannot settle a source or version conflict.
 
@@ -823,7 +859,7 @@ For example, Alice sets Kanban's columns and enables previews. Bob adds sorting.
 
 Run `:Plug health` or `orbmux plug health` to compare the files, sources and requested versions behind a conflict. In a single profile, consolidate duplicate settings for one plugin. To keep two different repositories, give each a distinct `name` and update any dependencies that refer to them.
 
-The [resolver tests](../src/plugins/graph/selection_tests.rs) cover multiple configuration roots. Distribution installation is [planned for ORB-84](tasks/community-plugins.md). Across roots, Plug stops when one name points to different repositories, explicit revisions disagree or separately selected distributions recommend different commits. An omitted revision adds no competing request. Only your personal Lua can choose between distributions. A distribution's own choice applies within that distribution.
+Across roots, Plug stops when one name points to different repositories, explicit revisions disagree or separately selected distributions recommend different commits. An omitted revision adds no competing request. Only your personal Lua can choose between distributions.
 
 For example, to choose the fictional team repository and its `v2` tag, put the following top-level declaration in [your imported plugin directory](#install-from-one-copied-lua-file).
 

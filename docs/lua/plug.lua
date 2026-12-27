@@ -1,6 +1,6 @@
 ---@meta
 
----Configuration for the interface examples. Available in init.lua only.
+---Plug configuration. Downloaded configurations can call plug.setup only.
 local plug = {}
 
 ---@class OrbPluginSpec
@@ -12,7 +12,16 @@ local plug = {}
 ---@field api? integer Required client API major, a positive integer matching orb.api_version.
 ---@field [string] any Other options are described in the plugin guide.
 
----@param plugins string|(string|OrbPluginSpec)[]
+---@class OrbDistributionSpec
+---@field distribution string Git source for a configuration repository. See :help distributions.
+---@field branch? string Choose at most one of branch, tag or commit.
+---@field tag? string Git tag to review.
+---@field commit? string Full Git commit ID.
+
+---@class OrbPluginImport
+---@field import string Module directory relative to this configuration's lua/ directory.
+
+---@param plugins string|(string|OrbPluginSpec|OrbDistributionSpec|OrbPluginImport)[]
 function plug.setup(plugins) end
 
 ---@class OrbProvider

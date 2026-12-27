@@ -153,6 +153,15 @@ fn clean_skips_config() {
     tm.shows(&pane, "---@field api? integer");
     tm.keys(&pane, &["Escape"]);
     tm.shows(&pane, "[0] default");
+    tm.command(&pane, "help distributions");
+    tm.shows(&pane, "orbmux plug install-distribution alice/orbmux");
+    tm.shows(&pane, r#"{ distribution = "alice/orbmux" }"#);
+    tm.shows(&pane, "Fetch [y/N]");
+    tm.shows(&pane, "plug-lock.json");
+    tm.keys(&pane, &["e"]);
+    tm.shows(&pane, "---@field distribution string");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "[0] default");
     tm.command(&pane, "Plug health");
     tm.shows(&pane, "Clean mode");
     assert!(!tm.capture(&pane).contains("bad config"));

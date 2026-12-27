@@ -43,6 +43,14 @@ enum Definitions {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Review a Git configuration and create init.lua in a fresh profile.
+    #[command(
+        after_help = "Example: orbmux plug install-distribution alice/orbmux. For an existing profile, add { distribution = \"alice/orbmux\" } to plug.setup and use orbmux plug install. Review new sources before fetching, then confirm the exact revisions."
+    )]
+    InstallDistribution {
+        /// GitHub owner/repository, HTTPS or SSH source.
+        source: String,
+    },
     /// List, discard or release a pending shared plugin edit sequence.
     #[command(subcommand)]
     StorageQueue(super::runtime::storage::offline::Command),
@@ -173,6 +181,10 @@ fn execute(args: PlugArgs) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(Command::InstallDistribution { source }) = args.command {
+        let roots = Roots::discover()?;
+        return review(&roots, manager::install_distribution(&roots, &source)?);
+    }
     let action = args.action.context("missing Plug action")?;
     let roots = Roots::discover()?;
     if action == Action::Health {
@@ -182,6 +194,26 @@ fn execute(args: PlugArgs) -> Result<()> {
         return Ok(());
     }
     let plan = manager::preview(&roots, action, args.name.as_deref())?;
+    review(&roots, plan)
+}
+
+fn review(roots: &Roots, mut plan: manager::Plan) -> Result<()> {
+    while plan.awaiting_fetch() {
+        println!("{}", plan.lines[0]);
+        ensure!(
+            io::stdin().is_terminal() && io::stdout().is_terminal(),
+            "pending fetch confirmation in an interactive terminal"
+        );
+        print!("Fetch [y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        ensure!(
+            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+            "cancelled"
+        );
+        plan = manager::fetch(roots, plan)?;
+    }
     for line in &plan.lines {
         println!("{line}");
     }
@@ -205,7 +237,7 @@ fn execute(args: PlugArgs) -> Result<()> {
                 _ => bail!("cancelled"),
             }
         }
-        manager::apply(&roots, plan)?;
+        manager::apply(roots, plan)?;
     }
     Ok(())
 }

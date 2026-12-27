@@ -74,6 +74,9 @@ pub struct Graph {
     pub diagnostics: Vec<String>,
     pub(super) selection_errors: BTreeMap<String, String>,
     pub(super) recommendations: BTreeMap<String, store::Entry>,
+    // Keep the configuration approvals behind each running plugin separate
+    // from the plugin's own code identity.
+    pub(super) distributions: HashMap<String, BTreeSet<String>>,
     local_roots: HashMap<String, PathBuf>,
     // Keep provenance out of Node equality and reload decisions.
     pub(super) origins: HashMap<String, Arc<Origins>>,
@@ -111,7 +114,7 @@ impl Graph {
 }
 
 pub fn resolve(input: &Declarations) -> Graph {
-    compose(input, &[])
+    compose(input, &input.layers.iter().collect::<Vec<_>>())
 }
 
 fn visit(

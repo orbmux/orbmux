@@ -66,8 +66,27 @@ With no root init.lua, Plug reads lua/plugins/init.lua first if present, then th
 
 Run :Plug install and review the board, library and revisions before confirming. Open :Kanban or press your prefix then K. Edit your copy and run :Plug reload. Updates leave the file alone.
 
-Keep runnable personal scripts in plugin/. See also  getting-started, checkhealth, resolution, reload"#,
+Keep runnable personal scripts in plugin/. See also  getting-started, distributions, checkhealth, resolution, reload"#,
         example: example!("examples/portable/lua/plugins/kanban.lua"),
+    },
+    Topic {
+        name: "distributions",
+        aliases: &["distribution", "install-distribution", "plug install-distribution"],
+        summary: "Install a Git configuration and keep personal overrides",
+        body: r#"For a fresh profile, replace the fictional source and run this in a terminal.
+
+orbmux plug install-distribution alice/orbmux
+
+After review, Plug creates init.lua and a personal lua/plugins/ directory. With an existing profile, add { distribution = "alice/orbmux" } to your setup list and run :Plug install. Keep { import = "plugins" } to read your own declarations.
+
+Fetch [y/N] asks permission to contact one repository introduced by a distribution. Check each source, then review the exact commits and dependencies. Press d for the diff, y to approve or n to cancel.
+
+Plug reads nested distributions first, siblings in list order and personal settings last. Each root imports its own files. Distributions can declare Git plugins through plug.setup. Keep interface calls, plugin/ scripts, dir and dev in personal configuration.
+
+plug-lock.json records distributions separately from plugins. Approvals stay local. Startup verifies the installed snapshots offline. For a missing snapshot or approval, run orbmux plug health and orbmux plug install. Use orbmux --clean for recovery.
+
+See also  portable, resolution, checkhealth, neovim"#,
+        example: example!("docs/lua/plug.lua"),
     },
     Topic {
         name: "resolution",
@@ -77,7 +96,7 @@ Keep runnable personal scripts in plugin/. See also  getting-started, checkhealt
 
 An unresolved conflict keeps the lock intact. A failed reload keeps the previous authorized setup. On restart Plug reads the current files. Run orbmux --clean to skip user Lua while you repair them.
 
-Current clients read one configuration root. Distribution installation is planned. Across roots, only your personal top-level declaration can settle a conflict between distributions. Use resolve = true with the chosen source. For competing versions or recommended commits, also choose one branch, tag or commit.
+Only your personal top-level declaration can settle a conflict between distributions. Use resolve = true with the chosen source. For competing versions or recommended commits, also choose one branch, tag or commit.
 
 { "team/kanban.orbmux", name = "kanban", resolve = true, tag = "v2", api = 1 }
 
@@ -85,7 +104,7 @@ This example uses a fictional source. If a plugin needs another source or fixed 
 
 The optional api field takes a positive integer matching orb.api_version, currently 1. For a mismatch, choose a compatible plugin release or client. Press e for the LuaLS fields.
 
-See also  portable, checkhealth, orb.api_version, reload"#,
+See also  portable, distributions, checkhealth, orb.api_version, reload"#,
         example: example!("docs/lua/plug.lua"),
     },
     Topic {

@@ -152,7 +152,11 @@ fn recommended(home: &Path, root: &str, digit: &str) -> Result<Declarations> {
         paths.config.join("plug-lock.json"),
         serde_json::to_vec(&lock)?,
     )?;
-    input.recommendations = store::read(&paths)?.plugins;
+    input.published = store::read(&paths)?
+        .plugins
+        .into_iter()
+        .map(|(name, entry)| (name, vec![(input.root.clone(), entry)]))
+        .collect();
     Ok(input)
 }
 
@@ -292,7 +296,7 @@ fn published_revisions_must_match_the_selected_ref_and_surviving_owner() -> Resu
         "me",
         "{'team/board',dependencies={{'team/kanban',tag='v2'}}}",
     )?;
-    alice.recommendations.get_mut("kanban").unwrap().requested = "tag:v1".into();
+    alice.published.get_mut("kanban").unwrap()[0].1.requested = "tag:v1".into();
     let selected = compose(&mine, &[&alice]);
     assert!(
         selected.diagnostics.is_empty(),
@@ -305,7 +309,7 @@ fn published_revisions_must_match_the_selected_ref_and_surviving_owner() -> Resu
         "fixed",
         "{'team/board',dependencies={{'team/kanban',commit=string.rep('b',40)}}}",
     )?;
-    alice.recommendations.get_mut("kanban").unwrap().requested = "HEAD".into();
+    alice.published.get_mut("kanban").unwrap()[0].1.requested = "HEAD".into();
     let disputed = compose(&fixed, &[&alice]);
     let reason = disputed.selection_error().unwrap();
     for part in [
@@ -415,11 +419,13 @@ fn a_stale_lock_is_not_revived_by_another_roots_matching_tag() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let mut stale = recommended(home, "stale", "a")?;
-    stale.recommendations.get_mut("kanban").unwrap().requested = "tag:v1".into();
+    stale.published.get_mut("kanban").unwrap()[0].1.requested = "tag:v1".into();
     let mut current = profile(home, "current", "{'team/kanban',tag='v1'}")?;
-    let mut entry = stale.recommendations["kanban"].clone();
+    let mut entry = stale.published["kanban"][0].1.clone();
     entry.commit = "b".repeat(40);
-    current.recommendations.insert("kanban".into(), entry);
+    current
+        .published
+        .insert("kanban".into(), vec![(current.root.clone(), entry)]);
     for order in [[&stale, &current], [&current, &stale]] {
         let selection = compose(&Declarations::default(), &order);
         assert!(

@@ -1,6 +1,7 @@
 //! Shared disk operations. Preview reads declarations and Git data, never plugin code.
 use super::{
     config::{self, Declarations},
+    distribution::{Bootstrap, Discovery, Mode},
     git,
     graph::{self, Graph, Node, Source},
     paths::Roots,
@@ -47,6 +48,11 @@ pub struct Plan {
     pub lines: Vec<String>,
     pub diff: Vec<String>,
     input: Declarations,
+    discovery: Discovery,
+    bootstrap: Option<Bootstrap>,
+    approvals: Option<BTreeSet<Identity>>,
+    name: Option<String>,
+    cursor: Option<usize>,
     old: Lock,
     next: Lock,
     rollback: Option<Lock>,
@@ -58,12 +64,29 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn awaiting_fetch(&self) -> bool {
+        self.discovery.pending().is_some()
+    }
+
+    fn prompt_fetch(&mut self, origin: &str) {
+        let source = self.discovery.pending().expect("pending source");
+        self.lines.insert(
+            0,
+            format!(
+                "Fetch {source} · {} · no installation until final review",
+                git::plain(origin, 512)
+            ),
+        );
+    }
+
     pub fn needs_confirmation(&self) -> bool {
-        self.action != Action::Check
-            && (self.old != self.next
-                || !self.grants.is_empty()
-                || !self.staged.is_empty()
-                || !self.removals.is_empty())
+        self.awaiting_fetch()
+            || self.action != Action::Check
+                && (self.old != self.next
+                    || !self.grants.is_empty()
+                    || self.discovery.has_staged()
+                    || !self.staged.is_empty()
+                    || !self.removals.is_empty())
     }
 
     fn git(&mut self, roots: &Roots, node: &Node, source: &str) -> Result<()> {
@@ -73,12 +96,13 @@ impl Plan {
             old.filter(|entry| entry.source == source && entry.requested == node.requested);
         let previous = old.and_then(|entry| store::snapshot(roots, entry).ok());
         let installed = matching.and(previous.as_ref());
+        let recommendation = self.graph.recommendations.get(name);
         let tracking =
             !node.pin && (node.requested == "HEAD" || node.requested.starts_with("branch:"));
         let target = match self.action {
             Action::Check => None,
             Action::Sync if tracking && installed.is_some() => None,
-            Action::Install | Action::Sync => matching,
+            Action::Install | Action::Sync => matching.or(recommendation),
             Action::Update if installed.is_none() => {
                 let reason = if old.is_some() && matching.is_none() {
                     "Replacement pending"
@@ -122,6 +146,10 @@ impl Plan {
         let (commit, path) = if let Some(cached) = cached {
             cached
         } else {
+            if !self.input.distributions.is_empty() && !self.discovery.can_fetch(source) {
+                self.prompt_fetch(&format!("plugin {name} in {}", node.origin.display()));
+                return Ok(());
+            }
             let scratch = tempfile::tempdir()?;
             let requested = target
                 .map(|entry| format!("commit:{}", entry.commit))
@@ -138,6 +166,13 @@ impl Plan {
             }
         };
 
+        self.discovery.review_plugin(name, &path)?;
+        if let Some(advice) = recommendation {
+            self.lines.push(format!(
+                "  {name} · distribution recommends {}",
+                advice.commit
+            ));
+        }
         let identity = Identity::Git {
             source: source.to_owned(),
             commit: commit.clone(),
@@ -376,16 +411,42 @@ pub fn health(roots: &Roots) -> Vec<String> {
 }
 
 pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan> {
-    let input = if action == Action::Log {
+    start(roots, action, name, None)
+}
+
+pub fn install_distribution(roots: &Roots, source: &str) -> Result<Plan> {
+    start(roots, Action::Install, None, Some(Bootstrap::new(source)?))
+}
+
+fn start(
+    roots: &Roots,
+    action: Action,
+    name: Option<&str>,
+    bootstrap: Option<Bootstrap>,
+) -> Result<Plan> {
+    let input = if let Some(first) = &bootstrap {
+        first.input(roots)?
+    } else if matches!(action, Action::Log | Action::Health) {
         Declarations::default()
     } else {
-        config::read(roots)?
+        config::personal(roots)?
     };
-    let graph = graph::resolve(&input);
     let (old, leases) = store::acquire(roots)?;
+    let mode = match action {
+        Action::Install | Action::Check | Action::Sync => Mode::Install,
+        Action::Restore => Mode::Restore,
+        _ => Mode::Offline,
+    };
     let mut plan = Plan {
         action,
-        graph: graph.clone(),
+        graph: Graph::default(),
+        discovery: Discovery::new(mode, &input),
+        bootstrap,
+        approvals: (!input.distributions.is_empty())
+            .then(|| trust::read(roots))
+            .transpose()?,
+        name: name.map(str::to_owned),
+        cursor: None,
         lines: vec![],
         diff: vec![],
         input,
@@ -419,6 +480,63 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         plan.lines = health(roots);
         return Ok(plan);
     }
+    advance(roots, plan)
+}
+
+// Consent is scoped to this review. A changed profile cancels it before
+// contacting any more repositories, even when confirmation came from the UI.
+pub fn fetch(roots: &Roots, mut plan: Plan) -> Result<Plan> {
+    recheck(roots, &plan)?;
+    plan.discovery.authorize()?;
+    plan.lines.remove(0);
+    advance(roots, plan)
+}
+
+fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
+    let action = plan.action;
+    let target = plan.name.clone();
+    let name = target.as_deref();
+    if plan.cursor.is_none() {
+        let mut input = plan.input.clone();
+        if !input.distributions.is_empty() {
+            if let Err(error) = plan.discovery.expand(roots, &plan.old, &mut input) {
+                // A failed reload must still let the worker retire revoked identities.
+                if action == Action::Reload {
+                    plan.lines.push(format!("{error:#}"));
+                    return Ok(plan);
+                }
+                return Err(error);
+            }
+            if plan.awaiting_fetch() {
+                plan.prompt_fetch("nested distribution");
+                return Ok(plan);
+            }
+            if matches!(
+                action,
+                Action::Install | Action::Restore | Action::Check | Action::Sync
+            ) {
+                plan.discovery.review(
+                    roots,
+                    &mut plan.next,
+                    &mut plan.lines,
+                    &mut plan.diff,
+                    &mut plan.grants,
+                )?;
+                ensure!(
+                    name.is_none() || !plan.needs_confirmation(),
+                    "review the complete distribution first with :Plug install"
+                );
+            }
+        }
+        if let Some(first) = &plan.bootstrap {
+            plan.lines
+                .push("Create init.lua and lua/plugins/ for personal overrides".into());
+            plan.diff
+                .extend(first.init.lines().map(|line| format!("+{line}")));
+        }
+        plan.graph = graph::resolve(&input);
+    }
+    let graph = plan.graph.clone();
     if let Some(reason) = graph.selection_error() {
         // A reload still has to recheck live grants and report recovery.
         // Never propose grants, fetch, or rewrite the lock for this graph,
@@ -442,7 +560,13 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
             graph.diagnostics.join(", ")
         );
     }
-    for node in &graph.nodes {
+    for (index, node) in graph
+        .nodes
+        .iter()
+        .enumerate()
+        .skip(plan.cursor.unwrap_or(0))
+    {
+        plan.cursor = Some(index);
         if !names.contains(&node.name) {
             continue;
         }
@@ -472,6 +596,9 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
             _ => continue,
         }
         .with_context(|| format!("reviewing {}", node.name))?;
+        if plan.awaiting_fetch() {
+            return Ok(plan);
+        }
         if !node.dependencies.is_empty() {
             plan.lines
                 .push(format!("  Dependencies: {}", node.dependencies.join(", ")));
@@ -545,7 +672,9 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         );
     }
     for line in &mut plan.lines {
-        *line = git::plain(line, 2048);
+        // A valid source and ref may already exceed 6 KiB together.
+        // Leave room for publisher, plugin, selector and exact commit.
+        *line = git::plain(line, 10 * 1024);
     }
     Ok(plan)
 }
@@ -558,10 +687,20 @@ fn recheck(roots: &Roots, plan: &Plan) -> Result<()> {
             "stale plan: previous lock changed"
         );
     }
-    ensure!(
-        config::read(roots).context("stale plan: invalid configuration")? == plan.input,
-        "stale plan: configuration changed"
-    );
+    if let Some(first) = &plan.bootstrap {
+        first.check(roots)?;
+    } else {
+        ensure!(
+            config::personal(roots).context("stale plan: invalid configuration")? == plan.input,
+            "stale plan: configuration changed"
+        );
+    }
+    if let Some(approvals) = &plan.approvals {
+        ensure!(
+            &trust::read(roots)? == approvals,
+            "stale plan: approvals changed"
+        );
+    }
     for (name, path) in &plan.paths {
         if let Source::Local(spec) = &plan.graph.get(name).unwrap().source {
             ensure!(
@@ -583,11 +722,18 @@ pub fn apply(roots: &Roots, plan: Plan) -> Result<Lock> {
 }
 
 fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
-    ensure!(plan.needs_confirmation(), "nothing to apply");
+    ensure!(
+        !plan.awaiting_fetch() && plan.needs_confirmation(),
+        "nothing to apply"
+    );
+    if let Some(first) = &plan.bootstrap {
+        first.check(roots)?;
+    }
     let _writer = store::writer(roots)?;
     recheck(roots, &plan)?;
     // Reload grants local checkouts only. The client handles failed groups
     // independently and can retain the previous working registrations.
+    plan.discovery.verify(roots)?;
     if plan.action != Action::Reload {
         for (name, path) in &mut plan.paths {
             if let Some(entry) = plan.next.plugins.get(name) {
@@ -596,14 +742,25 @@ fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
                 } else {
                     store::snapshot(roots, entry)?
                 };
+                plan.discovery.check_plugin(name, path)?;
             }
         }
         super::runtime::validate(roots, &plan.next, &plan.graph, &plan.paths)
             .context("plugin validation failed (retry a subset by name)")?;
         recheck(roots, &plan)?;
     }
-    trust::record(roots, &plan.grants)?;
-    store::publish(roots, &plan.old, &plan.next)?;
+    let result = store::publish_review(
+        roots,
+        &plan.old,
+        &plan.next,
+        &plan.grants,
+        plan.bootstrap.as_ref().map(|first| first.init.as_str()),
+    );
+    if let Some(first) = &plan.bootstrap {
+        result.with_context(|| first.hint())?;
+    } else {
+        result?;
+    }
     for (name, entry) in &plan.next.plugins {
         let old = plan.old.plugins.get(name);
         if old != Some(entry) || plan.staged.contains_key(name) {

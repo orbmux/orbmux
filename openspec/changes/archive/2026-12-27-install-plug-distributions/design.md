@@ -16,4 +16,12 @@ Review and install a Git configuration without overwriting personal files. A rec
 
 Install the same plain repository through the shortcut and an existing setup. Compare exact revisions and review decisions. Remove network access, restart and verify that approval on one machine cannot authorize another.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../docs/tasks/community-plugins.md)
+### Results on 2026-12-27
+
+The [installation guide](../../../../docs/plugins.md#install-a-git-configuration) and `:help distributions` cover both entry points. The [Git and tmux tests](../../../../tests/plug_distributions.rs) trace repository access through separate fetch and approval prompts. They exercise nested publishers, shared imports, competing recommendations, offline restart, repair, cancellation and edits during review. A copied lock still needs local approvals.
+
+[Discovery](../../../../src/plugins/distribution.rs) keeps staged revisions across prompts. It allows up to eight levels, 32 distinct roots, 256 visits and 1,024 declarations across downloaded configurations. Their snapshots can contain up to 4,096 files and 32 MiB in total. Including reviewed plugin trees, the limits are 16,384 files and 128 MiB. Distribution scripts and interface calls remain unsupported until ORB-85.
+
+The [publication tests](../../../../src/plugins/store/publication.rs) force a competing symlink to appear after staging. Exclusive creation fails and Plug restores the previous lock, history and approvals byte for byte. The [runtime tests](../../../../src/plugins/runtime/tests/distributions.rs) cover changed cache contents during review and revocation on reload.
+
+[Milestone design](../../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../../docs/tasks/community-plugins.md)

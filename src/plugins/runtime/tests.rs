@@ -6,6 +6,7 @@ mod attachment_tests;
 mod composer_selection;
 mod dashboard_actions;
 mod dev;
+mod distributions;
 mod layout;
 mod lifecycle_worker;
 mod local_reload;

@@ -23,6 +23,7 @@ mod plugins {
     pub mod cli;
     pub mod config;
     pub(crate) mod console;
+    mod distribution;
     pub mod events;
     pub mod git;
     pub mod graph;

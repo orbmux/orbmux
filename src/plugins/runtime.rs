@@ -743,8 +743,15 @@ impl Worker {
             if self.info.generation != 0 {
                 // Preserve the full path in health diagnostics. In the short
                 // notice, show the reason before a narrow window clips it.
-                let path = format!("{}: ", self.roots.config.join("init.lua").display());
-                self.info.dashboard_reload_error = Some(plain(&detail.replacen(&path, "", 1)));
+                let notice = if !self.info.graph.distributions.is_empty()
+                    && error.chain().nth(1).is_some()
+                {
+                    format!("Reload failed: {} · {error}", error.root_cause())
+                } else {
+                    let path = format!("{}: ", self.roots.config.join("init.lua").display());
+                    detail.replacen(&path, "", 1)
+                };
+                self.info.dashboard_reload_error = Some(plain(&notice));
                 self.announce();
                 return;
             }
@@ -763,36 +770,38 @@ impl Worker {
         self.announce();
     }
 
-    fn load_configuration(&mut self, keep: &[Option<String>]) -> Result<()> {
-        let profile = config::read(&self.roots).map(|input| (graph::resolve(&input), input));
-        if let Ok((graph, _)) = &profile
-            && let Some(message) = graph.selection_error()
-        {
-            self.retire_previews(true);
-            let revoked =
-                self.instances
-                    .revoke_against(&self.roots, &self.info, &self.leases, Some(graph));
-            for name in &revoked {
-                if let Some(access) = self.info.previews.get(name) {
-                    access.retire();
-                }
+    fn reject_configuration(&mut self, graph: Option<&Graph>) {
+        self.retire_previews(true);
+        let revoked = self
+            .instances
+            .revoke_against(&self.roots, &self.info, &self.leases, graph);
+        for name in &revoked {
+            if let Some(access) = self.info.previews.get(name) {
+                access.retire();
             }
-            self.remove_retired(false);
-            self.retire_changed(&revoked);
+        }
+        self.remove_retired(false);
+        self.retire_changed(&revoked);
+    }
+
+    fn load_configuration(&mut self, keep: &[Option<String>]) -> Result<()> {
+        let input = config::read(&self.roots).map_err(|error| {
+            self.reject_configuration(None);
+            config::profile_error(error)
+        })?;
+        let graph = graph::resolve(&input);
+        if let Some(message) = graph.selection_error() {
+            self.reject_configuration(Some(&graph));
             anyhow::bail!("{message}");
         }
         // Reject edits that would discard a draft before retiring live VMs.
         // A grant explicitly revoked by the user still takes effect.
-        if !self.direct_reader
-            && let Ok((_, next)) = &profile
-            && !self.info.keeps_windows(next, keep)
-        {
+        if !self.direct_reader && !self.info.keeps_windows(&input, keep) {
             self.retire_previews(false);
             return Err(anyhow::anyhow!("keep windows with drafts open")
                 .context(config::InvalidHome("layout")));
         }
         self.retire_previews(true);
-        let (graph, input) = profile.map_err(config::profile_error)?;
         let home = config::InvalidHome(if input.layout.is_some() {
             "layout"
         } else {
@@ -810,6 +819,12 @@ impl Worker {
                 error
             }
         })?;
+        if let Some(resolved) = &input.resolved_lock {
+            anyhow::ensure!(
+                resolved == &lock,
+                "distribution lock changed · retry :Plug reload"
+            );
+        }
         // Resolve the role before preparing any VM. A layout supplies its
         // own homes, and direct readers never need a dashboard.
         let provider = |choice, label: &str, bundled: &str| {

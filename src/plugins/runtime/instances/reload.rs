@@ -4,6 +4,44 @@ use super::super::dev::Superseded;
 use super::*;
 use crate::plugins::graph;
 
+// A rejected edit may reference new publishers. Only the sources that
+// contributed to the running generation determine which VMs can stay.
+fn unavailable_distributions(roots: &Roots, info: &Registry, leases: &Leases) -> BTreeSet<String> {
+    let mut checked = BTreeMap::new();
+    let mut revoked = BTreeSet::new();
+    for (name, sources) in &info.graph.distributions {
+        for source in sources {
+            let available = checked.entry(source).or_insert_with(|| {
+                let Some(entry) = info.lock.distributions.get(source) else {
+                    return false;
+                };
+                if !leases.contains(roots, entry) {
+                    return false;
+                }
+                let Ok((hash, _)) =
+                    store::snapshot(roots, entry).and_then(|path| store::distribution_files(&path))
+                else {
+                    return false;
+                };
+                trust::approved(
+                    roots,
+                    &Identity::Distribution {
+                        source: source.clone(),
+                        commit: entry.commit.clone(),
+                        hash,
+                    },
+                )
+                .unwrap_or(false)
+            });
+            if !*available {
+                revoked.insert(name.clone());
+                break;
+            }
+        }
+    }
+    revoked
+}
+
 impl Instance {
     pub(in crate::plugins::runtime) fn watched_source(
         &self,
@@ -84,7 +122,9 @@ impl Instances {
             anyhow::bail!("{message}");
         }
         ensure!(
-            graph.nodes == info.graph.nodes,
+            graph.nodes == info.graph.nodes
+                && graph.distributions == info.graph.distributions
+                && lock.distributions == info.lock.distributions,
             "plugin declarations changed · review with :Plug reload"
         );
         let mut reviewed = BTreeMap::new();
@@ -270,7 +310,7 @@ impl Instances {
         {
             return diagnostics;
         }
-        let mut revoked = BTreeSet::new();
+        let mut revoked = unavailable_distributions(roots, previous, leases);
         for node in &previous.graph.nodes {
             if let Some(entry) = self.entries.get(&node.name)
                 && (node.dependencies.iter().any(|id| revoked.contains(id))
@@ -329,7 +369,7 @@ impl Instances {
                 retained.extend(node.dependencies.iter().cloned());
             }
         }
-        let mut revoked = BTreeSet::new();
+        let mut revoked = unavailable_distributions(roots, info, leases);
         for node in &info.graph.nodes {
             let Some(entry) = self.entries.get(&node.name) else {
                 continue;
@@ -347,7 +387,8 @@ impl Instances {
                             && next.dependencies == node.dependencies
                     })
                 });
-            if !still_configured
+            if revoked.contains(&node.name)
+                || !still_configured
                 || (entry.plugin.is_none() && disputed.contains(&node.name))
                 || node
                     .dependencies

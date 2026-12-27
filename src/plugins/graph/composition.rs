@@ -221,6 +221,7 @@ fn layers<'a>(
     let inputs = distributions.iter().copied().chain([personal]);
     let owners = inputs.clone().flat_map(|root| &root.specs).filter(|s| {
         s.top_level
+            && !s.excluded
             && choices
                 .get(s.name())
                 .is_none_or(|choice| choice.source == s.source)
@@ -258,7 +259,7 @@ fn layers<'a>(
         let mut active = vec![false; input.specs.len()];
         let mut consumer = vec![None; input.specs.len()];
         for (i, spec) in input.specs.iter().enumerate().rev() {
-            if !personal_root && matches!(spec.source, Source::Personal(_)) {
+            if spec.excluded || (!personal_root && matches!(spec.source, Source::Personal(_))) {
                 continue;
             }
             // Reject the whole subtree, not just the owner's settings.
@@ -339,15 +340,22 @@ pub(in crate::plugins) fn compose(
                     .unwrap_or(&spec.origin)
                     .to_owned(),
             });
-            let recommendation = input.recommendations.get(name).filter(|entry| {
-                !personal && matches!(&spec.source,Source::Git(url) if url == &entry.source)
-            });
+            let advice = input
+                .published
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|(root, entry)| (root.as_path(), entry))
+                .filter(|(_, entry)| {
+                    !personal && matches!(&spec.source,Source::Git(url) if url == &entry.source)
+                })
+                .collect();
             claims.entry(name).or_default().push(Claim {
                 spec,
                 origin: origin.clone(),
                 consumer: consumer[i],
                 personal: *personal,
-                recommendation,
+                advice,
             });
             if choices
                 .get(name)
@@ -368,6 +376,16 @@ pub(in crate::plugins) fn compose(
             {
                 conflict(node, previous, spec);
                 continue;
+            }
+            if spec.inherit == Some(false) {
+                graph.distributions.remove(name);
+            }
+            if !input.publishers.is_empty() {
+                graph
+                    .distributions
+                    .entry(name.to_owned())
+                    .or_default()
+                    .extend(input.publishers.iter().cloned());
             }
             let history = histories.entry(name.to_owned()).or_default();
             apply(node, spec, names, history, &origin);

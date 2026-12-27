@@ -279,8 +279,9 @@ impl ManagerView {
         if plan.action != Action::Log {
             self.rebuild(&plan.graph);
         }
+        let fetching = plan.awaiting_fetch();
         self.page(Page::Review(plan));
-        self.diff = std::mem::take(&mut self.open_diff);
+        self.diff = !fetching && std::mem::take(&mut self.open_diff);
     }
 
     pub fn list(&mut self) {
@@ -298,7 +299,7 @@ impl ManagerView {
                     return Choice::Confirm(plan);
                 }
             }
-            Key::Char('d') if matches!(self.page, Page::Review(_)) => {
+            Key::Char('d') if matches!(&self.page, Page::Review(p) if !p.awaiting_fetch()) => {
                 self.diff = !self.diff;
                 self.scroll = 0;
             }
@@ -379,7 +380,7 @@ impl ManagerView {
                 self.rows.iter().filter(|r| r.state == "Missing").count()
             )
         };
-        let wrap = |text: &str| layout::wrap(&plain(text, 4096), w);
+        let wrap = |text: &str| layout::wrap(&plain(text, 10 * 1024), w);
         let mut lines = vec![layout::paint(
             &clip(&headline, w),
             theme.active_label.bold(),
@@ -445,7 +446,9 @@ impl ManagerView {
                     Page::Text(lines) => (lines, "j/k scroll  Backspace list  q close"),
                     Page::Review(plan) => {
                         let text = if self.diff { &plan.diff } else { &plan.lines };
-                        let footer = if plan.needs_confirmation() {
+                        let footer = if plan.awaiting_fetch() {
+                            "Fetch [y/N]  j/k scroll  q close"
+                        } else if plan.needs_confirmation() {
                             "Confirm [y/N]  d diff  j/k scroll  q close"
                         } else if plan.action == Action::Log {
                             "b review rollback  j/k scroll  q close"
