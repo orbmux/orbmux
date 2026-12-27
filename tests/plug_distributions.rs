@@ -833,3 +833,6 @@ fn explain_compares_distribution_revisions_even_when_the_plugin_is_unchanged() {
     );
     assert_eq!(requests, sources.trace());
 }
+
+#[path = "plug_distributions/updates.rs"]
+mod updates;

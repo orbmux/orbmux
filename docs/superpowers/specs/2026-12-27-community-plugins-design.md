@@ -2,7 +2,7 @@
 
 Phase 9 gives a tmux user two ways to start. Copy one Lua file to get a Kanban board, or install someone’s complete Orbmux setup and return to it with the tmux prefix and `a`. Both paths use [Plug](../../plugins.md#manage-versions-and-recover). A board installed independently must still work after its original distribution disappears.
 
-**Status** · ORB-81 supports [installing from a single declaration](../../plugins.md#install-from-one-copied-lua-file). ORB-82 adds [settings composition](../../plugins.md#how-plug-combines-settings) in the resolver. ORB-83 adds [explicit source and version choices](../../plugins.md#resolve-plugin-source-and-version-conflicts), API checks and clean recovery. ORB-84 adds [reviewed Git configuration installs](../../plugins.md#install-a-git-configuration) and offline startup. ORB-85 adds [interface composition and isolated scripts](../../plugins.md#combine-interfaces-from-distributions). ORB-86 adds [read-only inspection](../../plugins.md#explain-plugin-settings). [ORB-87 through ORB-91](../../tasks/community-plugins.md) remain proposals. The [plugin development milestone](../../tasks/plugin-development.md) still has a separate acceptance exercise open under ORB-80.
+**Status** · ORB-81 supports [installing from a single declaration](../../plugins.md#install-from-one-copied-lua-file). ORB-82 adds [settings composition](../../plugins.md#how-plug-combines-settings) in the resolver. ORB-83 adds [explicit source and version choices](../../plugins.md#resolve-plugin-source-and-version-conflicts), API checks and clean recovery. ORB-84 adds [reviewed Git configuration installs](../../plugins.md#install-a-git-configuration) and offline startup. ORB-85 adds [interface composition and isolated scripts](../../plugins.md#combine-interfaces-from-distributions). ORB-86 adds [read-only inspection](../../plugins.md#explain-plugin-settings). ORB-87 [reviews effective distribution updates](../../plugins.md#review-distribution-updates). [ORB-88 through ORB-91](../../tasks/community-plugins.md) remain proposals. The [plugin development milestone](../../tasks/plugin-development.md) still has a separate acceptance exercise open under ORB-80.
 
 ## What users control
 
@@ -12,7 +12,7 @@ Phase 9 gives a tmux user two ways to start. Copy one Lua file to get a Kanban b
 - Updating a plugin independently follows its upstream until the user chooses the distribution again. When Alice publishes a setup based on Bob's distribution, installing Alice alone proposes her tested revisions and shows differences from Bob's recommendations.
 - The local lock records the versions actually chosen. Credentials, host connections, permissions, approvals, persistent plugin data and private drafts remain local to their existing scopes.
 
-**Scope.** The [Plug guide](../../plugins.md) documents the commands and Lua fields available today. The update and recovery workflows for ORB-87 through ORB-91 are proposals.
+**Scope.** The [Plug guide](../../plugins.md) documents the commands and Lua fields available today.
 
 ## 1. Copy a single file · ORB-81
 
@@ -106,7 +106,7 @@ Keep the existing keyboard review in `:Plug`. The client and shell share decisio
 | `sync` | Review the combined install, update and removal plan. Preserve entries still selected by personal Lua, another distribution or a dependency. |
 | `clean` | Review stale entries and unused managed snapshots. Respect live clients and rollback history. Never delete personal files. |
 
-Recheck the reviewed inputs, lock, grants and source identities under the manager's write guard. Validate the candidate graph and interface before switching. Persist one coherent selection. On cancellation, failure, stale review or interruption, retain or recover the prior authorized set. Apply in the invoking client at a safe boundary. Other clients keep their leased versions until reload. A shell operation cannot attest that a live view drew successfully. On runtime failure keep eligible old views, report the disk/runtime difference and offer rollback. Revocation always takes effect.
+Recheck the reviewed inputs, lock, grants and source identities under the manager's write guard. Validate the candidate graph and interface before switching. Persist one coherent selection. On cancellation, failure, stale review or interruption, retain or recover the prior authorized set. Apply in the invoking client at a safe boundary. Other clients keep their leased versions until reload. A shell operation cannot attest that a live view drew successfully. On runtime failure keep eligible old views, report the disk/runtime difference and offer rollback. Revocation always takes effect. [ORB-87 verification](../../../openspec/changes/archive/2026-12-27-review-distribution-updates/design.md).
 
 ## 5. Update one plugin and recover · ORB-88 and ORB-89
 

@@ -587,7 +587,10 @@ async fn a_draft_on_a_named_page_blocks_removal_and_revocation_unloads_only_that
         (PAGES.replace("name=\"two\"", "name=\"renamed\""), "inbox/"),
     ] {
         fs::write(roots.config.join("init.lua"), config)?;
-        rt.submit(Job::ReloadKeeping(vec![Some(slot.to_owned())]))?;
+        rt.submit(Job::ReloadKeeping(
+            vec![Some(slot.to_owned())],
+            Default::default(),
+        ))?;
         let old = registry(&rt);
         assert_eq!(old.generation, first.generation);
         assert!(old.dashboard_reload_error.unwrap().contains("draft"));

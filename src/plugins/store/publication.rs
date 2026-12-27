@@ -1,12 +1,14 @@
 //! Prepare each replacement and its exact previous bytes before touching
 //! the active generation. Publish the personal entry point last.
+mod journal;
 use super::{Lock, MAX_LOCK, Roots, bounded, check_dir, read, read_bounded, regular};
 use crate::plugins::trust::{self, Identity};
 use anyhow::{Context, Result, ensure};
+pub(in crate::plugins) use journal::recover;
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{ErrorKind, Write},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use tempfile::NamedTempFile;
@@ -14,7 +16,7 @@ use tempfile::NamedTempFile;
 struct Change {
     path: PathBuf,
     next: NamedTempFile,
-    backup: Option<NamedTempFile>,
+    backup: Option<Vec<u8>>,
 }
 
 fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
@@ -28,7 +30,7 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
 impl Change {
     fn replace(path: PathBuf, value: &impl serde::Serialize) -> Result<Self> {
         let backup = regular(&path)?
-            .map(|file| stage(&path, &bounded(file, MAX_LOCK)?))
+            .map(|file| bounded(file, MAX_LOCK))
             .transpose()?;
         let mut bytes = serde_json::to_vec_pretty(value)?;
         bytes.push(b'\n');
@@ -51,10 +53,10 @@ impl Change {
         })
     }
 
-    fn install(self) -> Result<Installed> {
-        let file = if let Some(backup) = &self.backup {
+    fn install(self) -> Result<()> {
+        if let Some(backup) = &self.backup {
             ensure!(
-                read_bounded(&self.path, MAX_LOCK)? == read_bounded(backup.path(), MAX_LOCK)?,
+                read_bounded(&self.path, MAX_LOCK)? == *backup,
                 "stale plan: {} changed during publication",
                 self.path.display()
             );
@@ -63,59 +65,51 @@ impl Change {
             self.next.persist_noclobber(&self.path)
         }
         .with_context(|| format!("publishing {}", self.path.display()))?;
-        Ok(Installed {
-            path: self.path,
-            file,
-            backup: self.backup,
-        })
-    }
-}
-
-struct Installed {
-    path: PathBuf,
-    file: File,
-    backup: Option<NamedTempFile>,
-}
-
-impl Installed {
-    fn restore(self) -> Result<()> {
-        // Never remove a path replaced by the user after our own rename.
-        let current = self.path.symlink_metadata()?;
-        let ours = self.file.metadata()?;
-        ensure!(
-            current.dev() == ours.dev() && current.ino() == ours.ino(),
-            "file replaced during publication"
-        );
-        if let Some(backup) = self.backup {
-            backup.persist(&self.path)?;
-        } else {
-            fs::remove_file(&self.path)?;
-        }
-        File::open(self.path.parent().unwrap())?.sync_all()?;
         Ok(())
     }
 }
 
-fn install(changes: Vec<Change>) -> Result<()> {
-    let mut applied = Vec::new();
+#[cfg(test)]
+thread_local! {
+    static INTERRUPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn interrupt_after(step: usize) {
+    INTERRUPT.set(step);
+}
+
+fn install(roots: &Roots, changes: Vec<Change>) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // A standalone approval has a single atomic rename and can precede
+    // creation of the user's config directory.
+    if changes.len() == 1 {
+        let change = changes.into_iter().next().unwrap();
+        let parent = File::open(change.path.parent().unwrap())?;
+        change.install()?;
+        return Ok(parent.sync_all()?);
+    }
+    let journal = journal::Journal::begin(roots, &changes)?;
     let result = changes.into_iter().try_for_each(|change| -> Result<()> {
         let parent = File::open(change.path.parent().unwrap())?;
-        applied.push(change.install()?);
+        change.install()?;
         parent.sync_all()?;
+        #[cfg(test)]
+        if INTERRUPT.get() > 0 {
+            INTERRUPT.set(INTERRUPT.get() - 1);
+            assert_ne!(INTERRUPT.get(), 0, "simulated interrupted publication");
+        }
         Ok(())
     });
     if let Err(error) = result {
-        let mut recovery = None;
-        for installed in applied.into_iter().rev() {
-            if let Err(e) = installed.restore() {
-                recovery = Some(e);
-            }
-        }
-        if let Some(e) = recovery {
-            return Err(error.context(format!("incomplete Plug rollback: {e}")));
-        }
+        journal.undo(roots).context("incomplete Plug rollback")?;
         return Err(error);
     }
+    // A surviving journal describes a complete generation. The next reader
+    // will finish cleanup, even after an interruption here.
+    let _ = journal::finish(roots);
     Ok(())
 }
 
@@ -135,7 +129,7 @@ fn personal_directory(config: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-// The caller holds store::writer from revalidation through this publication.
+#[cfg(test)]
 pub(in crate::plugins) fn publish_review(
     roots: &Roots,
     previous: &Lock,
@@ -143,28 +137,68 @@ pub(in crate::plugins) fn publish_review(
     grants: &[Identity],
     bootstrap: Option<&str>,
 ) -> Result<()> {
+    publish_checked(roots, previous, next, grants, bootstrap, None)
+}
+
+// The caller holds store::writer from revalidation through this publication.
+pub(in crate::plugins) fn publish_checked(
+    roots: &Roots,
+    previous: &Lock,
+    next: &Lock,
+    grants: &[Identity],
+    bootstrap: Option<&str>,
+    expected: Option<&BTreeSet<Identity>>,
+) -> Result<()> {
     ensure!(read(roots)? == *previous, "stale plan: lock changed");
-    fs::create_dir_all(&roots.state)?;
+    let _state_writer = trust::writer(roots)?;
     let mut changes = vec![];
     if previous != next {
         changes.push(Change::replace(
             roots.state.join("previous.json"),
             previous,
         )?);
+    }
+    let existing = trust::read_file(roots)?;
+    if let Some(expected) = expected {
+        ensure!(*expected == existing, "stale plan: approvals changed");
+    }
+    if !grants.is_empty() {
+        let mut approved = existing.clone();
+        for grant in grants {
+            if let Identity::Local(path) = grant {
+                ensure!(
+                    trust::local(roots, path)? == *path,
+                    "checkout changed since review"
+                );
+            }
+            approved.insert(grant.clone());
+        }
+        let change = Change::replace(roots.state.join("approvals.json"), &approved)?;
+        let prior = change
+            .backup
+            .as_deref()
+            .map(serde_json::from_slice::<BTreeSet<Identity>>)
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(prior == existing, "stale plan: approvals changed");
+        changes.push(change);
+    }
+    // Publish the visible lock only after its approvals and rollback point
+    // are durable. A fresh bootstrap adds its exclusive init.lua last.
+    if previous != next {
         let lock = Change::replace(roots.config.join("plug-lock.json"), next)?;
         ensure!(
             bootstrap.is_none() || lock.backup.is_none(),
             "plug-lock.json appeared during review"
         );
+        let prior = lock
+            .backup
+            .as_deref()
+            .map(super::parse_lock)
+            .transpose()?
+            .unwrap_or_default();
+        ensure!(prior == *previous, "stale plan: lock changed");
         changes.push(lock);
-    }
-    let approvals;
-    if !grants.is_empty() {
-        approvals = trust::prepare(roots, grants)?;
-        changes.push(Change::replace(
-            roots.state.join("approvals.json"),
-            &approvals.1,
-        )?);
     }
     if let Some(init) = bootstrap {
         changes.push(Change::exclusive(
@@ -173,7 +207,7 @@ pub(in crate::plugins) fn publish_review(
         )?);
         let mut created = vec![];
         let result =
-            personal_directory(&roots.config, &mut created).and_then(|()| install(changes));
+            personal_directory(&roots.config, &mut created).and_then(|()| install(roots, changes));
         if result.is_err() {
             for dir in created.into_iter().rev() {
                 let _ = fs::remove_dir(dir);
@@ -181,7 +215,7 @@ pub(in crate::plugins) fn publish_review(
         }
         result
     } else {
-        install(changes)
+        install(roots, changes)
     }
 }
 
@@ -193,6 +227,11 @@ mod tests {
     #[test]
     fn exclusive_creation_failure_restores_exact_lock_history_and_grants() -> Result<()> {
         let home = tempfile::tempdir()?;
+        let roots = &Roots {
+            config: home.path().to_owned(),
+            state: home.path().to_owned(),
+            data: home.path().to_owned(),
+        };
         let lock = home.path().join("plug-lock.json");
         let approvals = home.path().join("approvals.json");
         let previous = home.path().join("previous.json");
@@ -203,12 +242,12 @@ mod tests {
         let changes = vec![
             Change::replace(previous.clone(), &Lock::default())?,
             Change::replace(lock.clone(), &Lock::default())?,
-            Change::replace(approvals.clone(), &["new approval"])?,
+            Change::replace(approvals.clone(), &[Identity::Local(roots.config.clone())])?,
             Change::exclusive(init.clone(), b"approved root")?,
         ];
         // Simulate a competing writer after staging, during publication.
         symlink("other", &init)?;
-        assert!(install(changes).is_err());
+        assert!(install(roots, changes).is_err());
         assert_eq!(fs::read(&lock)?, json);
         assert_eq!(fs::read(&approvals)?, b"[ ]");
         assert!(!previous.try_exists()?);
@@ -220,11 +259,16 @@ mod tests {
     #[test]
     fn never_restore_a_concurrently_revoked_grant() -> Result<()> {
         let home = tempfile::tempdir()?;
+        let roots = &Roots {
+            config: home.path().to_owned(),
+            state: home.path().to_owned(),
+            data: home.path().to_owned(),
+        };
         let path = home.path().join("approvals.json");
         fs::write(&path, "[\"old\"]")?;
         let changes = vec![Change::replace(path.clone(), &["old", "new"])?];
         fs::write(&path, "[]")?;
-        assert!(install(changes).is_err());
+        assert!(install(roots, changes).is_err());
         assert_eq!(fs::read_to_string(path)?, "[]");
         Ok(())
     }

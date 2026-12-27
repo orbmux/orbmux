@@ -40,6 +40,7 @@ impl Bootstrap {
         for dir in config.ancestors().collect::<Vec<_>>().into_iter().rev() {
             ensure!(!dir.is_symlink(), "symlink in configuration path");
         }
+        crate::plugins::store::recover(roots)?;
         for file in ["init.lua", "plug-lock.json"] {
             let path = config.join(file);
             ensure!(

@@ -66,13 +66,10 @@ struct Candidate {
     regions: Option<regions::Layout>,
 }
 
-fn dashboard_factory(
-    info: &Registry,
-    staged: &Instances,
-    errors: &CallbackErrors,
+fn dashboard_choice<'a>(
+    info: &'a Registry,
     slot: &Option<String>,
-    id: Option<uuid::Uuid>,
-) -> Result<Option<buffers::Declaration>> {
+) -> Result<(&'a config::Dashboard, bool)> {
     let page = slot
         .as_deref()
         .and_then(|s| s.split_once('/'))
@@ -82,6 +79,17 @@ fn dashboard_factory(
         .into_iter()
         .find(|(name, _)| name == slot)
         .context("dashboard window changed")?;
+    Ok((choice, page.is_some()))
+}
+
+fn dashboard_factory(
+    info: &Registry,
+    staged: &Instances,
+    errors: &CallbackErrors,
+    slot: &Option<String>,
+    id: Option<uuid::Uuid>,
+) -> Result<Option<buffers::Declaration>> {
+    let (choice, attached) = dashboard_choice(info, slot)?;
     let Some(entry) = staged.entries.get(&choice.plugin) else {
         return Ok(None);
     };
@@ -90,7 +98,7 @@ fn dashboard_factory(
         errors,
     };
     let declaration = callbacks
-        .dashboard_factory(&choice.view, page.is_some(), id)
+        .dashboard_factory(&choice.view, attached, id)
         .with_context(|| format!("Dashboard {}/{}", choice.plugin, choice.view))?;
     Ok(Some(declaration.styled(&info.styles, slot.as_deref())?))
 }
@@ -102,6 +110,26 @@ impl Candidate {
         decl: buffers::Declaration,
         mut frame: Frame,
     ) -> Result<Self> {
+        // Named reload already pins the owner and source. Match the rest
+        // of the client's view identity before Lua sees the old filter.
+        // Keep initial=false for a cleared selection, even on a new board.
+        if old.name != decl.name || old.threads != decl.threads || old.filter != decl.filter {
+            frame.query = None;
+            frame.selected = None;
+        }
+        let (canvas, regions) = Self::draw_frame(callbacks, &decl, frame)?;
+        Ok(Self {
+            decl,
+            canvas,
+            regions,
+        })
+    }
+
+    fn draw_frame(
+        callbacks: Callbacks<'_>,
+        decl: &buffers::Declaration,
+        frame: Frame,
+    ) -> Result<(Option<canvas::Canvas>, Option<regions::Layout>)> {
         let visible = frame.width > 0 && frame.height > 0;
         let mut canvas = None;
         let mut regions = None;
@@ -116,13 +144,6 @@ impl Candidate {
             )?);
         }
         if visible && decl.regions.is_some() {
-            // Named reload already pins the owner and source. Match the rest
-            // of the client's view identity before Lua sees the old filter.
-            // Keep initial=false for a cleared selection, even on a new board.
-            if old.name != decl.name || old.threads != decl.threads || old.filter != decl.filter {
-                frame.query = None;
-                frame.selected = None;
-            }
             let mut input = regions::Input {
                 dashboard: frame.dashboard,
                 width: frame.width,
@@ -133,18 +154,85 @@ impl Candidate {
                 threads: frame.threads,
                 query: frame.query,
             };
-            input.prepare(&decl);
-            regions = Some(callbacks.regions(&decl, input)?);
+            input.prepare(decl);
+            regions = Some(callbacks.regions(decl, input)?);
         }
-        Ok(Self {
-            decl,
-            canvas,
-            regions,
-        })
+        Ok((canvas, regions))
     }
 }
 
 impl Worker {
+    // Match homes by layout slot, even if the new revision changed owner or
+    // view name. Another client may be able to draw this same disk revision.
+    pub(super) fn draw_profile(
+        &self,
+        staged: &Instances,
+        request: &Request,
+        info: &Registry,
+        prepared: &BTreeMap<Option<String>, buffers::Declaration>,
+    ) -> Result<()> {
+        self.stage_roles(staged, request, info)?;
+        for (slot, decl) in prepared {
+            if decl.render.is_none() && decl.regions.is_none() {
+                continue;
+            }
+            let (choice, _) = dashboard_choice(info, slot)?;
+            let plugin = staged
+                .entries
+                .get(&choice.plugin)
+                .and_then(|entry| entry.plugin.as_ref())
+                .context("dashboard unloaded")?;
+            let draw = |frame| {
+                Candidate::draw_frame(
+                    Callbacks {
+                        plugin,
+                        errors: &self.errors,
+                    },
+                    decl,
+                    frame,
+                )
+                .with_context(|| {
+                    format!(
+                        "Dashboard {}/{} first draw failed",
+                        choice.plugin, choice.view
+                    )
+                })
+            };
+            let mut drawn = false;
+            for (id, frame) in &request.frames {
+                if frame.width > 0
+                    && frame.height > 0
+                    && self.panels.get(id).and_then(|p| p.dashboard.as_deref())
+                        == Some(slot.as_deref().unwrap_or_default())
+                {
+                    // Even if this slot still has the same owner, the new
+                    // revision has no right to its old filter or selection.
+                    draw(Frame {
+                        width: frame.width,
+                        height: frame.height,
+                        counts: frame.counts,
+                        threads: frame.threads.clone(),
+                        dashboard: frame.dashboard.clone(),
+                        initial: true,
+                        ..Default::default()
+                    })?;
+                    drawn = true;
+                }
+            }
+            if !drawn {
+                // A new slot has no mounted window until the layout commits.
+                draw(Frame {
+                    width: 80,
+                    height: 24,
+                    initial: true,
+                    dashboard: Some(Arc::default()),
+                    ..Default::default()
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     fn stage_roles(
         &self,
         staged: &Instances,
@@ -152,7 +240,7 @@ impl Worker {
         registry: &Registry,
     ) -> Result<BTreeMap<u64, Roles>> {
         let mut roles = BTreeMap::<u64, Roles>::new();
-        for (reader, role) in [(true, &self.info.reader), (false, &self.info.composer)] {
+        for (reader, role) in [(true, &registry.reader), (false, &registry.composer)] {
             let Some(Ok(choice)) = role else { continue };
             let Some(entry) = staged.entries.get(&choice.plugin) else {
                 continue;
@@ -163,7 +251,9 @@ impl Worker {
                 errors: &self.errors,
             };
             if reader {
-                callbacks.reader_check(&choice.view)?;
+                callbacks
+                    .reader_check(&choice.view)
+                    .with_context(|| format!("Reader {}/{}", choice.plugin, choice.view))?;
                 for (&pane, (view, entries)) in &request.readers {
                     let layout = plugin
                         .reader(&choice.view, view, entries, None)
@@ -171,7 +261,9 @@ impl Worker {
                     roles.entry(pane).or_default().reader = Some((view.clone(), layout));
                 }
             } else {
-                callbacks.composer_check(&choice.view)?;
+                callbacks
+                    .composer_check(&choice.view)
+                    .with_context(|| format!("Composer {}/{}", choice.plugin, choice.view))?;
                 for (&pane, &view) in &request.composers {
                     let layout = plugin
                         .composer(&choice.view, view)

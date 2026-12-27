@@ -89,7 +89,20 @@ Use require("plug").reader("bundled") to restore the built-in reader. Passing fa
 
 Each plugin/NAME.lua runs separately with modules from its own lua/ directory. Use unique filenames. Keep each plug.attach or plug.connect script in the configuration that selects it. Local checkouts (dir) and watches (dev) belong in personal configuration.
 
-See also  portable, resolution, checkhealth, neovim"#,
+See also  distribution-updates, portable, resolution, checkhealth, neovim"#,
+        example: example!("docs/lua/plug.lua"),
+    },
+    Topic {
+        name: "distribution-updates",
+        aliases: &["distribution updates", "review updates"],
+        summary: "Review upstream changes after personal overrides",
+        body: r#":Plug check (C) previews tracking revisions. Approve contact with new sources before fetching. Compare dependencies, roles, removals and preserved overrides. Press d for code changes or use orbmux plug check --diff.
+
+:Plug update (U) updates installed entries. For additions or removals, review :Plug sync (S). A plugin still declared elsewhere stays installed. Press n to cancel or y to confirm. Repeat the review if the profile or permissions changed.
+
+After a shell update, run :Plug reload in each client when ready. If an interface fails, compare revisions with :Plug explain NAME. Fix the profile and reload, or review :Plug rollback.
+
+See also  distributions, explain, reload"#,
         example: example!("docs/lua/plug.lua"),
     },
     Topic {

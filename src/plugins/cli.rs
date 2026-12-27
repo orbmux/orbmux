@@ -19,6 +19,9 @@ pub struct PlugArgs {
     command: Option<Command>,
     #[arg(value_enum, required = true)]
     action: Option<Action>,
+    /// Include the upstream code diff with a read-only check.
+    #[arg(long)]
+    diff: bool,
     /// Restrict this operation to one plugin and its dependencies.
     name: Option<String>,
 }
@@ -183,9 +186,17 @@ fn execute(args: PlugArgs) -> Result<()> {
 
     if let Some(Command::InstallDistribution { source }) = args.command {
         let roots = Roots::discover()?;
-        return review(&roots, manager::install_distribution(&roots, &source)?);
+        return review(
+            &roots,
+            manager::install_distribution(&roots, &source)?,
+            false,
+        );
     }
     let action = args.action.context("missing Plug action")?;
+    ensure!(
+        !args.diff || action == Action::Check,
+        "--diff requires plug check"
+    );
     let roots = Roots::discover()?;
     if action == Action::Explain {
         let name = args.name.context("Expected orbmux plug explain NAME")?;
@@ -201,11 +212,14 @@ fn execute(args: PlugArgs) -> Result<()> {
         return Ok(());
     }
     let plan = manager::preview(&roots, action, args.name.as_deref())?;
-    review(&roots, plan)
+    review(&roots, plan, args.diff)
 }
 
-fn review(roots: &Roots, mut plan: manager::Plan) -> Result<()> {
+fn review(roots: &Roots, mut plan: manager::Plan, diff: bool) -> Result<()> {
     while plan.awaiting_fetch() {
+        for line in plan.lines.iter().skip(1) {
+            println!("{line}");
+        }
         println!("{}", plan.lines[0]);
         ensure!(
             io::stdin().is_terminal() && io::stdout().is_terminal(),
@@ -223,6 +237,15 @@ fn review(roots: &Roots, mut plan: manager::Plan) -> Result<()> {
     }
     for line in &plan.lines {
         println!("{line}");
+    }
+    ensure!(
+        !plan.requires_sync,
+        "review membership changes with orbmux plug sync"
+    );
+    if diff {
+        for line in &plan.diff {
+            println!("{line}");
+        }
     }
     if plan.needs_confirmation() {
         ensure!(

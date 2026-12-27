@@ -65,6 +65,7 @@ pub(super) enum Mode {
     #[default]
     Offline,
     Install,
+    Refresh,
     Restore,
 }
 
@@ -121,6 +122,31 @@ impl Discovery {
         }
     }
 
+    // A previous fetch does not grant consent. Only reuse the sources of
+    // approved, reachable entries from the installed selection.
+    pub fn allow_installed(
+        &mut self,
+        prior: &super::graph::Graph,
+        lock: &Lock,
+        approvals: &BTreeSet<Identity>,
+    ) {
+        self.allowed.extend(prior.reviewed.keys().cloned());
+        for node in &prior.nodes {
+            if let Source::Git(url) = &node.source
+                && node.enabled
+                && node.error.is_none()
+                && let Some(entry) = lock.plugins.get(&node.name)
+                && entry.source == *url
+                && approvals.contains(&Identity::Git {
+                    source: url.clone(),
+                    commit: entry.commit.clone(),
+                })
+            {
+                self.allowed.insert(url.clone());
+            }
+        }
+    }
+
     pub fn has_staged(&self) -> bool {
         self.snapshots
             .values()
@@ -129,6 +155,10 @@ impl Discovery {
 
     pub fn pending(&self) -> Option<&str> {
         self.pending.as_deref()
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.pending = None;
     }
 
     pub fn authorize(&mut self) -> Result<()> {
@@ -265,7 +295,7 @@ impl Discovery {
             .distributions
             .get(source)
             .filter(|e| e.requested == request.requested);
-        if self.mode != Mode::Install {
+        if matches!(self.mode, Mode::Offline | Mode::Restore) {
             let installed = old.context("missing distribution lock · :Plug install")?;
             ensure!(
                 pin.is_none_or(|p| p.commit.eq_ignore_ascii_case(&installed.commit)),
@@ -273,7 +303,9 @@ impl Discovery {
             );
         }
         // Preserve the actual installed spelling on case-sensitive stores.
+        let tracking = request.requested == "HEAD" || request.requested.starts_with("branch:");
         let target = old
+            .filter(|_| self.mode != Mode::Refresh || !tracking || pin.is_some())
             .filter(|installed| {
                 pin.is_none_or(|entry| entry.commit.eq_ignore_ascii_case(&installed.commit))
             })
@@ -302,7 +334,12 @@ impl Discovery {
                 requested: request.requested.clone(),
                 commit,
             };
-            (entry, scratch.path().join("tree"), Some(scratch))
+            if old == Some(&entry) && store::directory(roots, &entry).try_exists()? {
+                let tree = store::snapshot(roots, &entry)?;
+                (entry, tree, None)
+            } else {
+                (entry, scratch.path().join("tree"), Some(scratch))
+            }
         };
         let (hash, files) = store::distribution_files(&tree)?;
         if self.mode == Mode::Offline {
@@ -435,6 +472,12 @@ impl Discovery {
             let approved = trust::approved(roots, &identity)?;
             let label = format!("Distribution {source} {} {}", entry.requested, entry.commit);
             lines.push(label.clone());
+            let previous = next.distributions.get(source);
+            if let Some(old) = previous
+                && old != entry
+            {
+                lines.push(format!("  From {} {}", old.requested, old.commit));
+            }
             for child in &snapshot.input.distributions {
                 lines.push(format!("  imports {} {}", child.source, child.requested));
             }
@@ -455,7 +498,21 @@ impl Discovery {
             {
                 diff.push(label);
                 let tmp = tempfile::tempdir()?;
-                diff.extend(git::diff(tmp.path(), None, &snapshot.tree)?);
+                let base = if let Some(old) = previous.filter(|old| *old != entry)
+                    && let Ok(hash) = store::verified_digest(roots, old)
+                    && trust::approved(
+                        roots,
+                        &Identity::Distribution {
+                            source: source.clone(),
+                            commit: old.commit.clone(),
+                            hash,
+                        },
+                    )? {
+                    Some(store::snapshot(roots, old)?)
+                } else {
+                    None
+                };
+                diff.extend(git::diff(tmp.path(), base.as_deref(), &snapshot.tree)?);
             }
         }
         for (source, old) in &next.distributions {

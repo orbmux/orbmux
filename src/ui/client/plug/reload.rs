@@ -20,7 +20,11 @@ impl Pane {
 
     fn snapshot_window(&self, request: &mut Request, window: &buffers::Window, home: bool) {
         let Some(id) = window.panel else { return };
-        let regions = window.regions.as_deref();
+        // Only a named reload may preserve the old view's input state.
+        let regions = window
+            .regions
+            .as_deref()
+            .filter(|_| !request.name.is_empty());
         let (initial, selected) = regions.map_or((true, None), regions::Regions::reload_selection);
         request.frames.insert(
             id,
@@ -47,6 +51,64 @@ impl Pane {
             request.statuslines.insert(self.id, status);
         }
     }
+
+    fn snapshot_views(
+        &self,
+        screen: &Screen,
+        request: &mut Request,
+        affected: impl Fn(&str) -> bool,
+    ) {
+        if let Some(window) = &self.buffer
+            && (!request.name.is_empty() || matches!(self.root, Root::Mounted))
+            && affected(&window.owner)
+        {
+            self.snapshot_window(request, window, matches!(self.root, Root::Mounted));
+        }
+        if let Root::Covered(window) = &self.root
+            && affected(&window.owner)
+        {
+            self.snapshot_window(request, window, true);
+        }
+        if let Root::Panels(id, _) = &self.root
+            && self
+                .home(&self.registry)
+                .is_some_and(|home| affected(&home.plugin))
+        {
+            request.frames.insert(
+                *id,
+                Frame {
+                    width: self.panel_size.0,
+                    height: self.panel_size.1,
+                    counts: self.statusline.counts(),
+                    threads: self.visible.clone(),
+                    dashboard: self.catalog.clone(),
+                    initial: true,
+                    ..Default::default()
+                },
+            );
+        }
+        if matches!(&self.registry.reader, Some(Ok(role)) if affected(&role.plugin))
+            && let Some(view) = &self.conversation.view
+            && let Screen::Thread(reader) = screen
+        {
+            request
+                .readers
+                .insert(self.id, (view.clone(), reader.data.reader_entries(false)));
+        }
+        self.snapshot_roles(request);
+    }
+}
+
+// A different provider may be selected on disk. Send only public inputs,
+// without local filters, cursor state or the contents of any draft.
+pub(super) fn profile_job(tabs: &mut Tabs) -> Job {
+    let mut request = Box::<Request>::default();
+    for pane in tabs.all().flat_map(|panes| &mut panes.items) {
+        pane.app
+            .plug
+            .snapshot_views(&pane.app.screen, &mut request, |_| true);
+    }
+    Job::ReloadKeeping(tabs.draft_windows(), request)
 }
 
 impl Client {
@@ -76,43 +138,9 @@ impl Client {
         for pane in tabs.all().flat_map(|panes| &mut panes.items) {
             let state = &pane.app.plug;
             pending.revisions.insert(state.id, state.public_revision);
-            if let Some(window) = &state.buffer
-                && affected.contains(&window.owner)
-            {
-                state.snapshot_window(&mut request, window, matches!(state.root, Root::Mounted));
-            }
-            if let Root::Covered(window) = &state.root
-                && affected.contains(&window.owner)
-            {
-                state.snapshot_window(&mut request, window, true);
-            }
-            if let Root::Panels(id, _) = &state.root
-                && state
-                    .home(&state.registry)
-                    .is_some_and(|home| affected.contains(&home.plugin))
-            {
-                request.frames.insert(
-                    *id,
-                    Frame {
-                        width: state.panel_size.0,
-                        height: state.panel_size.1,
-                        counts: state.statusline.counts(),
-                        threads: state.visible.clone(),
-                        dashboard: state.catalog.clone(),
-                        initial: true,
-                        ..Default::default()
-                    },
-                );
-            }
-            if matches!(&state.registry.reader, Some(Ok(role)) if affected.contains(&role.plugin))
-                && let Some(view) = &state.conversation.view
-                && let Screen::Thread(reader) = &pane.app.screen
-            {
-                request
-                    .readers
-                    .insert(state.id, (view.clone(), reader.data.reader_entries(false)));
-            }
-            state.snapshot_roles(&mut request);
+            state.snapshot_views(&pane.app.screen, &mut request, |name| {
+                affected.contains(name)
+            });
         }
         self.send(Job::ReloadLocal(Box::new(request)))?;
         for pane in tabs.all().flat_map(|panes| &mut panes.items) {

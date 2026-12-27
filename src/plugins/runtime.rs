@@ -197,7 +197,7 @@ pub enum Job {
     PrepareAttachment(attachment::Preparation),
     Connect(Arc<connections::Scope>, Vec<connections::Signal>),
     Reload,
-    ReloadKeeping(Vec<Option<String>>),
+    ReloadKeeping(Vec<Option<String>>, Box<reload::Request>),
     ReloadLocal(Box<reload::Request>),
     Dev(String, bool),
     PollDev,
@@ -538,14 +538,14 @@ impl Worker {
     fn dispatch(&mut self, job: Job) {
         if !matches!(
             job,
-            Job::Reload | Job::ReloadKeeping(_) | Job::ReloadLocal(_)
+            Job::Reload | Job::ReloadKeeping(..) | Job::ReloadLocal(_)
         ) {
             self.retire_distribution_callbacks();
         }
-        if !matches!(job, Job::Reload | Job::ReloadKeeping(_)) {
+        if !matches!(job, Job::Reload | Job::ReloadKeeping(..)) {
             self.retire_previews(false);
         }
-        self.retire_drafts(matches!(job, Job::Reload | Job::ReloadKeeping(_)));
+        self.retire_drafts(matches!(job, Job::Reload | Job::ReloadKeeping(..)));
         let route = match &job {
             Job::Inspect(r, ..)
             | Job::VerifyLocation(r, ..)
@@ -620,8 +620,8 @@ impl Worker {
                 self.reload(&[]);
                 Ok(())
             }
-            Job::ReloadKeeping(keep) => {
-                self.reload(&keep);
+            Job::ReloadKeeping(keep, request) => {
+                self.reload_profile(&keep, &request);
                 Ok(())
             }
             Job::ReloadLocal(request) => {
@@ -744,8 +744,12 @@ impl Worker {
     }
 
     fn reload(&mut self, keep: &[Option<String>]) {
+        self.reload_profile(keep, &Default::default());
+    }
+
+    fn reload_profile(&mut self, keep: &[Option<String>], request: &reload::Request) {
         if !self.clean
-            && let Err(error) = self.load_configuration(keep)
+            && let Err(error) = self.load_configuration(keep, request)
         {
             self.errors.messages.reload("client", false);
             let detail = format!("Reload failed: {error:#}");
@@ -756,7 +760,17 @@ impl Worker {
             if self.info.generation != 0 {
                 // Preserve the full path in health diagnostics. In the short
                 // notice, show the reason before a narrow window clips it.
-                let notice = if !self.info.graph.distributions.is_empty()
+                if !self.info.graph.reviewed.is_empty() {
+                    // A rejected update can also race another disk change.
+                    // Verify the live leases even if the old lock is back.
+                    self.reject_configuration(None);
+                }
+                let notice = if let Some(recovery) = self.update_recovery() {
+                    if !self.info.diagnostics.contains(&recovery) {
+                        self.info.diagnostics.insert(0, recovery.clone());
+                    }
+                    format!("Reload failed · {recovery} · :Plug health")
+                } else if !self.info.graph.distributions.is_empty()
                     && error.chain().nth(1).is_some()
                 {
                     format!("Reload failed: {} · {error}", error.root_cause())
@@ -798,7 +812,11 @@ impl Worker {
         self.retire_changed(&revoked);
     }
 
-    fn load_configuration(&mut self, keep: &[Option<String>]) -> Result<()> {
+    fn load_configuration(
+        &mut self,
+        keep: &[Option<String>],
+        request: &reload::Request,
+    ) -> Result<()> {
         let input = config::read(&self.roots).map_err(|error| {
             self.reject_configuration(None);
             config::profile_error(error)
@@ -883,7 +901,8 @@ impl Worker {
                 .as_ref()
                 .is_some_and(|p| p.layouts.contains_key(page))
         });
-        let (next, failed) = self
+        let updating = self.changing_distribution(&info.lock);
+        let (mut next, failed) = self
             .instances
             .prepare(&self.roots, &mut info, &leases, &active);
         for (role, label, slot) in [
@@ -898,6 +917,10 @@ impl Worker {
                         plugin,
                         errors: &self.errors,
                     };
+                    if updating {
+                        // Check the fixtures and live dimensions together below.
+                        return Ok(());
+                    }
                     let result = match role {
                         "reader" => callbacks.reader_check(&choice.view),
                         "composer" => callbacks.composer_check(&choice.view),
@@ -907,7 +930,7 @@ impl Worker {
                 })
                 .with_context(|| format!("{label} {}/{}", choice.plugin, choice.view));
             if let Err(error) = check {
-                if self.retain_previous_home(&next) {
+                if updating || self.retain_previous_home(&next) {
                     return Err(error.context(config::InvalidHome(role)));
                 }
                 let message = plain(&format!("{error:#}"));
@@ -923,7 +946,7 @@ impl Worker {
         let mut prepared = match prepared {
             Ok(all) => all,
             Err(error) => {
-                if self.retain_previous_home(&next) {
+                if updating || self.retain_previous_home(&next) {
                     return Err(error.context(home));
                 }
                 let message = plain(&format!("{error:#}"));
@@ -941,13 +964,34 @@ impl Worker {
                 Ok(all) => prepared.extend(all),
                 Err(_) => {
                     let message = "OrbAttached layout unavailable";
-                    if self.retain_previous_home(&next) {
+                    if updating || self.retain_previous_home(&next) {
                         return Err(anyhow::anyhow!(message).context(config::InvalidHome("layout")));
                     }
                     info.attachment_errors.insert(page.clone(), message.into());
                     info.diagnostics.push(message.into());
                 }
             }
+        }
+        if updating {
+            if let Some(owner) = failed
+                .iter()
+                .find(|name| info.graph.distributions.contains_key(*name))
+            {
+                anyhow::bail!("Failed to load {owner}");
+            }
+            next.bindings(&mut info);
+            self.draw_profile(&next, request, &info, &prepared)?;
+            // Draw callbacks can outlive consent. Discard the whole candidate
+            // if the disk revision or any grant changed during staging.
+            ensure!(
+                store::read(&self.roots)? == info.lock,
+                "distribution changed · retry :Plug reload"
+            );
+            ensure!(
+                next.revoke_against(&self.roots, &info, &leases, None)
+                    .is_empty(),
+                "approval changed · review :Plug install"
+            );
         }
         let retired = self.instances.replace(next, failed, &mut info);
         if let Some(links) = &info.connections

@@ -177,7 +177,7 @@ fn guarded_reload_keeps_windows_holding_input() -> Result<()> {
     let (main, _) = mount(&rt, ROUTE, "main")?;
     fs::write(&init, LAYOUT.replace("log", "activity"))?;
     for keep in [vec![Some("log".into())], vec![None]] {
-        rt.submit(Job::ReloadKeeping(keep))?;
+        rt.submit(Job::ReloadKeeping(keep, Default::default()))?;
         let held = registry(&rt);
         assert_eq!(held.layout, old.layout);
         assert_eq!(held.generation, old.generation);
@@ -189,23 +189,29 @@ fn guarded_reload_keeps_windows_holding_input() -> Result<()> {
         ))?;
         assert!(matches!(receive(&rt), Reply::Canvas(ROUTE, _, Ok(_))));
     }
-    rt.submit(Job::ReloadKeeping(vec![Some("main".into())]))?;
+    rt.submit(Job::ReloadKeeping(
+        vec![Some("main".into())],
+        Default::default(),
+    ))?;
     let changed = registry(&rt);
     assert!(changed.generation > old.generation && changed.dashboard_reload_error.is_none());
     // User-created siblings survive a reload without a layout edit.
-    rt.submit(Job::ReloadKeeping(vec![None]))?;
+    rt.submit(Job::ReloadKeeping(vec![None], Default::default()))?;
     let same = registry(&rt);
     assert!(same.generation > changed.generation && same.dashboard_reload_error.is_none());
     fs::write(&init, "")?;
-    rt.submit(Job::ReloadKeeping(vec![Some("main".into())]))?;
+    rt.submit(Job::ReloadKeeping(
+        vec![Some("main".into())],
+        Default::default(),
+    ))?;
     assert_eq!(registry(&rt).generation, same.generation);
-    rt.submit(Job::ReloadKeeping(vec![]))?;
+    rt.submit(Job::ReloadKeeping(vec![], Default::default()))?;
     let native = registry(&rt);
     assert!(native.layout.is_none() && native.generation > same.generation);
     fs::write(init, LAYOUT)?;
-    rt.submit(Job::ReloadKeeping(vec![None, None]))?;
+    rt.submit(Job::ReloadKeeping(vec![None, None], Default::default()))?;
     assert_eq!(registry(&rt).generation, native.generation);
-    rt.submit(Job::ReloadKeeping(vec![None]))?;
+    rt.submit(Job::ReloadKeeping(vec![None], Default::default()))?;
     let installed = registry(&rt);
     assert!(installed.layout.is_some() && installed.generation > native.generation);
     Ok(())
@@ -293,7 +299,7 @@ fn revoking_one_owner_discards_the_whole_layout() -> Result<()> {
     assert!(matches!(receive(&rt), Reply::Canvas(ROUTE, _, Err(_))));
     // The disabled layout is still on screen. Neither a manual split nor
     // a named window may be silently dropped on the next reload.
-    rt.submit(Job::ReloadKeeping(vec![None]))?;
+    rt.submit(Job::ReloadKeeping(vec![None], Default::default()))?;
     assert!(
         registry(&rt)
             .dashboard_reload_error
@@ -301,7 +307,10 @@ fn revoking_one_owner_discards_the_whole_layout() -> Result<()> {
             .contains("draft")
     );
     fs::write(roots.config.join("init.lua"), "")?;
-    rt.submit(Job::ReloadKeeping(vec![Some("main".into())]))?;
+    rt.submit(Job::ReloadKeeping(
+        vec![Some("main".into())],
+        Default::default(),
+    ))?;
     assert!(
         registry(&rt)
             .dashboard_reload_error

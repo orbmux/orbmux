@@ -158,6 +158,7 @@ pub(super) fn parse_lock(bytes: &[u8]) -> Result<Lock> {
 }
 
 pub fn read(roots: &Roots) -> Result<Lock> {
+    recover(roots)?;
     Ok(read_file(&roots.config.join("plug-lock.json"))?.unwrap_or_default())
 }
 
@@ -334,7 +335,9 @@ pub fn materialize(roots: &Roots, entry: &Entry, scratch: &Path) -> Result<PathB
 }
 
 mod publication;
+#[cfg(test)]
 pub(super) use publication::publish_review;
+pub(super) use publication::{publish_checked, recover};
 
 #[cfg(test)]
 pub fn publish(roots: &Roots, previous: &Lock, next: &Lock) -> Result<()> {
@@ -342,6 +345,7 @@ pub fn publish(roots: &Roots, previous: &Lock, next: &Lock) -> Result<()> {
 }
 
 pub fn previous(roots: &Roots) -> Result<Option<Lock>> {
+    recover(roots)?;
     read_file(&roots.state.join("previous.json"))
 }
 

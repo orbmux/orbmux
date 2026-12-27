@@ -15,4 +15,8 @@ Preview what an update changes after local overrides and apply one reviewed sele
 
 Compare the selected graph and personal file hashes before preview, after cancellation, after accepted sync and after an interrupted commit. Reload the other client and verify both use the same reviewed revisions.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../docs/tasks/community-plugins.md)
+The [update tests](../../../../tests/plug_distributions/updates.rs) cover consent, keyboard sync, terminal escaping, shared owners and stale files, locks and grants. [Publication tests](../../../../src/plugins/store/tests.rs) interrupt each write and check later revocations. [Two live clients](../../../../tests/plug_update_runtime.rs) accept and reject the same revision at different widths. The rejected draw preserves the authorized dashboard and draft, identifies the two revisions and suggests rollback. Mounted views use their actual dimensions. A new slot uses an 80 × 24 trial frame until mounted.
+
+The locked suite passed 1,513 tests with two ignored. The final focused run passed 776 tests including the runtime, Plug and distribution suites. Interruption tests simulate process exit between writes and do not simulate hardware failure.
+
+[Milestone design](../../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../../docs/tasks/community-plugins.md)

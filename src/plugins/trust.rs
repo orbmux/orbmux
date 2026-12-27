@@ -39,6 +39,11 @@ pub fn local(roots: &Roots, path: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn read(roots: &Roots) -> Result<BTreeSet<Identity>> {
+    super::store::recover(roots)?;
+    read_file(roots)
+}
+
+pub(super) fn read_file(roots: &Roots) -> Result<BTreeSet<Identity>> {
     match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -58,10 +63,7 @@ pub fn approved(roots: &Roots, identity: &Identity) -> Result<bool> {
 }
 
 // Hold this writer through publication or rollback of the complete review.
-pub(super) fn prepare(
-    roots: &Roots,
-    identities: &[Identity],
-) -> Result<(File, BTreeSet<Identity>)> {
+pub(super) fn writer(roots: &Roots) -> Result<File> {
     fs::create_dir_all(&roots.state)?;
     let writer = OpenOptions::new()
         .write(true)
@@ -71,17 +73,7 @@ pub(super) fn prepare(
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(roots.state.join("approvals.lock"))?;
     writer.lock()?;
-    let mut grants = read(roots)?;
-    for identity in identities {
-        if let Identity::Local(path) = identity {
-            ensure!(
-                local(roots, path)? == *path,
-                "checkout changed since review"
-            );
-        }
-        grants.insert(identity.clone());
-    }
-    Ok((writer, grants))
+    Ok(writer)
 }
 
 #[cfg(test)]

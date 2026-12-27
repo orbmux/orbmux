@@ -735,6 +735,17 @@ struct Work {
     result: mpsc::Receiver<Result<Outcome>>,
 }
 
+impl Work {
+    fn view<'a>(&self, tabs: &'a mut Tabs) -> Option<&'a mut ManagerView> {
+        tabs.all()
+            .flat_map(|panes| &mut panes.items)
+            .map(|p| &mut p.app)
+            .find(|a| a.plug.id == self.pane)
+            .and_then(|app| app.plug.manager.as_mut())
+            .filter(|v| v.request == self.request)
+    }
+}
+
 pub(super) struct Client {
     console: console::Session,
     connections: connections::Tracker,
@@ -957,24 +968,10 @@ impl Client {
                 Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Plug worker stopped")),
             };
             let work = self.work.swap_remove(i);
-            let keep = tabs.draft_windows();
-            let app = tabs
-                .all()
-                .flat_map(|panes| &mut panes.items)
-                .map(|p| &mut p.app)
-                .find(|a| a.plug.id == work.pane);
-            let view = app
-                .and_then(|app| app.plug.manager.as_mut())
-                .filter(|v| v.request == work.request);
             match result {
                 Ok(Outcome::Reload) => {
-                    let job = if keep.is_empty() {
-                        Job::Reload
-                    } else {
-                        Job::ReloadKeeping(keep)
-                    };
-                    if let Err(e) = self.send(job) {
-                        if let Some(view) = view {
+                    if let Err(e) = self.send(reload::profile_job(tabs)) {
+                        if let Some(view) = work.view(tabs) {
                             view.report(vec![e.to_string()]);
                         }
                     } else {
@@ -983,17 +980,17 @@ impl Client {
                     }
                 }
                 Ok(Outcome::Review(plan)) => {
-                    if let Some(view) = view {
+                    if let Some(view) = work.view(tabs) {
                         view.review(plan)
                     }
                 }
                 Ok(Outcome::Explanation(lines)) => {
-                    if let Some(view) = view {
+                    if let Some(view) = work.view(tabs) {
                         view.explanation(lines);
                     }
                 }
                 Ok(Outcome::Health(lines)) => {
-                    if let Some(view) = view {
+                    if let Some(view) = work.view(tabs) {
                         let report = self
                             .runtime
                             .as_ref()
@@ -1003,7 +1000,7 @@ impl Client {
                     }
                 }
                 Err(error) => {
-                    if let Some(view) = view {
+                    if let Some(view) = work.view(tabs) {
                         view.report(vec![format!("{error:#}")])
                     }
                 }

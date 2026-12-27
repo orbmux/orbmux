@@ -164,3 +164,124 @@ fn publishers_cannot_hide_a_conflicting_distribution_pin_in_duplicate_keys() -> 
     assert!(parse_lock(lock.as_bytes()).is_err());
     Ok(())
 }
+
+#[test]
+fn interrupted_publication_preserves_the_previous_generation() -> Result<()> {
+    for step in [1, 2, 3] {
+        let (_home, roots) = profile()?;
+        let (old, next) = (Lock::default(), locked());
+        let grant = super::super::trust::Identity::Local(roots.config.canonicalize()?);
+        fs::create_dir_all(&roots.state)?;
+        let lock = roots.config.join("plug-lock.json");
+        let approvals = roots.state.join("approvals.json");
+        let history = roots.state.join("previous.json");
+        let original = b"{ \"plugins\": {}, \"version\": 1 }";
+        fs::write(&lock, original)?;
+        fs::write(&history, original)?;
+        fs::write(&approvals, b"[ ]")?;
+        publication::interrupt_after(step);
+        assert!(
+            std::panic::catch_unwind(|| {
+                publish_review(&roots, &old, &next, std::slice::from_ref(&grant), None).unwrap()
+            })
+            .is_err()
+        );
+
+        // The first reader after an interrupted write recovers without
+        // requiring a daemon, an upstream fetch or an additional review.
+        let (selection, _leases) = acquire(&roots)?;
+        if step < 3 {
+            assert_eq!(selection, old);
+            assert_eq!(fs::read(&lock)?, original);
+            assert_eq!(fs::read(&history)?, original);
+            assert_eq!(fs::read(&approvals)?, b"[ ]");
+        } else {
+            assert_eq!(selection, next);
+            assert_eq!(previous(&roots)?, Some(old));
+            assert!(super::super::trust::approved(&roots, &grant)?);
+        }
+        assert!(!roots.state.join("review.pending").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_never_undoes_a_later_revocation_or_user_edit() -> Result<()> {
+    use crate::plugins::trust::{self, Identity};
+    let (_home, roots) = profile()?;
+    let old = Identity::Local(roots.config.canonicalize()?);
+    trust::record(&roots, std::slice::from_ref(&old))?;
+    let expected = trust::read(&roots)?;
+    let new = Identity::Git {
+        source: entry().source,
+        commit: entry().commit,
+    };
+    publication::interrupt_after(2);
+    assert!(
+        std::panic::catch_unwind(|| {
+            publish_checked(
+                &roots,
+                &Lock::default(),
+                &locked(),
+                &[new],
+                None,
+                Some(&expected),
+            )
+            .unwrap()
+        })
+        .is_err()
+    );
+    // Modify the same inode, not just a replacement by rename.
+    fs::write(roots.state.join("approvals.json"), "[]")?;
+    fs::write(
+        roots.config.join("plug-lock.json"),
+        serde_json::to_vec(&locked())?,
+    )?;
+    assert!(!trust::approved(&roots, &old)?);
+    assert_eq!(read(&roots)?, locked());
+    assert!(!roots.state.join("previous.json").exists());
+    assert!(
+        publish_checked(
+            &roots,
+            &locked(),
+            &Lock::default(),
+            &[],
+            None,
+            Some(&expected)
+        )
+        .is_err()
+    );
+    assert_eq!(read(&roots)?, locked());
+    Ok(())
+}
+
+#[test]
+fn interrupted_bootstrap_can_be_retried_without_replacing_personal_lua() -> Result<()> {
+    for step in [3, 4] {
+        let (_home, roots) = profile()?;
+        let grant = crate::plugins::trust::Identity::Local(roots.config.canonicalize()?);
+        let init = roots.config.join("init.lua");
+        let run = || {
+            publish_review(
+                &roots,
+                &Lock::default(),
+                &locked(),
+                std::slice::from_ref(&grant),
+                Some("reviewed"),
+            )
+        };
+        publication::interrupt_after(step);
+        assert!(std::panic::catch_unwind(|| run().unwrap()).is_err());
+        if step == 3 {
+            assert_eq!(read(&roots)?, Lock::default());
+            assert!(!roots.config.join("plug-lock.json").exists());
+            assert!(!roots.state.join("approvals.json").exists());
+            run()?;
+        }
+        assert_eq!(read(&roots)?, locked());
+        assert_eq!(fs::read_to_string(&init)?, "reviewed");
+        assert!(crate::plugins::trust::approved(&roots, &grant)?);
+        assert!(!roots.state.join("review.pending").exists());
+    }
+    Ok(())
+}

@@ -171,6 +171,14 @@ Plug records exact revisions in version 2 of `plug-lock.json`. The `distribution
 
 Startup and reload verify local snapshots offline. If verification fails, run `orbmux plug health` to identify the source. Reinstall missing snapshots or review missing approvals with `orbmux plug install`. For damaged files, restore a known good copy before restarting. Use `orbmux --clean` to [recover](#manage-versions-and-recover) with user Lua disabled.
 
+### Review distribution updates
+
+Run `:Plug check` or press `C` in `:Plug`. Check fetches tracking revisions without changing your lock, approvals or open views. It asks before contacting a newly introduced repository. Compare added and removed plugins, dependencies, interface roles and settings after your personal overrides. Press `d` for the upstream diff. In a shell use `orbmux plug check --diff`. Diffs can include literal values from the repositories.
+
+Use `:Plug update` (`U`) for installed entries. If a replacement needs new repositories, installations or removals, review the whole change with `:Plug sync` (`S`). A plugin still required by another distribution, a dependency or personal Lua survives. Press `n` to cancel or `y` to accept the reviewed selection. Rerun the review if your files, lock or approvals changed in the meantime.
+
+Other clients keep their snapshots until reload. After a shell update, run `:Plug reload` in each client when ready. If a replacement cannot draw, eligible views and drafts stay open. Compare active and disk revisions with [`:Plug explain NAME`](#explain-plugin-settings), then fix the configuration and reload or review `:Plug rollback`. An interrupted write is recovered on the next read.
+
 ### Combine interfaces from distributions
 
 Suppose Alice supplies a dashboard, reader and composer. Bob supplies a two-window layout. To keep Bob’s layout and Alice’s composer but use the built-in reader, put these choices in your own `init.lua`. The repositories and plugin name are examples.

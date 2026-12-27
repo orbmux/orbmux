@@ -1,9 +1,47 @@
 //! A queued job may outlive local consent, even without a configuration
 //! reload. Check the publishers of the running generation, never a candidate.
-use super::{BTreeSet, Identity, Worker, trust};
+use super::{BTreeSet, Identity, Worker, store, trust};
 use anyhow::{Result, ensure};
 
 impl Worker {
+    pub(super) fn changing_distribution(&self, disk: &store::Lock) -> bool {
+        self.info.generation > 0
+            && self.info.lock != *disk
+            && (!self.info.lock.distributions.is_empty() || !disk.distributions.is_empty())
+    }
+
+    // A shell update belongs to every client. Report the two sides of the
+    // first changed pin without changing the lock on behalf of this client.
+    pub(super) fn update_recovery(&self) -> Option<String> {
+        let disk = store::read(&self.roots).ok()?;
+        if !self.changing_distribution(&disk) {
+            return None;
+        }
+        let live = &self.info.lock;
+        for (old, new) in [
+            (&live.distributions, &disk.distributions),
+            (&live.plugins, &disk.plugins),
+        ] {
+            for name in old.keys().chain(new.keys()) {
+                let active = old.get(name);
+                let selected = new.get(name);
+                if active != selected {
+                    let short = |entry: Option<&store::Entry>| {
+                        entry
+                            .map(|e| e.commit[..8].to_owned())
+                            .unwrap_or_else(|| "none".into())
+                    };
+                    return Some(format!(
+                        "Active {} · disk {} · :Plug rollback",
+                        short(active),
+                        short(selected)
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     fn approved_callback(&self, name: &str, approvals: &BTreeSet<Identity>) -> bool {
         self.instances
             .entries
