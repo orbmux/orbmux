@@ -45,6 +45,16 @@ enum Definitions {
 }
 
 #[derive(clap::Subcommand)]
+enum DistributionExample {
+    /// Print the author's init.lua, which imports lua/plugins/.
+    Init,
+    /// Print the standalone lua/plugins/kanban.lua declaration.
+    Board,
+    /// Print a shell script for trying both installation paths with local Git repositories.
+    Demo,
+}
+
+#[derive(clap::Subcommand)]
 enum Command {
     /// Review a Git configuration and create init.lua in a fresh profile.
     #[command(
@@ -61,6 +71,11 @@ enum Command {
     StorageId { name: String },
     /// Print the offline walkthrough for building and sharing a Lua plugin.
     Guide,
+    /// Print the offline guide to sharing a whole configuration or one declaration.
+    DistributionGuide,
+    /// Print an example file to stdout. See orbmux plug distribution-guide.
+    #[command(subcommand)]
+    DistributionExample(DistributionExample),
     /// Create a runnable local plugin, for example orbmux plug new my-board.
     #[command(
         after_help = "Use a new directory under an existing parent. For example, orbmux plug new my-board creates :MyBoard. Open the generated README.md for the test and playground commands."
@@ -131,6 +146,23 @@ fn execute(args: PlugArgs) -> Result<()> {
         io::stdout()
             .lock()
             .write_all(include_bytes!("../../docs/plugin-authoring.md"))?;
+        return Ok(());
+    }
+    if let Some(Command::DistributionGuide) = args.command {
+        io::stdout()
+            .lock()
+            .write_all(include_bytes!("../../docs/distribution-sharing.md"))?;
+        return Ok(());
+    }
+    if let Some(Command::DistributionExample(example)) = args.command {
+        let contents = match example {
+            DistributionExample::Init => include_str!("../../examples/distribution/init.lua"),
+            DistributionExample::Board => {
+                include_str!("../../examples/distribution/lua/plugins/kanban.lua")
+            }
+            DistributionExample::Demo => include_str!("../../examples/distribution-demo.sh"),
+        };
+        io::stdout().lock().write_all(contents.as_bytes())?;
         return Ok(());
     }
     if let Some(Command::Types(api)) = args.command {

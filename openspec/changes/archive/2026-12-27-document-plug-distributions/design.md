@@ -14,4 +14,8 @@ Publish a shareable configuration using ordinary files and the installed help. O
 
 Start in an empty directory with the binary and a temporary home. Retrieve the guide and types, then follow each path using only the supplied fixtures. Compare every public field and command with the installed help.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../docs/tasks/community-plugins.md)
+The [offline walkthrough](../../../../docs/distribution-sharing.md) and [ordinary example repository](../../../../examples/distribution/init.lua) ship in the binary. The [guide tests](../../../../tests/plug_distributions/guide.rs) export both paths from a temporary working directory, verify LuaLS fields, open the command and prefix mapping and trace a personal conflict repair. The [demo test](../../../../tests/plug_distributions/demo.rs) installs both configurations through a local Git shim. A binary copied to a fresh bin directory produced a two-file Git commit without a checkout. The board and configuration parse with luac. No Lua language server was installed for a live editor check.
+
+The locked suite passed 1,542 tests with two ignored. All 114 targeted checks passed after keeping the resolution fields visible in the first screen of offline help. The additional sharing help and completion checks passed in a 46-test rerun.
+
+[Milestone design](../../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../../docs/tasks/community-plugins.md)

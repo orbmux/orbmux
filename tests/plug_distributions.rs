@@ -842,3 +842,9 @@ mod tracking;
 
 #[path = "plug_distributions/recovery.rs"]
 mod recovery;
+
+#[path = "plug_distributions/guide.rs"]
+mod guide;
+
+#[path = "plug_distributions/demo.rs"]
+mod demo;

@@ -6,6 +6,8 @@ Plug runs Lua 5.1 extensions in the Orbmux client. You can try a command in your
 
 ## Find help offline
 
+To share a setup, [try the board and distribution walkthrough](distribution-sharing.md) or run `orbmux plug distribution-guide`. The demo uses local Git repositories and a temporary profile.
+
 In the dashboard or a reader in navigation mode, run `:help` and type a few words. Search ignores case. Use ↑/↓ or Ctrl-P/Ctrl-N to select a topic and Enter to read it. Ctrl-U clears the search. Tab completes a unique topic on the command line, so `:help orb.ui.sta` followed by Tab gives `:help orb.ui.statusline`.
 
 | Try | What you’ll find |
@@ -14,6 +16,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | `:help portable` | [Install from one copied Lua file](#install-from-one-copied-lua-file) |
 | `:help explain` | [Trace a setting to its file and compare the client with disk](#explain-plugin-settings) |
 | `:help distributions` | [Install a Git configuration and keep personal overrides](#install-a-git-configuration) |
+| `:help sharing` | [Export an example repository or a single board declaration](distribution-sharing.md) |
 | `:help distribution-recovery` | [Restore a profile on another machine or roll back an update](#recover-a-complete-selection) |
 | `:help resolution` | [Resolve plugin source and version conflicts](#resolve-plugin-source-and-version-conflicts) |
 | `:help neovim` | [LuaLS completion](#completion-in-neovim) and the bundled type definitions |

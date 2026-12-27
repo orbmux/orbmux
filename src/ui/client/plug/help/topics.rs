@@ -77,6 +77,8 @@ Keep runnable personal scripts in plugin/. See also  getting-started, distributi
 
 orbmux plug install-distribution alice/orbmux
 
+For an offline walkthrough with local Git repositories, run orbmux plug distribution-guide. See :help sharing to copy just the board.
+
 After review, Plug creates init.lua and a personal lua/plugins/ directory. With an existing profile, add { distribution = "alice/orbmux" } to your setup list and run :Plug install. Keep { import = "plugins" } to read your own declarations.
 
 Fetch [y/N] asks permission to contact a new repository. Check the commits, scripts, selected windows and routing permissions. Press d for the diff, y to approve or n to cancel.
@@ -91,6 +93,19 @@ Each plugin/NAME.lua runs separately with modules from its own lua/ directory. U
 
 See also  distribution-updates, portable, resolution, checkhealth, neovim"#,
         example: example!("docs/lua/plug.lua"),
+    },
+    Topic {
+        name: "sharing",
+        aliases: &["distribution-guide", "distribution-example", "plug distribution-guide"],
+        summary: "Share a configuration or install only its board",
+        body: r#"Press e for a complete board declaration. Replace the two fictional sources with trusted repositories. Copy the file to lua/plugins/kanban.lua. With an existing init.lua, include { import = "plugins" } in your setup list.
+
+Run :Plug install and review the library and board. Use :Kanban or <prefix>K. Your copy remains yours if the distribution disappears.
+
+For the full configuration, run orbmux plug distribution-guide in a shell. Export the example files with orbmux plug distribution-example init and orbmux plug distribution-example board. The demo subcommand prints an offline trial script for inspection.
+
+See also  portable, distributions, resolution, explain, follow, distribution-recovery"#,
+        example: example!("examples/distribution/lua/plugins/kanban.lua"),
     },
     Topic {
         name: "distribution-updates",

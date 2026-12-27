@@ -1,8 +1,8 @@
 # Community plugins and distributions
 
-**ORB-81 through ORB-89 are complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The resolver [merges settings](../plugins.md#how-plug-combines-settings) and [checks source, version and API conflicts](../plugins.md#resolve-plugin-source-and-version-conflicts). You can [install a Git configuration](../plugins.md#install-a-git-configuration), [combine interfaces](../plugins.md#combine-interfaces-from-distributions) and keep overrides in your own Lua files. Use `:Plug explain NAME` to [trace each setting and compare revisions](../plugins.md#explain-plugin-settings). The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
+**ORB-81 through ORB-90 are complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The resolver [merges settings](../plugins.md#how-plug-combines-settings) and [checks source, version and API conflicts](../plugins.md#resolve-plugin-source-and-version-conflicts). You can [install a Git configuration](../plugins.md#install-a-git-configuration), [combine interfaces](../plugins.md#combine-interfaces-from-distributions) and keep overrides in your own Lua files. Use `:Plug explain NAME` to [trace each setting and compare revisions](../plugins.md#explain-plugin-settings). The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
 
-ORB-90 through ORB-91 are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
+ORB-91 is proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
 
 [ORB-74 and ORB-79](plugin-development.md) provide the authoring and storage foundations. The ORB-80 independent trial remains open and can proceed separately. The [programmable Orbmux roadmap](programmable-orbmux.md#roadmap) tracks both milestones.
 
@@ -36,7 +36,7 @@ ORB-84 applies the same merge and selection rules to reviewed Git configurations
 
 | Task | Acceptance scenarios | Start after | Max effort |
 | --- | --- | --- | --- |
-| [ORB-90 · Guide authors and recipients through sharing](../../openspec/changes/document-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/document-plug-distributions/tasks.md) | [Publish a shareable configuration using ordinary files and the installed help.](../../openspec/changes/document-plug-distributions/specs/plugin-authoring/spec.md) | ORB-89 | **No** (`default`) |
+| [ORB-90 · Guide authors and recipients through sharing · Complete](../../openspec/changes/archive/2026-12-27-document-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-document-plug-distributions/tasks.md) | [Publish a shareable configuration using ordinary files and the installed help.](../../openspec/changes/archive/2026-12-27-document-plug-distributions/specs/plugin-authoring/spec.md) | ORB-89 | **No** (`default`) |
 | [ORB-91 · Verify portability across profiles](../../openspec/changes/verify-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/verify-plug-distributions/tasks.md) | [Repeat the copy, compose, update and recovery workflow in private tmux sessions.](../../openspec/changes/verify-plug-distributions/specs/distribution-workflow/spec.md) | ORB-90 | **No** (`default`) |
 
 ## Verification
@@ -54,7 +54,8 @@ cargo test --locked --test plug_explain
 cargo test --locked --test plug_update_runtime
 cargo test --locked --test plug_distributions tracking::
 cargo test --locked --test plug_distributions recovery::
-openspec status --change document-plug-distributions
+cargo test --locked --test plug_distributions guide::
+openspec status --change verify-plug-distributions
 openspec validate --all --strict --no-interactive
 ```
 
