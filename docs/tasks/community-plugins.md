@@ -1,0 +1,51 @@
+# Community plugins and distributions
+
+**Start with ORB-81.** A user should be able to copy one Lua declaration, review its dependencies in Plug and open the board. The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
+
+All eleven changes are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
+
+[ORB-74 and ORB-79](plugin-development.md) provide the authoring and storage foundations. The ORB-80 independent trial remains open and can proceed separately. The [programmable Orbmux roadmap](programmable-orbmux.md#roadmap) tracks both milestones.
+
+## Portable declarations and composition
+
+| Task | Acceptance scenarios | Start after | Max effort |
+| --- | --- | --- | --- |
+| [ORB-81 · Load a copied plugin declaration](../../openspec/changes/load-portable-plugin-configs/proposal.md) · [Tasks](../../openspec/changes/load-portable-plugin-configs/tasks.md) | [Open Kanban from one copied Lua file in a fresh profile.](../../openspec/changes/load-portable-plugin-configs/specs/portable-plugin-config/spec.md) | ORB-74 and ORB-79 | **No** (`default`) |
+| [ORB-82 · Merge settings across configurations](../../openspec/changes/compose-plugin-settings/proposal.md) · [Tasks](../../openspec/changes/compose-plugin-settings/tasks.md) | [Keep two distributions' compatible settings and give personal Lua final precedence.](../../openspec/changes/compose-plugin-settings/specs/plugin-settings-composition/spec.md) | ORB-81 | **Yes** (`ultra`) |
+| [ORB-83 · Resolve source and version conflicts explicitly](../../openspec/changes/resolve-plugin-versions/proposal.md) · [Tasks](../../openspec/changes/resolve-plugin-versions/tasks.md) | [Select a repository or version deliberately and catch incompatible API requirements.](../../openspec/changes/resolve-plugin-versions/specs/plugin-source-selection/spec.md) | ORB-82 | **Yes** (`ultra`) |
+
+ORB-82 and ORB-83 use isolated configuration roots in tests so merge and selection rules can be verified before adding remote sources.
+
+## Installation and inspection
+
+| Task | Acceptance scenarios | Start after | Max effort |
+| --- | --- | --- | --- |
+| [ORB-84 · Install ordinary configuration repositories](../../openspec/changes/install-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/install-plug-distributions/tasks.md) | [Review and install a Git configuration without overwriting personal files.](../../openspec/changes/install-plug-distributions/specs/distribution-installation/spec.md) | ORB-83 | **Yes** (`ultra`) |
+| [ORB-85 · Compose full terminal interfaces](../../openspec/changes/compose-distribution-interfaces/proposal.md) · [Tasks](../../openspec/changes/compose-distribution-interfaces/tasks.md) | [Open the chosen dashboard, reader and composer while keeping scripts isolated.](../../openspec/changes/compose-distribution-interfaces/specs/distribution-interfaces/spec.md) | ORB-84 | **Yes** (`ultra`) |
+| [ORB-86 · Explain the effective configuration](../../openspec/changes/explain-plug-configuration/proposal.md) · [Tasks](../../openspec/changes/explain-plug-configuration/tasks.md) | [Trace a setting or conflict to the file that supplied it without loading the plugin.](../../openspec/changes/explain-plug-configuration/specs/plug-configuration-inspection/spec.md) | ORB-85 | **No** (`default`) |
+
+## Updates and recovery
+
+| Task | Acceptance scenarios | Start after | Max effort |
+| --- | --- | --- | --- |
+| [ORB-87 · Review upstream distribution changes](../../openspec/changes/review-distribution-updates/proposal.md) · [Tasks](../../openspec/changes/review-distribution-updates/tasks.md) | [Preview what an update changes after local overrides and apply one reviewed selection.](../../openspec/changes/review-distribution-updates/specs/distribution-updates/spec.md) | ORB-86 | **Yes** (`ultra`) |
+| [ORB-88 · Update a plugin independently](../../openspec/changes/update-distributed-plugins/proposal.md) · [Tasks](../../openspec/changes/update-distributed-plugins/tasks.md) | [Update Kanban on its own and deliberately return to the distribution recommendation.](../../openspec/changes/update-distributed-plugins/specs/independent-plugin-updates/spec.md) | ORB-87 | **Yes** (`ultra`) |
+| [ORB-89 · Restore and roll back complete selections](../../openspec/changes/restore-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/restore-plug-distributions/tasks.md) | [Reproduce exact commits in a second profile and recover a previous selection locally.](../../openspec/changes/restore-plug-distributions/specs/distribution-recovery/spec.md) | ORB-88 | **Yes** (`ultra`) |
+
+## Sharing and acceptance
+
+| Task | Acceptance scenarios | Start after | Max effort |
+| --- | --- | --- | --- |
+| [ORB-90 · Guide authors and recipients through sharing](../../openspec/changes/document-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/document-plug-distributions/tasks.md) | [Publish a shareable configuration using ordinary files and the installed help.](../../openspec/changes/document-plug-distributions/specs/plugin-authoring/spec.md) | ORB-89 | **No** (`default`) |
+| [ORB-91 · Verify portability across profiles](../../openspec/changes/verify-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/verify-plug-distributions/tasks.md) | [Repeat the copy, compose, update and recovery workflow in private tmux sessions.](../../openspec/changes/verify-plug-distributions/specs/distribution-workflow/spec.md) | ORB-90 | **No** (`default`) |
+
+## Verification
+
+OpenSpec status tracks planning artifacts. Checklists track implementation and acceptance. Run these from the repository root.
+
+```sh
+openspec status --change load-portable-plugin-configs
+openspec validate --all --strict --no-interactive
+```
+
+The final workflow uses private Git and tmux fixtures. Preserve personal Lua, approval boundaries, unsent drafts, exact pane return and the existing Ctrl+G editor behavior. Keep the results separate from the independent author trial.
