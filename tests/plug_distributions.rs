@@ -839,3 +839,6 @@ mod updates;
 
 #[path = "plug_distributions/tracking.rs"]
 mod tracking;
+
+#[path = "plug_distributions/recovery.rs"]
+mod recovery;

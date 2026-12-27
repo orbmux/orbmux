@@ -81,7 +81,7 @@ After review, Plug creates init.lua and a personal lua/plugins/ directory. With 
 
 Fetch [y/N] asks permission to contact a new repository. Check the commits, scripts, selected windows and routing permissions. Press d for the diff, y to approve or n to cancel.
 
-plug-lock.json pins each revision. Approvals stay local. Startup checks snapshots offline. For recovery, try orbmux --clean, orbmux plug health and orbmux plug install.
+plug-lock.json pins each revision. Approvals stay local. Startup checks snapshots offline. Run orbmux plug health to identify missing snapshots. See :help distribution-recovery to reproduce exact commits.
 
 Plug reads nested distributions first, siblings in order and personal settings last. The last plug.dashboard or plug.layout selects the home. Reader, composer, tabs, attachment and connections each use the last complete declaration. Placements merge by target and styles by field.
 
@@ -104,7 +104,7 @@ See also  distribution-updates, portable, resolution, checkhealth, neovim"#,
 
 After a shell update, run :Plug reload in each client when ready. If an interface fails, compare revisions with :Plug explain NAME. Fix the profile and reload, or review :Plug rollback.
 
-See also  distributions, follow, explain, reload"#,
+See also  distributions, follow, distribution-recovery, explain, reload"#,
         example: example!("docs/lua/plug.lua"),
     },
     Topic {
@@ -121,6 +121,25 @@ Pins, tags and fixed commits take precedence. Edit the declaration to track a br
 
 See also  distribution-updates, explain, portable"#,
         example: example!("examples/portable/lua/plugins/kanban.lua"),
+    },
+    Topic {
+        name: "distribution-recovery",
+        aliases: &["distribution recovery", "Plug restore", "Plug rollback", "Plug clean", "restore", "rollback", "clean", "plug-lock.json"],
+        summary: "Restore the current lock, review the previous lock or clean unused snapshots",
+        body: r#":Plug restore (R) reproduces the exact commits and tracking choices in plug-lock.json. On another machine, copy your personal Lua files and matching lock, then run orbmux plug restore. Plug verifies distributions before plugins. Missing commits are fetched by ID.
+
+:Plug rollback (b) reviews the previous local lock against your current declarations. Use :Plug log (L) to inspect recent changes. In a shell run orbmux plug rollback.
+
+:Plug restore kanban and :Plug rollback kanban cover the board and its dependencies. Use the full command without a name if the distribution revisions differ or need local approval.
+
+Review sources, commits and tracking choices. Press d for the diff, n to cancel or y to confirm. Each machine needs its own approvals. Revoked entries need fresh approval. Recovery leaves personal Lua, unsent drafts and stored preferences intact.
+
+For conflicting declarations, compare the reported source and requested ref with the target lock. Fix the mismatch and review again. If a commit is unavailable or a snapshot has changed, recover the exact object or a verified copy. Plug never substitutes a branch tip. After a shell operation, run :Plug reload in each client when ready.
+
+:Plug clean (X) reviews stale entries and unused managed snapshots. It keeps local directories and snapshots needed by the current lock, previous lock or open clients. Review again after the last client reloads or exits. The startup option orbmux --clean skips user Lua.
+
+See also  distributions, follow, explain, checkhealth, reload"#,
+        example: example!("docs/lua/plug.lua"),
     },
     Topic {
         name: "explain",
@@ -175,7 +194,7 @@ Local approval required? Run :Plug install and review the exact directory. In a 
 
 In the playground only the selected local project and explicit dependencies participate. Use orbmux plug health in a shell for profile paths and declarations.
 
-See also  authoring, resolution, reload, dev, neovim",
+See also  authoring, resolution, distribution-recovery, reload, dev, neovim",
         example: WAITING,
     },
     Topic {

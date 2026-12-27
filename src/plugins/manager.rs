@@ -1,6 +1,7 @@
 //! Shared disk operations. Preview reads declarations and Git data, never plugin code.
 mod effective;
 pub mod explain;
+mod recovery;
 mod tracking;
 use super::{
     config::{self, Declarations},
@@ -143,35 +144,27 @@ impl Plan {
             }
             Action::Update if tracking => None,
             Action::Update => matching,
-            Action::Restore => {
-                ensure!(old.is_some(), "missing lock entry for {name}");
-                Some(matching.context("source or requested ref mismatch")?)
-            }
-            Action::Rollback => {
-                let previous = self
-                    .rollback
-                    .as_ref()
-                    .and_then(|lock| lock.plugins.get(name));
-                let Some(entry) = previous else {
-                    self.lines.push(format!("{name}  No prior revision"));
-                    return Ok(());
-                };
-                ensure!(
-                    entry.source == source && entry.requested == node.requested,
-                    "previous source or requested ref mismatch"
-                );
-                Some(entry)
-            }
+            Action::Restore | Action::Rollback => Some(
+                self.next
+                    .plugins
+                    .get(name)
+                    .context("missing reviewed revision")?,
+            ),
             _ => unreachable!(),
         };
-        let cached = target.and_then(|entry| {
+        let cached = if let Some(entry) = target {
             let path = if Some(entry) == old {
                 installed.cloned()
             } else {
                 store::snapshot(roots, entry).ok()
             };
+            if self.recovering() && path.is_none() {
+                store::ensure_absent(roots, entry)?;
+            }
             path.map(|path| (entry.commit.clone(), path))
-        });
+        } else {
+            None
+        };
         let (commit, path) = if let Some(cached) = cached {
             cached
         } else {
@@ -183,7 +176,9 @@ impl Plan {
             let requested = target
                 .map(|entry| format!("commit:{}", entry.commit))
                 .unwrap_or_else(|| node.requested.clone());
-            let commit = git::stage(source, &requested, scratch.path())?;
+            let resolved = git::stage(source, &requested, scratch.path())?;
+            // Git reports lower-case IDs even if a portable lock used capitals.
+            let commit = target.map_or(resolved, |entry| entry.commit.clone());
             if matching.is_some_and(|entry| entry.commit == commit)
                 && let Some(path) = installed
             {
@@ -196,7 +191,12 @@ impl Plan {
         };
 
         self.discovery.review_plugin(name, &path)?;
-        if self.next.independent.contains(name) && !independent {
+        if self.recovering() {
+            ensure!(
+                target.is_some_and(|entry| entry.commit == commit),
+                "unexpected recovered revision"
+            );
+        } else if self.next.independent.contains(name) && !independent {
             self.lines.push(format!(
                 "{name} · source replacement ends independent tracking"
             ));
@@ -222,8 +222,13 @@ impl Plan {
         let approved = trust::approved(roots, &identity)?;
         if let Some(scratch) = self.staged.get(name) {
             self.diff.push(format!("{name}  {commit}"));
-            self.diff
-                .extend(git::diff(scratch.path(), previous.as_deref(), &path)?);
+            self.diff.extend(git::diff(
+                scratch.path(),
+                previous
+                    .as_deref()
+                    .filter(|_| approved || !self.recovering()),
+                &path,
+            )?);
         } else if !approved || previous.as_ref() != Some(&path) {
             // An unapproved cached revision still needs a full code review,
             // even if the portable lock already points at that same tree.
@@ -480,14 +485,24 @@ fn start(
     } else {
         config::personal(roots)?
     };
-    let (old, leases) = store::acquire(roots)?;
+    let (old, rollback, leases) = if action == Action::Rollback {
+        let (old, previous, leases) = store::acquire_recovery(roots)?;
+        ensure!(
+            name.is_none() || previous.distributions == old.distributions,
+            "distribution revisions differ · review the complete selection with :Plug rollback"
+        );
+        (old, Some(previous), leases)
+    } else {
+        let (old, leases) = store::acquire(roots)?;
+        (old, None, leases)
+    };
     let refresh = name.is_none()
         && matches!(action, Action::Check | Action::Update | Action::Sync)
         && (!input.distributions.is_empty() || !old.distributions.is_empty());
     let mode = match action {
         _ if refresh => Mode::Refresh,
         Action::Install | Action::Check | Action::Sync => Mode::Install,
-        Action::Restore => Mode::Restore,
+        Action::Restore | Action::Rollback => Mode::Restore,
         _ => Mode::Offline,
     };
     let approvals = (!matches!(action, Action::Health | Action::Log | Action::Reload)
@@ -528,11 +543,7 @@ fn start(
         diff: vec![],
         input,
         next: old.clone(),
-        rollback: if action == Action::Rollback {
-            Some(store::previous(roots)?.context("no recoverable previous lock")?)
-        } else {
-            None
-        },
+        rollback,
         old,
         staged: BTreeMap::new(),
         paths: BTreeMap::new(),
@@ -575,8 +586,12 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
     let name = target.as_deref();
     if plan.cursor.is_none() {
         let mut input = plan.input.clone();
-        if !input.distributions.is_empty() || plan.baseline.is_some() {
-            if let Err(error) = plan.discovery.expand(roots, &plan.old, &mut input) {
+        if !input.distributions.is_empty() || plan.baseline.is_some() || plan.recovering() {
+            if let Err(error) = plan.discovery.expand(
+                roots,
+                plan.rollback.as_ref().unwrap_or(&plan.old),
+                &mut input,
+            ) {
                 // A failed reload must still let the worker retire revoked identities.
                 if action == Action::Reload {
                     plan.lines.push(format!("{error:#}"));
@@ -599,7 +614,11 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
             if plan.baseline.is_some()
                 || matches!(
                     action,
-                    Action::Install | Action::Restore | Action::Check | Action::Sync
+                    Action::Install
+                        | Action::Restore
+                        | Action::Rollback
+                        | Action::Check
+                        | Action::Sync
                 )
             {
                 plan.discovery.review(
@@ -612,7 +631,12 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
                 super::distribution::review_interfaces(&input, &mut plan.lines);
                 ensure!(
                     name.is_none() || !plan.needs_confirmation(),
-                    "review the complete distribution first with :Plug install"
+                    "review the complete distribution first with :Plug {}",
+                    match action {
+                        Action::Rollback => "rollback",
+                        Action::Restore => "restore",
+                        _ => "install",
+                    }
                 );
             }
         }
@@ -666,6 +690,9 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
     if plan.requires_sync {
         sanitize(&mut plan);
         return Ok(plan);
+    }
+    if plan.cursor.is_none() && plan.recovering() {
+        plan.prepare_recovery(&names)?;
     }
     if plan.cursor.is_none() && !plan.prepare_tracking(roots, &names)? {
         sanitize(&mut plan);
@@ -873,7 +900,11 @@ fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
         // Rebuild using only the reviewed inputs. All reachable repositories
         // are already present and verified, so moving tips cannot enter here.
         let mut input = plan.input.clone();
-        plan.discovery.expand(roots, &plan.old, &mut input)?;
+        plan.discovery.expand(
+            roots,
+            plan.rollback.as_ref().unwrap_or(&plan.old),
+            &mut input,
+        )?;
         let graph = graph::resolve(&input);
         ensure!(
             graph.selection_error().is_none()
@@ -915,11 +946,28 @@ fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
         &plan.grants,
         plan.bootstrap.as_ref().map(|first| first.init.as_str()),
         plan.approvals.as_ref(),
+        plan.rollback.as_ref(),
     );
     if let Some(first) = &plan.bootstrap {
         result.with_context(|| first.hint())?;
     } else {
         result?;
+    }
+    for (source, entry) in &plan.next.distributions {
+        if plan.old.distributions.get(source) != Some(entry) {
+            store::log(
+                roots,
+                &format!("{:?} distribution {source} {}", plan.action, entry.commit),
+            );
+        }
+    }
+    for source in plan.old.distributions.keys() {
+        if !plan.next.distributions.contains_key(source) {
+            store::log(
+                roots,
+                &format!("{:?} distribution {source} removed", plan.action),
+            );
+        }
     }
     for (name, entry) in &plan.next.plugins {
         let old = plan.old.plugins.get(name);

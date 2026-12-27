@@ -137,7 +137,7 @@ pub(in crate::plugins) fn publish_review(
     grants: &[Identity],
     bootstrap: Option<&str>,
 ) -> Result<()> {
-    publish_checked(roots, previous, next, grants, bootstrap, None)
+    publish_checked(roots, previous, next, grants, bootstrap, None, None)
 }
 
 // The caller holds store::writer from revalidation through this publication.
@@ -148,17 +148,33 @@ pub(in crate::plugins) fn publish_checked(
     grants: &[Identity],
     bootstrap: Option<&str>,
     expected: Option<&BTreeSet<Identity>>,
+    expected_history: Option<&Lock>,
 ) -> Result<()> {
     ensure!(read(roots)? == *previous, "stale plan: lock changed");
     super::validate_lock(next)?;
     let _state_writer = trust::writer(roots)?;
     let mut changes = vec![];
-    if previous != next {
-        changes.push(Change::replace(
-            roots.state.join("previous.json"),
-            previous,
-        )?);
+    let history_path = roots.state.join("previous.json");
+    let history = (previous != next)
+        .then(|| Change::replace(history_path.clone(), previous))
+        .transpose()?;
+    if let Some(expected) = expected_history {
+        // Check the exact file staged for replacement. A grant-only
+        // rollback must also verify the selection the user reviewed.
+        let prior = match &history {
+            Some(change) => change
+                .backup
+                .as_deref()
+                .map(super::parse_lock)
+                .transpose()?,
+            None => super::read_file(&history_path)?,
+        };
+        ensure!(
+            prior.as_ref() == Some(expected),
+            "stale plan: previous lock changed"
+        );
     }
+    changes.extend(history);
     let existing = trust::read_file(roots)?;
     if let Some(expected) = expected {
         ensure!(*expected == existing, "stale plan: approvals changed");

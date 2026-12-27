@@ -63,6 +63,107 @@ fn locked() -> Lock {
 }
 
 #[test]
+fn portable_lock_names_match_declaration_names() -> Result<()> {
+    let mut lock = locked();
+    lock.plugins.insert(".board.lua".into(), entry());
+    assert_eq!(parse_lock(&serde_json::to_vec(&lock)?)?, lock);
+    for name in [
+        "../board",
+        "other/board",
+        "two words",
+        "a..b",
+        &"x".repeat(129),
+    ] {
+        let mut bad = lock.clone();
+        bad.plugins.insert(name.into(), entry());
+        assert!(parse_lock(&serde_json::to_vec(&bad)?).is_err(), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rollback_review_pins_plugins_and_distributions_from_both_locks() -> Result<()> {
+    let (_home, roots) = profile()?;
+    let selection = |distribution: &str, plugin: &str| {
+        let mut lock = locked();
+        lock.distributions.get_mut(&entry().source).unwrap().commit = distribution.repeat(40);
+        lock.plugins.insert(
+            "board".into(),
+            Entry {
+                commit: plugin.repeat(40),
+                ..entry()
+            },
+        );
+        lock
+    };
+    let mut prior = selection("a", "b");
+    prior.set_independent("board", true);
+    let active = selection("c", "d");
+    for pin in prior.snapshots().chain(active.snapshots()) {
+        let dir = directory(&roots, pin);
+        let tree = dir.join("tree");
+        fs::create_dir_all(&tree)?;
+        let receipt = Receipt {
+            source: pin.source.clone(),
+            commit: pin.commit.clone(),
+            hash: tree_digest(&tree)?,
+        };
+        fs::write(dir.join("receipt.json"), serde_json::to_vec(&receipt)?)?;
+    }
+    publish(&roots, &Lock::default(), &prior)?;
+    publish(&roots, &prior, &active)?;
+    let (current, rollback, leases) = acquire_recovery(&roots)?;
+    assert_eq!(current, active);
+    assert_eq!(rollback, prior);
+
+    // Both locks can fall out of history while this review is open.
+    let _writer = writer(&roots)?;
+    let candidates = unused(&roots, &[])?;
+    assert_eq!(candidates.len(), 4);
+    assert!(collect(&roots, &[], &candidates)?.is_empty());
+    drop(leases);
+    assert_eq!(collect(&roots, &[], &candidates)?.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn rollback_rejects_a_changed_previous_mode_before_writing_grants() -> Result<()> {
+    let (_home, roots) = profile()?;
+    let mut target = locked();
+    target.plugins.insert("board".into(), entry());
+    let mut current = target.clone();
+    current.set_independent("board", true);
+    publish(&roots, &Lock::default(), &target)?;
+    publish(&roots, &target, &current)?;
+    let (_, reviewed, _leases) = acquire_recovery(&roots)?;
+    fs::write(
+        roots.state.join("previous.json"),
+        serde_json::to_vec(&current)?,
+    )?;
+    let grant = super::super::trust::Identity::Git {
+        source: entry().source,
+        commit: entry().commit,
+    };
+    // This also covers a named rollback needing just an approval.
+    for next in [&reviewed, &current] {
+        let result = publish_checked(
+            &roots,
+            &current,
+            next,
+            std::slice::from_ref(&grant),
+            None,
+            None,
+            Some(&reviewed),
+        );
+        assert!(result.unwrap_err().to_string().contains("stale plan"));
+    }
+    assert_eq!(read(&roots)?, current);
+    assert_eq!(previous(&roots)?, Some(current));
+    assert!(!roots.state.join("approvals.json").exists());
+    Ok(())
+}
+
+#[test]
 fn independent_tracking_survives_a_fixed_ref_and_removing_the_distribution() -> Result<()> {
     let mut fixed = entry();
     fixed.requested = format!("commit:{}", fixed.commit);
@@ -314,6 +415,7 @@ fn recovery_never_undoes_a_later_revocation_or_user_edit() -> Result<()> {
                 &[new],
                 None,
                 Some(&expected),
+                None,
             )
             .unwrap()
         })
@@ -335,7 +437,8 @@ fn recovery_never_undoes_a_later_revocation_or_user_edit() -> Result<()> {
             &Lock::default(),
             &[],
             None,
-            Some(&expected)
+            Some(&expected),
+            None,
         )
         .is_err()
     );

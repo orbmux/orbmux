@@ -14,6 +14,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | `:help portable` | [Install from one copied Lua file](#install-from-one-copied-lua-file) |
 | `:help explain` | [Trace a setting to its file and compare the client with disk](#explain-plugin-settings) |
 | `:help distributions` | [Install a Git configuration and keep personal overrides](#install-a-git-configuration) |
+| `:help distribution-recovery` | [Restore a profile on another machine or roll back an update](#recover-a-complete-selection) |
 | `:help resolution` | [Resolve plugin source and version conflicts](#resolve-plugin-source-and-version-conflicts) |
 | `:help neovim` | [LuaLS completion](#completion-in-neovim) and the bundled type definitions |
 | `:help scratch` | [Edit a scratchpad](#edit-a-scratchpad) and add a local Normal mode key |
@@ -65,7 +66,7 @@ Run **`:checkhealth`** or **`:Plug health`**. Scroll with `j/k` and press `q` to
 | Missing local source | Restore the intended checkout or fix `dir`, then run `:Plug reload`. |
 | Invalid factory | Match the configured view to the plugin's `orb.ui.dashboard`, `orb.ui.reader` or `orb.ui.composer` registration, check its return value and reload. |
 | Source, version or API conflict | Compare the files and requirements in the report. See [`:help resolution`](#resolve-plugin-source-and-version-conflicts). |
-| Missing distribution snapshot or approval | Run `orbmux plug install` in a terminal and review the [distribution and its plugins](#install-a-git-configuration). |
+| Missing distribution snapshot or approval | With a compatible lock, run [`orbmux plug restore`](#recover-a-complete-selection). For a new declaration, review [`orbmux plug install`](#install-a-git-configuration). |
 | A command or mapping takes priority | Rename the losing command or change its key and reload. Use `:Inspect` to locate the active handler. |
 | On demand | The plugin is waiting for its trigger. Checking health leaves it unloaded. |
 | Git or LuaLS unavailable | Local tests and playground sessions still work. Install Git to share plugins or LuaLS for editor completion. |
@@ -169,7 +170,7 @@ Each distribution accepts a GitHub shorthand, HTTPS or SSH source and at most on
 
 Plug records distribution revisions in version 2 of `plug-lock.json`. The `distributions` map uses canonical Git sources as keys. The `plugins` map uses plugin names. Each entry holds `source`, `requested` and `commit`. Existing version 1 profiles remain readable. [Independent tracking](#update-one-plugin-independently) adds a version 3 field. Each machine needs its own approvals for the distribution and plugins. Private access grants stay separate.
 
-Startup and reload verify local snapshots offline. If verification fails, run `orbmux plug health` to identify the source. Reinstall missing snapshots or review missing approvals with `orbmux plug install`. For damaged files, restore a known good copy before restarting. Use `orbmux --clean` to [recover](#manage-versions-and-recover) with user Lua disabled.
+Startup and reload verify local snapshots offline. If verification fails, run `orbmux plug health` to identify the source. With a matching lock, [restore the exact revisions](#recover-a-complete-selection). Use `orbmux --clean` to [recover](#manage-versions-and-recover) with user Lua disabled.
 
 ### Review distribution updates
 
@@ -188,6 +189,22 @@ Confirmation records `kanban` in the version 3 lock's `independent` list, even i
 Use `:Plug explain kanban` to compare versions. Run `:Plug follow kanban` or `orbmux plug follow kanban` to review Alice's current recommendation. This can downgrade the board. With no recommendation, Plug resumes ordinary branch tracking. Press `n` to keep both your current commit and your tracking choice.
 
 If Alice drops the board, `:Plug sync` proposes removal when no one else declares it. To keep it, cancel, [copy its declaration](#install-from-one-copied-lua-file) into your personal configuration and review again.
+
+### Recover a complete selection
+
+**To reproduce a setup**, copy your personal Lua configuration, including its imports, and the matching `plug-lock.json` into the destination profile. Run `orbmux plug restore` in a terminal or `:Plug restore` in a normal client. Plug verifies the locked distributions first, then checks the plugins and dependencies they select with your personal declarations. It uses verified snapshots when available and fetches missing commits by ID. Even if every branch has moved, the review uses the recorded revisions and [tracking choices](#update-one-plugin-independently).
+
+**To undo an update**, run `:Plug log` (`L` in `:Plug`), then press `b` to review the previous local lock. You can also run `:Plug rollback` or `orbmux plug rollback`. Compare the distribution and plugin commits and check whether Kanban will follow its own upstream or the distribution again. Press `d` for the diff, `n` to cancel or `y` to confirm. After a shell operation, run `:Plug reload` in each client when ready.
+
+Use `:Plug restore kanban` or `:Plug rollback kanban` to limit the review to the board and its dependencies. The distribution revisions must already match the target lock and have local approval. Otherwise, omit the name to review the complete selection.
+
+Both operations check your **current** personal declarations. If a source or requested ref conflicts, compare the reported declaration with the target lock and correct the mismatch before retrying. A `pin = true` blocks a rollback that would move that plugin. Repeat the review if the files, approvals or previous lock changed.
+
+If a snapshot was altered, recover a verified copy. If the repository no longer serves a commit, restore access to that exact object. Plug never substitutes a branch tip.
+
+Each machine needs its own approvals. Review newly requested sources and grant fresh approval for any revoked entry you still trust. The lock carries no credentials, local checkout paths, approvals, history, drafts or plugin data. Recovery leaves personal Lua, drafts and stored preferences intact.
+
+**To reclaim space**, review `:Plug clean` or `orbmux plug clean`. Plug protects snapshots used by the current lock, the previous lock and open clients, including plugins waiting for their first trigger. After the last client reloads or exits, run clean again to review any newly unused snapshots. Local checkouts stay intact. The separate `orbmux --clean` startup option skips user Lua.
 
 ### Combine interfaces from distributions
 
@@ -2178,15 +2195,15 @@ Disk operations also work from a terminal with `orbmux plug <action> [name]`, ev
 | `update` | Review new commits for installed tracking plugins. |
 | `update NAME` and `follow NAME` | [Track a distributed plugin independently or return to its recommendation](#update-one-plugin-independently). |
 | `sync` | Review installs, updates and removals together. |
-| `clean` | Remove stale lock entries and unused managed copies after review. Local directories stay intact. Other clients can retain snapshots they still need. |
-| `restore` | Reproduce exact commits from the lockfile. Missing commits need attention. |
-| `log` and `rollback` | Press `L` to inspect recent changes and failures, then `b` to review the previous lock. You can also run `:Plug rollback`. |
+| `clean` | Review stale lock entries and unused managed snapshots. Plug [keeps copies needed for recovery or by open clients](#recover-a-complete-selection). |
+| `restore` | [Reproduce the current lock](#recover-a-complete-selection), including exact distribution and plugin commits and tracking choices. |
+| `log` and `rollback` | Press `L` to inspect recent changes and failures, then `b` to [review the previous lock](#recover-a-complete-selection) against today's personal configuration. |
 | `reload` | Re-read config and local code in this client without fetching. Use it after making changes from another client or the shell. |
 | `reload NAME` | [Reload one approved local checkout](#reload-one-local-plugin) and its loaded dependents in this client. |
 | `dev NAME` and `dev NAME off` | [Start or stop watching](#watch-a-local-plugin) an approved local checkout in this client. |
 | `health` | Diagnose bad declarations, missing tools and loading errors. In a running client, inspect recent callback errors too. |
 
-Share `init.lua`, any imported declarations and `plug-lock.json` beside them to reproduce a setup. On the other machine run `orbmux plug restore` and review the revisions. The lock selects commits. Each machine needs its own approvals. Snapshots live under `${XDG_DATA_HOME:-~/.local/share}/orbmux/plug`. Approvals, history and the previous lock live under `${XDG_STATE_HOME:-~/.local/state}/orbmux/plug`.
+Snapshots live under `${XDG_DATA_HOME:-~/.local/share}/orbmux/plug`. Approvals, history and the previous lock live under `${XDG_STATE_HOME:-~/.local/state}/orbmux/plug`. Open [`:help distribution-recovery`](#recover-a-complete-selection) for offline help.
 
 If a reload fails, check `:Plug health`. A config evaluation error keeps the previous configuration. A broken plugin can retain its previous working version together with its dependency group while unrelated edits take effect. For recovery, start **`orbmux --clean`** to skip user Lua, fix the files, then start a normal client.
 

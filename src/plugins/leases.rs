@@ -24,9 +24,9 @@ impl Leases {
 
 /// The caller must hold the shared store lock until the complete generation
 /// has been pinned. An absent snapshot can never be loaded by this generation.
-pub fn hold(roots: &Roots, lock: &Lock) -> Result<Leases> {
+pub fn hold<'a>(roots: &Roots, locks: impl IntoIterator<Item = &'a Lock>) -> Result<Leases> {
     let mut shared = BTreeMap::new();
-    for entry in lock.snapshots() {
+    for entry in locks.into_iter().flat_map(Lock::snapshots) {
         let path = store::directory(roots, entry);
         if !shared.contains_key(&path)
             && path

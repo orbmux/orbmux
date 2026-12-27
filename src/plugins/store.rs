@@ -177,6 +177,12 @@ fn validate_lock(lock: &Lock) -> Result<()> {
         lock.version == lock.required_version(),
         "unsupported plug-lock.json format"
     );
+    ensure!(
+        lock.plugins
+            .keys()
+            .all(|name| config::valid_plugin_name(name)),
+        "invalid plugin lock name"
+    );
     for name in &lock.independent {
         ensure!(
             lock.plugins.contains_key(name),
@@ -187,10 +193,6 @@ fn validate_lock(lock: &Lock) -> Result<()> {
         ensure!(source == &entry.source, "invalid distribution lock key");
     }
     for (name, entry) in lock.plugins.iter().chain(&lock.distributions) {
-        ensure!(
-            !name.is_empty() && !name.chars().any(char::is_control),
-            "invalid lock name"
-        );
         ensure!(
             config::git_source(&entry.source)? == entry.source,
             "invalid lock source"
@@ -228,6 +230,20 @@ fn check_dir(path: &Path) -> Result<()> {
 
 pub fn snapshot(roots: &Roots, entry: &Entry) -> Result<PathBuf> {
     verify(roots, entry, None).map(|(tree, _)| tree)
+}
+
+// Exact recovery may fetch an absent object. A present but damaged receipt,
+// tree or symlink must be reported before any contact with the repository.
+pub(super) fn ensure_absent(roots: &Roots, entry: &Entry) -> Result<()> {
+    let path = directory(roots, entry);
+    for dir in [&*roots.data, path.parent().unwrap(), &path] {
+        match dir.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if meta.is_dir() => continue,
+            _ => break,
+        }
+    }
+    anyhow::bail!("invalid snapshot for {} {}", entry.source, entry.commit)
 }
 
 pub(super) fn verified_digest(roots: &Roots, entry: &Entry) -> Result<String> {
@@ -445,16 +461,40 @@ pub fn recent(roots: &Roots) -> Result<Vec<String>> {
         .collect())
 }
 
+fn read_guard(roots: &Roots) -> Result<Option<File>> {
+    let path = if roots.data.try_exists()? {
+        check_dir(&roots.data)?;
+        &roots.data
+    } else if roots.config.try_exists()? {
+        // The writer also locks config. Reviewing an uncached profile
+        // must not create a snapshot store.
+        &roots.config
+    } else {
+        return Ok(None);
+    };
+    let guard = File::open(path)?;
+    guard.lock_shared()?;
+    Ok(Some(guard))
+}
+
 pub fn acquire(roots: &Roots) -> Result<(Lock, leases::Leases)> {
     if !roots.config.join("plug-lock.json").try_exists()? || !roots.data.try_exists()? {
         return Ok((read(roots)?, leases::Leases::default()));
     }
-    check_dir(&roots.data)?;
-    let guard = File::open(&roots.data)?;
-    guard.lock_shared()?;
+    let _guard = read_guard(roots)?;
     let lock = read(roots)?;
-    let leases = leases::hold(roots, &lock)?;
+    let leases = leases::hold(roots, [&lock])?;
     Ok((lock, leases))
+}
+
+// Keep both sides of a rollback available for review even if another client
+// publishes a new generation and retires the previous recovery point.
+pub(super) fn acquire_recovery(roots: &Roots) -> Result<(Lock, Lock, leases::Leases)> {
+    let _guard = read_guard(roots)?;
+    let active = read(roots)?;
+    let prior = previous(roots)?.context("no recoverable previous lock")?;
+    let leases = leases::hold(roots, [&active, &prior])?;
+    Ok((active, prior, leases))
 }
 
 fn retained(roots: &Roots, keep: &[Lock], dir: &Path) -> bool {

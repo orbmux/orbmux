@@ -15,4 +15,8 @@ Reproduce exact commits in a second profile and recover a previous selection loc
 
 Advance all branches before restoring, then take the remotes offline and repeat from verified snapshots. Compare exact commits, follow modes and approvals. Roll back once while another process retains a lease.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../docs/tasks/community-plugins.md)
+The [profile recovery tests](../../../../tests/plug_distributions/recovery.rs) move all three tips, decline a fresh approval, restore the recorded commits and open a deferred board offline. The rollback case replaces a library with a board and its prior tracking mode, races personal files, grants and history, and leaves private markers intact. Two clients keep a superseded revision alive until both reload. The [store tests](../../../../src/plugins/store/tests.rs) check malformed names, held leases and late history changes.
+
+The locked suite passed 1,537 tests with two ignored. The final focused run passed 794 tests, including a new case for a personal pin and disclosure of inactive lock entries. Inactive entries never authorize a fetch or grant.
+
+[Milestone design](../../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../../docs/tasks/community-plugins.md)

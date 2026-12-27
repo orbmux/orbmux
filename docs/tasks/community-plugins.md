@@ -1,8 +1,8 @@
 # Community plugins and distributions
 
-**ORB-81 through ORB-88 are complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The resolver [merges settings](../plugins.md#how-plug-combines-settings) and [checks source, version and API conflicts](../plugins.md#resolve-plugin-source-and-version-conflicts). You can [install a Git configuration](../plugins.md#install-a-git-configuration), [combine interfaces](../plugins.md#combine-interfaces-from-distributions) and keep overrides in your own Lua files. Use `:Plug explain NAME` to [trace each setting and compare revisions](../plugins.md#explain-plugin-settings). The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
+**ORB-81 through ORB-89 are complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The resolver [merges settings](../plugins.md#how-plug-combines-settings) and [checks source, version and API conflicts](../plugins.md#resolve-plugin-source-and-version-conflicts). You can [install a Git configuration](../plugins.md#install-a-git-configuration), [combine interfaces](../plugins.md#combine-interfaces-from-distributions) and keep overrides in your own Lua files. Use `:Plug explain NAME` to [trace each setting and compare revisions](../plugins.md#explain-plugin-settings). The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
 
-ORB-89 through ORB-91 are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
+ORB-90 through ORB-91 are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
 
 [ORB-74 and ORB-79](plugin-development.md) provide the authoring and storage foundations. The ORB-80 independent trial remains open and can proceed separately. The [programmable Orbmux roadmap](programmable-orbmux.md#roadmap) tracks both milestones.
 
@@ -30,7 +30,7 @@ ORB-84 applies the same merge and selection rules to reviewed Git configurations
 | --- | --- | --- | --- |
 | [ORB-87 · Review upstream distribution changes · Complete](../../openspec/changes/archive/2026-12-27-review-distribution-updates/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-review-distribution-updates/tasks.md) | [Preview what an update changes after local overrides and apply one reviewed selection.](../../openspec/changes/archive/2026-12-27-review-distribution-updates/specs/distribution-updates/spec.md) | ORB-86 | **Yes** (`ultra`) |
 | [ORB-88 · Update a plugin independently · Complete](../../openspec/changes/archive/2026-12-27-update-distributed-plugins/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-update-distributed-plugins/tasks.md) | [Update Kanban on its own and deliberately return to the distribution recommendation.](../../openspec/changes/archive/2026-12-27-update-distributed-plugins/specs/independent-plugin-updates/spec.md) | ORB-87 | **Yes** (`ultra`) |
-| [ORB-89 · Restore and roll back complete selections](../../openspec/changes/restore-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/restore-plug-distributions/tasks.md) | [Reproduce exact commits in a second profile and recover a previous selection locally.](../../openspec/changes/restore-plug-distributions/specs/distribution-recovery/spec.md) | ORB-88 | **Yes** (`ultra`) |
+| [ORB-89 · Restore and roll back complete selections · Complete](../../openspec/changes/archive/2026-12-27-restore-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-restore-plug-distributions/tasks.md) | [Reproduce exact commits in a second profile and recover a previous selection locally.](../../openspec/changes/archive/2026-12-27-restore-plug-distributions/specs/distribution-recovery/spec.md) | ORB-88 | **Yes** (`ultra`) |
 
 ## Sharing and acceptance
 
@@ -53,7 +53,8 @@ cargo test --locked --test distribution_interfaces
 cargo test --locked --test plug_explain
 cargo test --locked --test plug_update_runtime
 cargo test --locked --test plug_distributions tracking::
-openspec status --change restore-plug-distributions
+cargo test --locked --test plug_distributions recovery::
+openspec status --change document-plug-distributions
 openspec validate --all --strict --no-interactive
 ```
 

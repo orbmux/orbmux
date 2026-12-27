@@ -313,12 +313,17 @@ impl Discovery {
         let cached =
             target.filter(|entry| store::directory(roots, entry).try_exists().unwrap_or(true));
         let (entry, tree, staging) = if let Some(entry) = cached {
-            (entry.clone(), store::snapshot(roots, entry)?, None)
+            let tree = store::snapshot(roots, entry)
+                .with_context(|| format!("invalid snapshot for {source} {}", entry.commit))?;
+            (entry.clone(), tree, None)
         } else {
             ensure!(
                 self.mode != Mode::Offline,
                 "missing snapshot · :Plug install"
             );
+            if let Some(entry) = target {
+                store::ensure_absent(roots, entry)?;
+            }
             if !self.can_fetch(source) {
                 return Ok(None);
             }
@@ -332,7 +337,7 @@ impl Discovery {
             let entry = Entry {
                 source: source.clone(),
                 requested: request.requested.clone(),
-                commit,
+                commit: target.map_or(commit, |entry| entry.commit.clone()),
             };
             if old == Some(&entry) && store::directory(roots, &entry).try_exists()? {
                 let tree = store::snapshot(roots, &entry)?;
@@ -528,6 +533,10 @@ impl Discovery {
     // current receipt alone cannot establish what the recipient just saw.
     pub fn review_plugin(&mut self, name: &str, tree: &Path) -> Result<()> {
         if self.snapshots.is_empty() {
+            if self.mode == Mode::Restore {
+                self.plugin_hashes
+                    .insert(name.to_owned(), store::tree_digest(tree)?);
+            }
             return Ok(());
         }
         let (hash, files) = store::distribution_files(tree)?;
