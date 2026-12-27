@@ -4,7 +4,7 @@ use crate::plugins::{
     BUNDLED_COMPOSER_ID, BUNDLED_DASHBOARD_ID, BUNDLED_READER_ID,
     config::{self, Builtin, TabAction, WindowAction},
     graph::Source,
-    manager::Action,
+    manager::{Action, explain},
     runtime::{Binding, Message, Navigation, Registry},
 };
 use anyhow::{Result, ensure};
@@ -248,7 +248,14 @@ pub(super) fn parse(input: &str) -> Result<Invocation<'_>> {
                     .map_err(|_| anyhow::anyhow!("Unknown Plug action {name}"))?
             };
             let name = args.next().map(str::to_owned);
-            ensure!(args.next().is_none(), "Expected :Plug <action> [name]");
+            if action == Action::Follow {
+                ensure!(
+                    name.as_deref().is_some_and(config::valid_plugin_name) && args.next().is_none(),
+                    "Expected :Plug follow NAME"
+                );
+            } else {
+                ensure!(args.next().is_none(), "Expected :Plug <action> [name]");
+            }
             ensure!(
                 action != Action::Explain || name.is_some(),
                 "Expected :Plug explain NAME"
@@ -317,6 +324,7 @@ pub(super) fn complete<'a>(
         "Plug" => vec![
             "install",
             "update",
+            "follow",
             "sync",
             "check",
             "clean",
@@ -337,6 +345,17 @@ pub(super) fn complete<'a>(
             "storage",
             "unstorage",
         ],
+        "Plug follow" => registry
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| {
+                explain::tracking(&registry.graph, &registry.lock, node)
+                    .is_some_and(|mode| mode.can_follow)
+            })
+            .map(|node| node.name.as_str())
+            .collect(),
+        _ if base.starts_with("Plug follow ") => return,
         "Plug dev" => registry
             .graph
             .nodes
@@ -471,6 +490,28 @@ mod tests {
         ] {
             assert!(parse(input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn follow_completes_the_command_and_requires_one_plugin_name() {
+        let mut input = "Plug fo".to_owned();
+        complete(&mut input, &Registry::default(), std::iter::empty());
+        assert_eq!(input, "Plug follow");
+        assert!(matches!(
+            parse("Plug follow  cards.orbmux"),
+            Ok(Invocation::Manage(Action::Follow, Some(name))) if name == "cards.orbmux"
+        ));
+        for line in [
+            "Plug follow",
+            "Plug follow ../cards",
+            "Plug follow cards other",
+        ] {
+            assert!(
+                matches!(parse(line), Err(e) if e.to_string().contains(":Plug follow NAME")),
+                "{line}"
+            );
+        }
+        assert_eq!(plug::help::completion("Plug fo"), Some("follow"));
     }
 
     #[test]

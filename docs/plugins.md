@@ -167,7 +167,7 @@ Each distribution accepts a GitHub shorthand, HTTPS or SSH source and at most on
 2. Compare the sources, commits and dependencies. Check which scripts run, which views open and which script can route events between windows. Press `d` for the diff. If Alice builds on Bob’s setup, you can see both tested revisions. For a first install, Plug proposes Alice’s matching locked revision where available and otherwise uses Bob’s recommendation. Selecting Bob separately can require an [explicit choice](#resolve-plugin-source-and-version-conflicts).
 3. Confirm with `y` only if you trust every listed change. Press `n` to cancel. A noninteractive invocation stops at the first unanswered decision. After installing from the shell, use `:Plug reload` in any open client.
 
-Plug records exact revisions in version 2 of `plug-lock.json`. The `distributions` map uses canonical Git sources as keys. The `plugins` map uses plugin names. Each entry holds `source`, `requested` and `commit`. Existing version 1 profiles remain readable. Each machine needs its own approvals for the distribution and plugins. Private access grants stay separate.
+Plug records distribution revisions in version 2 of `plug-lock.json`. The `distributions` map uses canonical Git sources as keys. The `plugins` map uses plugin names. Each entry holds `source`, `requested` and `commit`. Existing version 1 profiles remain readable. [Independent tracking](#update-one-plugin-independently) adds a version 3 field. Each machine needs its own approvals for the distribution and plugins. Private access grants stay separate.
 
 Startup and reload verify local snapshots offline. If verification fails, run `orbmux plug health` to identify the source. Reinstall missing snapshots or review missing approvals with `orbmux plug install`. For damaged files, restore a known good copy before restarting. Use `orbmux --clean` to [recover](#manage-versions-and-recover) with user Lua disabled.
 
@@ -178,6 +178,16 @@ Run `:Plug check` or press `C` in `:Plug`. Check fetches tracking revisions with
 Use `:Plug update` (`U`) for installed entries. If a replacement needs new repositories, installations or removals, review the whole change with `:Plug sync` (`S`). A plugin still required by another distribution, a dependency or personal Lua survives. Press `n` to cancel or `y` to accept the reviewed selection. Rerun the review if your files, lock or approvals changed in the meantime.
 
 Other clients keep their snapshots until reload. After a shell update, run `:Plug reload` in each client when ready. If a replacement cannot draw, eligible views and drafts stay open. Compare active and disk revisions with [`:Plug explain NAME`](#explain-plugin-settings), then fix the configuration and reload or review `:Plug rollback`. An interrupted write is recovered on the next read.
+
+### Update one plugin independently
+
+Suppose your Kanban board runs revision A. Alice recommends B and the board's own branch has reached C. Run `:Plug check` to preview B. To try C, run `:Plug update kanban` or `orbmux plug update kanban`. Check the consumers of shared dependencies, then confirm. Plug keeps unrelated plugins and Alice's distribution in place. Only dependencies that need a different selection move.
+
+Confirmation records `kanban` in the version 3 lock's `independent` list, even if the commits match. Future updates continue to review the board's own branch. A publisher's lock supplies tested revisions only. Each recipient chooses how to track them. An explicit `pin = true`, tag or commit keeps the selection fixed. Change that declaration first to resume tracking.
+
+Use `:Plug explain kanban` to compare versions. Run `:Plug follow kanban` or `orbmux plug follow kanban` to review Alice's current recommendation. This can downgrade the board. With no recommendation, Plug resumes ordinary branch tracking. Press `n` to keep both your current commit and your tracking choice.
+
+If Alice drops the board, `:Plug sync` proposes removal when no one else declares it. To keep it, cancel, [copy its declaration](#install-from-one-copied-lua-file) into your personal configuration and review again.
 
 ### Combine interfaces from distributions
 
@@ -2166,6 +2176,7 @@ Disk operations also work from a terminal with `orbmux plug <action> [name]`, ev
 | `install` | Install missing declarations or review a replacement after changing a source or requested ref. The old snapshot remains on disk while the replacement is pending. |
 | `check` | Fetch a preview without changing active code or the lockfile. Inspect moved tags here. |
 | `update` | Review new commits for installed tracking plugins. |
+| `update NAME` and `follow NAME` | [Track a distributed plugin independently or return to its recommendation](#update-one-plugin-independently). |
 | `sync` | Review installs, updates and removals together. |
 | `clean` | Remove stale lock entries and unused managed copies after review. Local directories stay intact. Other clients can retain snapshots they still need. |
 | `restore` | Reproduce exact commits from the lockfile. Missing commits need attention. |

@@ -1,6 +1,7 @@
 //! Shared disk operations. Preview reads declarations and Git data, never plugin code.
 mod effective;
 pub mod explain;
+mod tracking;
 use super::{
     config::{self, Declarations},
     distribution::{Bootstrap, Discovery, Mode},
@@ -30,6 +31,8 @@ pub enum Action {
     Install,
     /// Review installed tracking branches and distributions. Use sync for membership changes.
     Update,
+    /// Review returning NAME to its distribution recommendation or declared tracking ref.
+    Follow,
     /// Reproduce the exact revisions in plug-lock.json.
     Restore,
     /// Review prior revisions from the previous local lock.
@@ -105,18 +108,30 @@ impl Plan {
         let previous = old.and_then(|entry| store::snapshot(roots, entry).ok());
         let installed = matching.and(previous.as_ref());
         let recommendation = self.graph.recommendations.get(name);
-        let tracking =
-            !node.pin && (node.requested == "HEAD" || node.requested.starts_with("branch:"));
+        let tracking = tracking::tracks(node);
+        let independent =
+            self.next.independent.contains(name) && old.is_some_and(|e| e.source == source);
+        let preferred = recommendation.filter(|_| !independent);
         let target = match self.action {
-            Action::Check | Action::Sync | Action::Update
-                if self.name.is_none() && tracking && recommendation.is_some() =>
+            Action::Update | Action::Follow
+                if self.name.as_ref().is_some_and(|root| root != name) =>
             {
-                recommendation
+                // Only change a dependency when its declaration requires it.
+                matching.or(preferred)
             }
+            Action::Follow => preferred,
+            Action::Check | Action::Sync | Action::Update
+                if self.name.is_none() && tracking && preferred.is_some() =>
+            {
+                preferred
+            }
+            Action::Check if node.pin => matching,
             Action::Check => None,
             Action::Sync if tracking && installed.is_some() => None,
-            Action::Install | Action::Sync => matching.or(recommendation),
-            Action::Update if installed.is_none() && self.baseline.is_some() => recommendation,
+            Action::Install | Action::Sync => matching.or(preferred),
+            Action::Update if installed.is_none() && self.baseline.is_some() => {
+                matching.or(preferred)
+            }
             Action::Update if installed.is_none() => {
                 let reason = if old.is_some() && matching.is_none() {
                     "Replacement pending"
@@ -181,6 +196,19 @@ impl Plan {
         };
 
         self.discovery.review_plugin(name, &path)?;
+        if self.next.independent.contains(name) && !independent {
+            self.lines.push(format!(
+                "{name} · source replacement ends independent tracking"
+            ));
+            self.next.set_independent(name, false);
+        } else if independent && self.name.as_ref() != Some(name) {
+            let mode = if tracking {
+                "independent upstream"
+            } else {
+                "independent tracking paused by pin or fixed ref"
+            };
+            self.lines.push(format!("  {name} · {mode}"));
+        }
         if let Some(advice) = recommendation {
             self.lines.push(format!(
                 "  {name} · distribution recommends {}",
@@ -259,6 +287,7 @@ impl Plan {
                 return Ok(());
             }
             self.next.plugins.remove(name);
+            self.next.set_independent(name, false);
         }
         if !approved {
             self.grants.push(identity);
@@ -440,6 +469,10 @@ fn start(
     name: Option<&str>,
     bootstrap: Option<Bootstrap>,
 ) -> Result<Plan> {
+    ensure!(
+        action != Action::Follow || name.is_some(),
+        "Expected orbmux plug follow NAME"
+    );
     let input = if let Some(first) = &bootstrap {
         first.input(roots)?
     } else if matches!(action, Action::Log | Action::Health) {
@@ -634,6 +667,10 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
         sanitize(&mut plan);
         return Ok(plan);
     }
+    if plan.cursor.is_none() && !plan.prepare_tracking(roots, &names)? {
+        sanitize(&mut plan);
+        return Ok(plan);
+    }
     for (index, node) in graph
         .nodes
         .iter()
@@ -655,7 +692,10 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
         match &node.source {
             Source::Git(source) if action != Action::Reload => plan.git(roots, node, source),
             Source::Local(_)
-                if matches!(action, Action::Update | Action::Restore | Action::Rollback) =>
+                if matches!(
+                    action,
+                    Action::Update | Action::Follow | Action::Restore | Action::Rollback
+                ) =>
             {
                 continue;
             }
@@ -684,6 +724,10 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
             if graph.get(plugin).is_none() && name.is_none_or(|name| name == plugin) {
                 lines.push(format!("  {plugin}  {} {}", entry.source, entry.commit));
                 plan.next.plugins.remove(plugin);
+                if plan.next.independent.contains(plugin) {
+                    lines.push(format!("  {plugin} · to keep this independent plugin, add a personal declaration before removal"));
+                    plan.next.set_independent(plugin, false);
+                }
             }
         }
         let previous = if plan.old != plan.next {
@@ -706,7 +750,10 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
         }
     }
     if plan.needs_confirmation()
-        && matches!(action, Action::Update | Action::Restore | Action::Rollback)
+        && matches!(
+            action,
+            Action::Update | Action::Follow | Action::Restore | Action::Rollback
+        )
     {
         // Git-only operations still validate with the owner's local libraries.
         // Walk dependencies from the candidates so unrelated working copies are untouched.
@@ -876,6 +923,14 @@ fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
     }
     for (name, entry) in &plan.next.plugins {
         let old = plan.old.plugins.get(name);
+        let independent = plan.next.independent.contains(name);
+        if independent != plan.old.independent.contains(name) {
+            let mode = if independent { "independent" } else { "follow" };
+            store::log(
+                roots,
+                &format!("{:?} {name} {mode} {}", plan.action, entry.commit),
+            );
+        }
         if old != Some(entry) || plan.staged.contains_key(name) {
             let from = old.map(|e| e.commit.as_str()).unwrap_or("missing");
             store::log(

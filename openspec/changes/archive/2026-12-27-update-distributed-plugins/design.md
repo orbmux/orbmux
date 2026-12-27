@@ -15,4 +15,8 @@ Update Kanban on its own and deliberately return to the distribution recommendat
 
 Move the plugin and distribution independently. Compare the candidate and applied commits for a follower and an independent tracker, then repeat after restart and after returning to the recommended version.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../docs/tasks/community-plugins.md)
+[Tracking tests](../../../../tests/plug_distributions/tracking.rs) reproduce A installed, B recommended and C upstream. They verify mode-only review and history, cancellation, stale input, restart, personal pins, shared dependencies, return to a recommendation via Tab completion and removal with or without a personal declaration. A publisher's independent mode never becomes the recipient's choice. [Lock tests](../../../../src/plugins/store/tests.rs) check older formats and interruption during both mode changes. Because snapshots use shallow fetches, review flags a different recommendation as a possible downgrade and shows both exact revisions.
+
+The locked suite passed 1,526 tests with two ignored. The final focused run passed 787 tests.
+
+[Milestone design](../../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../../docs/tasks/community-plugins.md)

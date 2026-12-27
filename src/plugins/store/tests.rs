@@ -63,6 +63,94 @@ fn locked() -> Lock {
 }
 
 #[test]
+fn independent_tracking_survives_a_fixed_ref_and_removing_the_distribution() -> Result<()> {
+    let mut fixed = entry();
+    fixed.requested = format!("commit:{}", fixed.commit);
+    let mut v3 = json!({
+        "version":3,
+        "plugins":{"board":fixed},
+        "distributions":{(entry().source): entry()},
+        "independent":["board"]
+    });
+    let mut lock = parse_lock(&serde_json::to_vec(&v3)?)?;
+    assert_eq!(serde_json::to_value(&lock)?, v3);
+    lock.set_distributions(BTreeMap::new());
+    v3.as_object_mut().unwrap().remove("distributions");
+    assert_eq!(serde_json::to_value(&lock)?, v3);
+    assert_eq!(parse_lock(&serde_json::to_vec(&v3)?)?, lock);
+    lock.set_independent("board", false);
+    assert_eq!(
+        serde_json::to_value(&lock)?,
+        json!({"version":1,"plugins":{"board":fixed}})
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_names_must_be_unique_and_refer_to_locked_plugins_in_v3() {
+    for (version, names) in [
+        (1, json!(["board"])),
+        (1, json!([])),
+        (2, json!(["board"])),
+        (2, json!([])),
+        (3, json!([])),
+        (3, json!(["board", "board"])),
+        (3, json!(["missing"])),
+        (3, json!([null])),
+        (4, json!(["board"])),
+    ] {
+        let mut bad = json!({"version":version,"plugins":{"board":entry()},"independent":names});
+        if version != 1 {
+            bad["distributions"] = json!({ (entry().source): entry() });
+        }
+        assert!(parse_lock(bad.to_string().as_bytes()).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn invalid_candidates_leave_the_active_lock_and_history_untouched() -> Result<()> {
+    let (_home, roots) = profile()?;
+    let mut invalid = locked();
+    invalid.set_independent("missing", true);
+    assert!(publish(&roots, &Lock::default(), &invalid).is_err());
+    assert!(!roots.config.join("plug-lock.json").exists());
+    assert!(previous(&roots)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn interrupted_mode_changes_keep_the_commit_and_corresponding_history() -> Result<()> {
+    let mut follower = locked();
+    follower.plugins.insert("board".into(), entry());
+    let mut tracker = follower.clone();
+    tracker.set_independent("board", true);
+    assert_eq!(
+        serde_json::to_value(&tracker)?["independent"],
+        json!(["board"])
+    );
+    let mut followed = tracker.clone();
+    followed.set_independent("board", false);
+    assert_eq!(followed, follower);
+    for (old, next) in [(&follower, &tracker), (&tracker, &follower)] {
+        for step in [1, 2] {
+            let (_home, roots) = profile()?;
+            publish(&roots, &Lock::default(), old)?;
+            publication::interrupt_after(step);
+            assert!(std::panic::catch_unwind(|| publish(&roots, old, next).unwrap()).is_err());
+            if step == 1 {
+                assert_eq!(&read(&roots)?, old);
+                assert_eq!(previous(&roots)?, Some(Lock::default()));
+            } else {
+                assert_eq!(&read(&roots)?, next);
+                assert_eq!(previous(&roots)?.as_ref(), Some(old));
+                assert!(publish(&roots, old, &Lock::default()).is_err());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn leased_distributions_survive_cleanup_and_require_distinct_approval() -> Result<()> {
     use crate::plugins::trust::{self, Identity};
     let (_dir, roots) = profile()?;

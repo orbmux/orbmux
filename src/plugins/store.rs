@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -31,6 +31,26 @@ pub struct Lock {
         deserialize_with = "unique_entries"
     )]
     pub distributions: BTreeMap<String, Entry>,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeSet::is_empty",
+        deserialize_with = "unique_names"
+    )]
+    pub(super) independent: BTreeSet<String>,
+}
+
+fn unique_names<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeSet<String>, D::Error> {
+    let names = Vec::<String>::deserialize(deserializer)?;
+    let count = names.len();
+    let names: BTreeSet<_> = names.into_iter().collect();
+    if count == 0 || count != names.len() {
+        return Err(serde::de::Error::custom(
+            "expected a nonempty list of unique independent plugins",
+        ));
+    }
+    Ok(names)
 }
 
 // A publisher must not be able to hide one pin behind a duplicate JSON key.
@@ -67,14 +87,36 @@ impl Default for Lock {
             version: 1,
             plugins: BTreeMap::new(),
             distributions: BTreeMap::new(),
+            independent: BTreeSet::new(),
         }
     }
 }
 
 impl Lock {
+    // A personal declaration may keep its tracking choice after the last
+    // distribution is removed. Keep legacy formats for all other profiles.
+    fn required_version(&self) -> u8 {
+        if !self.independent.is_empty() {
+            3
+        } else if !self.distributions.is_empty() {
+            2
+        } else {
+            1
+        }
+    }
+
     pub(super) fn set_distributions(&mut self, entries: BTreeMap<String, Entry>) {
-        self.version = if entries.is_empty() { 1 } else { 2 };
         self.distributions = entries;
+        self.version = self.required_version();
+    }
+
+    pub(super) fn set_independent(&mut self, name: &str, value: bool) {
+        if value {
+            self.independent.insert(name.to_owned());
+        } else {
+            self.independent.remove(name);
+        }
+        self.version = self.required_version();
     }
 
     pub(super) fn snapshots(&self) -> impl Iterator<Item = &Entry> {
@@ -126,13 +168,21 @@ fn read_file(path: &Path) -> Result<Option<Lock>> {
 pub(super) fn parse_lock(bytes: &[u8]) -> Result<Lock> {
     ensure!(bytes.len() as u64 <= MAX_LOCK, "plug-lock.json too large");
     let lock: Lock = serde_json::from_slice(bytes).context("invalid plug-lock.json")?;
+    validate_lock(&lock)?;
+    Ok(lock)
+}
+
+fn validate_lock(lock: &Lock) -> Result<()> {
     ensure!(
-        matches!(
-            (lock.version, lock.distributions.is_empty()),
-            (1, true) | (2, false)
-        ),
+        lock.version == lock.required_version(),
         "unsupported plug-lock.json format"
     );
+    for name in &lock.independent {
+        ensure!(
+            lock.plugins.contains_key(name),
+            "unknown independent plugin"
+        );
+    }
     for (source, entry) in &lock.distributions {
         ensure!(source == &entry.source, "invalid distribution lock key");
     }
@@ -154,7 +204,7 @@ pub(super) fn parse_lock(bytes: &[u8]) -> Result<Lock> {
             );
         }
     }
-    Ok(lock)
+    Ok(())
 }
 
 pub fn read(roots: &Roots) -> Result<Lock> {

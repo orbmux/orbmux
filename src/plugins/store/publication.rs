@@ -150,6 +150,7 @@ pub(in crate::plugins) fn publish_checked(
     expected: Option<&BTreeSet<Identity>>,
 ) -> Result<()> {
     ensure!(read(roots)? == *previous, "stale plan: lock changed");
+    super::validate_lock(next)?;
     let _state_writer = trust::writer(roots)?;
     let mut changes = vec![];
     if previous != next {

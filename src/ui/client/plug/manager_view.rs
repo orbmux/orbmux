@@ -11,6 +11,7 @@ pub(super) enum Choice {
 struct Row {
     name: String,
     state: &'static str,
+    independent: bool,
     details: Vec<String>,
 }
 
@@ -162,8 +163,13 @@ impl ManagerView {
                     entry.source, entry.requested, entry.commit
                 ));
             }
-            if matches!(node.source, Source::Git(_)) {
+            let tracking = manager::explain::tracking(graph, &registry.lock, node);
+            if let Some(mode) = tracking {
                 details.push(format!("Requested  {}", node.requested));
+                details.push(format!("Tracking  {}", mode.label));
+                if mode.can_follow {
+                    details.push(format!("u upstream · f follow · :Plug follow {name}"));
+                }
             }
             if !node.dependencies.is_empty() {
                 details.push(format!("Dependencies  {}", node.dependencies.join(", ")));
@@ -196,6 +202,7 @@ impl ManagerView {
             rows.push(Row {
                 name: name.clone(),
                 state,
+                independent: tracking.is_some_and(|mode| mode.independent),
                 details,
             });
         }
@@ -204,6 +211,7 @@ impl ManagerView {
                 rows.push(Row {
                     name: name.clone(),
                     state: "Unused",
+                    independent: false,
                     details: vec![format!("Source  {}", entry.source), entry.commit.clone()],
                 });
             }
@@ -327,6 +335,8 @@ impl ManagerView {
             Key::Char('?') => self.page(Page::Text(vec![
                 "I install · U update · S sync · C check · X clean · R restore".into(),
                 "Lowercase i/u/c/x/r acts on the selected plugin and its dependencies.".into(),
+                "u review upstream · f follow the recommendation or declared ref · :help follow"
+                    .into(),
                 "e explain settings · :Plug explain NAME · :help explain".into(),
                 "Enter details · d diff · j/k move · PgUp/PgDn scroll · Backspace list".into(),
                 "L log · b review rollback · h health · :Plug reload".into(),
@@ -354,9 +364,10 @@ impl ManagerView {
                     'b' => Action::Rollback,
                     'h' => Action::Health,
                     'e' if matches!(self.page, Page::List) => Action::Explain,
+                    'f' if matches!(self.page, Page::List) => Action::Follow,
                     _ => return Choice::Stay,
                 };
-                let name = if matches!(k, 'i' | 'u' | 'c' | 'r' | 'x' | 'e') {
+                let name = if matches!(k, 'i' | 'u' | 'c' | 'r' | 'x' | 'e' | 'f') {
                     let Some(row) = self.rows.get(self.selected) else {
                         return Choice::Stay;
                     };
@@ -427,6 +438,9 @@ impl ManagerView {
                             if let Some(entry) = self.registry.lock.plugins.get(&row.name) {
                                 label.push_str(&format!("  {}", &entry.commit[..8]));
                             }
+                            if row.independent {
+                                label.push_str("  independent");
+                            }
                             if let Some(node) = self.registry.graph.get(&row.name) {
                                 label.push_str(&format!(
                                     "  {} {}",
@@ -454,7 +468,7 @@ impl ManagerView {
                         }
                     }
                 }
-                "I install  U update  e explain  S sync  C check  X clean  R restore  L log  Enter details  ? help  q close"
+                "I install  U update  f follow  e explain  S sync  C check  X clean  R restore  L log  Enter details  ? help  q close"
             }
             page => {
                 let (content, footer) = match page {
@@ -516,4 +530,60 @@ pub(super) fn registrations(registry: &Registry) -> Vec<String> {
         lines.push(format!("On demand · {name} · waiting for a trigger"));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::{config, graph};
+
+    #[test]
+    fn follow_completes_only_eligible_names_and_previews_the_selected_row() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().to_owned(),
+            state: home.path().join("state"),
+            data: home.path().join("data"),
+        };
+        std::fs::write(
+            roots.config.join("init.lua"),
+            "require('plug').setup({'team/cards','team/calendar',{dir='canvas'}})",
+        )?;
+        // A personal declaration can outlive its original distribution.
+        let registry = Registry {
+            graph: graph::resolve(&config::read(&roots)?),
+            lock: serde_json::from_value(serde_json::json!({
+                "version":3, "independent":["cards"],
+                "plugins":{"cards":{
+                    "source":"https://github.com/team/cards.git",
+                    "requested":"HEAD", "commit":"a".repeat(40)
+                }}
+            }))?,
+            ..Registry::default()
+        };
+        let mut input = "Plug follow ca".to_owned();
+        command_line::complete(&mut input, &registry, std::iter::empty());
+        assert_eq!(input, "Plug follow cards");
+        let mut view = ManagerView::new(
+            &roots,
+            Rc::new(registry),
+            &Settings::default(),
+            false,
+            false,
+        );
+        view.selected = view
+            .rows
+            .iter()
+            .position(|row| row.name == "cards")
+            .unwrap();
+        let details = view.rows[view.selected].details.join("\n");
+        assert!(details.contains("independent upstream") && details.contains(":Plug follow cards"));
+        let follow = KeyEvent::new(Key::Char('f'), KeyModifiers::NONE);
+        assert!(
+            matches!(view.key(follow), Choice::Preview(Action::Follow, Some(name)) if name == "cards")
+        );
+        view.report(vec!["Review".into()]);
+        assert!(matches!(view.key(follow), Choice::Stay));
+        Ok(())
+    }
 }

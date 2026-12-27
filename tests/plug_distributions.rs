@@ -836,3 +836,6 @@ fn explain_compares_distribution_revisions_even_when_the_plugin_is_unchanged() {
 
 #[path = "plug_distributions/updates.rs"]
 mod updates;
+
+#[path = "plug_distributions/tracking.rs"]
+mod tracking;

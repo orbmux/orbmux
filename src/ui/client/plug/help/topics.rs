@@ -94,16 +94,33 @@ See also  distribution-updates, portable, resolution, checkhealth, neovim"#,
     },
     Topic {
         name: "distribution-updates",
-        aliases: &["distribution updates", "review updates"],
+        aliases: &["distribution updates", "review updates", "Plug update"],
         summary: "Review upstream changes after personal overrides",
         body: r#":Plug check (C) previews tracking revisions. Approve contact with new sources before fetching. Compare dependencies, roles, removals and preserved overrides. Press d for code changes or use orbmux plug check --diff.
 
 :Plug update (U) updates installed entries. For additions or removals, review :Plug sync (S). A plugin still declared elsewhere stays installed. Press n to cancel or y to confirm. Repeat the review if the profile or permissions changed.
 
+:Plug update kanban (u) tracks the board's upstream independently. To return to the distribution's recommendation, review :Plug follow kanban (f). See :help follow.
+
 After a shell update, run :Plug reload in each client when ready. If an interface fails, compare revisions with :Plug explain NAME. Fix the profile and reload, or review :Plug rollback.
 
-See also  distributions, explain, reload"#,
+See also  distributions, follow, explain, reload"#,
         example: example!("docs/lua/plug.lua"),
+    },
+    Topic {
+        name: "follow",
+        aliases: &["Plug follow", "independent updates", "tracking"],
+        summary: "Choose between a plugin's upstream and a distribution recommendation",
+        body: r#"Run :Plug explain kanban to compare the installed commit, tracking mode and distribution recommendation. Tab completes plugin names.
+
+:Plug update kanban reviews the plugin's own upstream and required dependency changes. In :Plug, select the board and press u. Confirming records independent tracking even if the commits already match. Later general updates keep that choice across restarts.
+
+:Plug follow kanban (f) reviews the current recommendation, which may be a downgrade. Without a recommendation it returns to the declared Git ref. Press d for the diff, n to cancel or y to confirm. The shell equivalent is orbmux plug follow kanban.
+
+Pins, tags and fixed commits take precedence. Edit the declaration to track a branch. If the distribution removes the last declaration, add your own before confirming :Plug sync to keep the board.
+
+See also  distribution-updates, explain, portable"#,
+        example: example!("examples/portable/lua/plugins/kanban.lua"),
     },
     Topic {
         name: "explain",
@@ -112,6 +129,8 @@ See also  distributions, explain, reload"#,
         body: r#"Try :Plug explain kanban or select a plugin in :Plug and press e. Tab completes names. Scroll with j/k. Backspace returns to the selected row. Press q to close.
 
 Disk shows the selected source, requested revision, lock and files. Read opts.show_preview and the indented file it replaces. Personal settings apply last. On demand means the plugin is still unloaded.
+
+Tracking shows which revision a general update will propose. Use :help follow to change that choice.
 
 If you see "requires API 2, client provides API 1", check the listed file and choose a compatible release or client. See :help resolution for competing sources and versions.
 
