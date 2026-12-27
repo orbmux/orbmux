@@ -12,6 +12,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | --- | --- |
 | `:help getting-started` | [Your first command](#try-a-personal-command) |
 | `:help portable` | [Install from one copied Lua file](#install-from-one-copied-lua-file) |
+| `:help resolution` | [Resolve plugin source and version conflicts](#resolve-plugin-source-and-version-conflicts) |
 | `:help neovim` | [LuaLS completion](#completion-in-neovim) and the bundled type definitions |
 | `:help scratch` | [Edit a scratchpad](#edit-a-scratchpad) and add a local Normal mode key |
 | `:help bundled-dashboard` | [Customize the bundled dashboard](#customize-the-bundled-dashboard) or recover with Lua disabled |
@@ -61,6 +62,7 @@ Run **`:checkhealth`** or **`:Plug health`**. Scroll with `j/k` and press `q` to
 | Dashboard, reader or composer awaiting local approval | Run `:Plug install`, inspect the resolved directory and press `y` only if you trust it. |
 | Missing local source | Restore the intended checkout or fix `dir`, then run `:Plug reload`. |
 | Invalid factory | Match the configured view to the plugin's `orb.ui.dashboard`, `orb.ui.reader` or `orb.ui.composer` registration, check its return value and reload. |
+| Source, version or API conflict | Compare the files and requirements in the report. See [`:help resolution`](#resolve-plugin-source-and-version-conflicts). |
 | A command or mapping takes priority | Rename the losing command or change its key and reload. Use `:Inspect` to locate the active handler. |
 | On demand | The plugin is waiting for its trigger. Checking health leaves it unloaded. |
 | Git or LuaLS unavailable | Local tests and playground sessions still work. Install Git to share plugins or LuaLS for editor completion. |
@@ -753,6 +755,8 @@ The first matching command, key or event loads dependencies first, activates the
 | `pin = true` | Keep the installed version on update. Restore still honors the lock. |
 | `dev = true` | [Watch an approved local directory](#watch-a-local-plugin) for Lua changes. Off by default. |
 | `inherit = false` | Start this plugin afresh [across configuration roots](#how-plug-combines-settings). Defaults to `true`. |
+| `resolve = true` | [Choose a source](#resolve-plugin-source-and-version-conflicts) in a personal top-level declaration. For a version dispute also choose a branch, tag or commit. |
+| `api = 1` | Require this client API major before activation. Omit the field for plugins without a declared requirement. |
 | `enabled = false` | Unload this plugin and block dependents. Retain its installation and lock entry. |
 | `dependencies` | List strings or nested specs, for example `{ "alice/library" }`. Declare every dependency in user config. Shared dependencies load once. |
 | `cmd`, `event` | Use a single name or a list of names. A promised command must be registered when the plugin loads. |
@@ -814,6 +818,26 @@ Across roots, Plug matches the plugin name (including any alias) and normalized 
 | `enabled = false` | Keep the lock entry. Skip installation and activation, explain blocked dependents and leave unrelated plugins available. |
 
 For example, Alice sets Kanban's columns and enables previews. Bob adds sorting. With `opts = { show_preview = false }` in your personal declaration, you keep Alice's columns and Bob's sorting with previews off.
+
+### Resolve plugin source and version conflicts
+
+Run `:Plug health` or `orbmux plug health` to compare the files, sources and requested versions behind a conflict. In a single profile, consolidate duplicate settings for one plugin. To keep two different repositories, give each a distinct `name` and update any dependencies that refer to them.
+
+The [resolver tests](../src/plugins/graph/selection_tests.rs) cover multiple configuration roots. Distribution installation is [planned for ORB-84](tasks/community-plugins.md). Across roots, Plug stops when one name points to different repositories, explicit revisions disagree or separately selected distributions recommend different commits. An omitted revision adds no competing request. Only your personal Lua can choose between distributions. A distribution's own choice applies within that distribution.
+
+For example, to choose the fictional team repository and its `v2` tag, put the following top-level declaration in [your imported plugin directory](#install-from-one-copied-lua-file).
+
+```lua
+return {
+  { "team/kanban.orbmux", name = "kanban", resolve = true, tag = "v2", api = 1 },
+}
+```
+
+For a version conflict, specify exactly one of `branch`, `tag` or `commit`. If a plugin still requires the other source or a different fixed revision, give that dependency a distinct alias, edit the requirement or disable the consumer with `enabled = false`. Plug excludes settings and dependencies from the rejected source. Run `:Plug install` and review any replacement. Approvals and private grants stay with their original identities.
+
+**API compatibility.** The optional `api` field takes a positive integer matching `orb.api_version`, currently `1`. If the required and available majors differ, choose a compatible plugin release or client. Older declarations without this field still go through normal validation.
+
+A conflict leaves the lock intact. A failed reload keeps authorized plugins that are already running. Affected on-demand commands stay unavailable until you fix the conflict and reload. After a restart, Plug reads your current files. Run `orbmux --clean` to skip user Lua, fix the files, then start a normal client.
 
 ## Completion in Neovim
 

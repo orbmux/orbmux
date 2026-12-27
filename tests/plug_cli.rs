@@ -145,6 +145,14 @@ fn clean_skips_config() {
         tm.keys(&pane, &["Escape"]);
         tm.shows(&pane, "[0] default");
     }
+    tm.command(&pane, "help resolution");
+    tm.shows(&pane, "resolve = true");
+    tm.shows(&pane, "orbmux --clean");
+    tm.keys(&pane, &["e"]);
+    tm.shows(&pane, "---@field resolve? boolean");
+    tm.shows(&pane, "---@field api? integer");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "[0] default");
     tm.command(&pane, "Plug health");
     tm.shows(&pane, "Clean mode");
     assert!(!tm.capture(&pane).contains("bad config"));

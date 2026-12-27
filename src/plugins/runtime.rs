@@ -764,11 +764,27 @@ impl Worker {
     }
 
     fn load_configuration(&mut self, keep: &[Option<String>]) -> Result<()> {
-        let input = config::read(&self.roots);
+        let profile = config::read(&self.roots).map(|input| (graph::resolve(&input), input));
+        if let Ok((graph, _)) = &profile
+            && let Some(message) = graph.selection_error()
+        {
+            self.retire_previews(true);
+            let revoked =
+                self.instances
+                    .revoke_against(&self.roots, &self.info, &self.leases, Some(graph));
+            for name in &revoked {
+                if let Some(access) = self.info.previews.get(name) {
+                    access.retire();
+                }
+            }
+            self.remove_retired(false);
+            self.retire_changed(&revoked);
+            anyhow::bail!("{message}");
+        }
         // Reject edits that would discard a draft before retiring live VMs.
         // A grant explicitly revoked by the user still takes effect.
         if !self.direct_reader
-            && let Ok(next) = &input
+            && let Ok((_, next)) = &profile
             && !self.info.keeps_windows(next, keep)
         {
             self.retire_previews(false);
@@ -776,7 +792,7 @@ impl Worker {
                 .context(config::InvalidHome("layout")));
         }
         self.retire_previews(true);
-        let input = input.map_err(config::profile_error)?;
+        let (graph, input) = profile.map_err(config::profile_error)?;
         let home = config::InvalidHome(if input.layout.is_some() {
             "layout"
         } else {
@@ -794,7 +810,6 @@ impl Worker {
                 error
             }
         })?;
-        let graph = graph::resolve(&input);
         // Resolve the role before preparing any VM. A layout supplies its
         // own homes, and direct readers never need a dashboard.
         let provider = |choice, label: &str, bundled: &str| {

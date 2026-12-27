@@ -11,6 +11,7 @@ mod lifecycle_worker;
 mod local_reload;
 mod messages;
 mod reader_selection;
+mod selection;
 #[path = "tests/connections.rs"]
 mod wiring;
 

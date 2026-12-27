@@ -1,7 +1,9 @@
 //! Compose independently evaluated roots. Imports within a root still have
 //! the original duplicate rules. Only settings can use precedence.
+mod selection;
 use super::{Graph, Node, Source, groups, visit};
 use crate::plugins::config::{Declarations, MAX_TRIGGERS, Spec};
+use selection::Claim;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -83,7 +85,6 @@ fn equivalent(a: &Spec, b: &Spec, names: &[&str]) -> bool {
         && a.enabled.unwrap_or(true) == b.enabled.unwrap_or(true)
         && a.pin.unwrap_or(false) == b.pin.unwrap_or(false)
         && a.dev.unwrap_or(false) == b.dev.unwrap_or(false)
-        && a.requested == b.requested
         && a.opts == b.opts
         && a.cmd.as_deref().unwrap_or_default() == b.cmd.as_deref().unwrap_or_default()
         && a.event.as_deref().unwrap_or_default() == b.event.as_deref().unwrap_or_default()
@@ -105,35 +106,15 @@ fn edges<'a>(spec: &Spec, names: &[&'a str]) -> Vec<&'a str> {
         .collect()
 }
 
-fn conflict(node: &mut Node, previous: Option<&Spec>, other: &Spec) {
-    let first = previous.map_or(&node.origin, |spec| &spec.origin);
+fn conflict(node: &mut Node, previous: &Spec, other: &Spec) {
     node.error.get_or_insert_with(|| {
         format!(
             "conflicting declarations for {} in {} and {}",
             node.name,
-            first.display(),
+            previous.origin.display(),
             other.origin.display()
         )
     });
-}
-
-fn request(node: &mut Node, history: &mut Origins, requested: &str, origin: &Arc<Origin>) {
-    let field = history.field("requested");
-    if let Some(first) = &field.winner
-        && node.requested != requested
-    {
-        node.error.get_or_insert_with(|| {
-            format!(
-                "conflicting revisions for {} in {} and {}",
-                node.name,
-                first.root.join(&first.file).display(),
-                origin.root.join(&origin.file).display()
-            )
-        });
-    } else {
-        requested.clone_into(&mut node.requested);
-        field.set(origin);
-    }
 }
 
 fn initial(spec: &Spec, name: &str) -> Node {
@@ -173,10 +154,11 @@ fn apply(
     if spec.inherit.is_some() {
         history.field("inherit").set(origin);
     }
-    if spec.top_level
-        && let Some(requested) = &spec.requested
-    {
-        request(node, history, requested, origin);
+    if spec.resolve.is_some() {
+        history.field("resolve").set(origin);
+    }
+    if spec.api.is_some() {
+        history.field("api").set(origin);
     }
     history.assign("enabled", &spec.enabled, &mut node.enabled, origin);
     history.assign("pin", &spec.pin, &mut node.pin, origin);
@@ -224,14 +206,34 @@ struct Layer<'a> {
     input: &'a Declarations,
     names: Vec<&'a str>,
     active: Vec<bool>,
+    consumer: Vec<Option<&'a str>>,
+    personal: bool,
 }
 
 // The reader stores children before parents. Walk backwards so a later
 // takeover drops the previous owner's nested specs, even if another plugin
 // still references the same library. Keep the owner itself for diagnostics.
-fn layers<'a>(personal: &'a Declarations, distributions: &[&'a Declarations]) -> Vec<Layer<'a>> {
+fn layers<'a>(
+    personal: &'a Declarations,
+    distributions: &[&'a Declarations],
+    choices: &HashMap<&str, &Spec>,
+) -> Vec<Layer<'a>> {
     let inputs = distributions.iter().copied().chain([personal]);
-    let shared = aliases(inputs.clone().flat_map(|root| &root.specs));
+    let owners = inputs.clone().flat_map(|root| &root.specs).filter(|s| {
+        s.top_level
+            && choices
+                .get(s.name())
+                .is_none_or(|choice| choice.source == s.source)
+    });
+    // Keep local aliases for hard dependency checks, but a rejected alias
+    // cannot redirect another root's bare dependency.
+    let shared = aliases(owners.clone());
+    let mut enabled = HashMap::new();
+    for spec in owners.filter(|s| s.error.is_none()) {
+        if spec.enabled.is_some() || spec.inherit == Some(false) {
+            enabled.insert((spec.name(), &spec.source), spec.enabled.unwrap_or(true));
+        }
+    }
     let mut replaced = HashSet::new();
     let mut layers = vec![];
     for (index, input) in inputs.rev().enumerate() {
@@ -242,7 +244,7 @@ fn layers<'a>(personal: &'a Declarations, distributions: &[&'a Declarations]) ->
             .specs
             .iter()
             .map(|spec| {
-                if spec.top_level || !spec.bare {
+                if spec.top_level || spec.alias.is_some() || !spec.bare {
                     return spec.name();
                 }
                 local
@@ -254,14 +256,27 @@ fn layers<'a>(personal: &'a Declarations, distributions: &[&'a Declarations]) ->
             })
             .collect();
         let mut active = vec![false; input.specs.len()];
+        let mut consumer = vec![None; input.specs.len()];
         for (i, spec) in input.specs.iter().enumerate().rev() {
             if !personal_root && matches!(spec.source, Source::Personal(_)) {
                 continue;
             }
+            // Reject the whole subtree, not just the owner's settings.
+            // Keep a retained consumer's incompatible edge for validation.
+            if choices
+                .get(names[i])
+                .is_some_and(|choice| choice.source != spec.source)
+                && !(personal_root && spec.top_level)
+            {
+                continue;
+            }
             active[i] |= spec.top_level;
-            if active[i] && !replaced.contains(&(names[i], &spec.source)) {
+            let key = (names[i], &spec.source);
+            let disabled = enabled.get(&key).copied().or(spec.enabled) == Some(false);
+            if active[i] && !replaced.contains(&key) && !disabled {
                 for &dep in spec.dependencies.iter().flatten() {
                     active[dep] = true;
+                    consumer[dep] = Some(names[i]);
                 }
             }
         }
@@ -274,6 +289,8 @@ fn layers<'a>(personal: &'a Declarations, distributions: &[&'a Declarations]) ->
             input,
             names,
             active,
+            consumer,
+            personal: personal_root,
         });
     }
     layers.reverse();
@@ -284,17 +301,25 @@ pub(in crate::plugins) fn compose(
     personal: &Declarations,
     distributions: &[&Declarations],
 ) -> Graph {
-    let layers = layers(personal, distributions);
+    let choices: HashMap<_, _> = personal
+        .specs
+        .iter()
+        .filter(|s| s.top_level && s.resolve == Some(true) && s.error.is_none())
+        .map(|s| (s.name(), s))
+        .collect();
+    let layers = layers(personal, distributions, &choices);
     let mut graph = Graph::default();
     let mut pending = HashMap::<String, Node>::new();
     let mut histories = HashMap::<String, Origins>::new();
-    let mut requirements = vec![];
+    let mut claims = HashMap::<&str, Vec<Claim>>::new();
     let mut roots = vec![];
     for layer in &layers {
         let Layer {
             input,
             names,
             active,
+            consumer,
+            personal,
         } = layer;
         graph.diagnostics.extend_from_slice(&input.diagnostics);
         let mut configured = HashMap::<&str, &Spec>::new();
@@ -306,21 +331,6 @@ pub(in crate::plugins) fn compose(
             if spec.top_level {
                 roots.push(name);
             }
-            let node = pending
-                .entry(name.to_owned())
-                .or_insert_with(|| initial(spec, name));
-            node.top_level |= spec.top_level;
-            if node.source != spec.source {
-                conflict(node, None, spec);
-                continue;
-            }
-            if !spec.bare
-                && let Some(previous) = configured.insert(name, spec)
-                && !equivalent(previous, spec, names)
-            {
-                conflict(node, Some(previous), spec);
-                continue;
-            }
             let origin = Arc::new(Origin {
                 root: input.root.clone(),
                 file: spec
@@ -329,22 +339,53 @@ pub(in crate::plugins) fn compose(
                     .unwrap_or(&spec.origin)
                     .to_owned(),
             });
+            let recommendation = input.recommendations.get(name).filter(|entry| {
+                !personal && matches!(&spec.source,Source::Git(url) if url == &entry.source)
+            });
+            claims.entry(name).or_default().push(Claim {
+                spec,
+                origin: origin.clone(),
+                consumer: consumer[i],
+                personal: *personal,
+                recommendation,
+            });
+            if choices
+                .get(name)
+                .is_some_and(|choice| choice.source != spec.source)
+            {
+                continue;
+            }
+            let node = pending
+                .entry(name.to_owned())
+                .or_insert_with(|| initial(spec, name));
+            node.top_level |= spec.top_level;
+            if node.source != spec.source {
+                continue;
+            }
+            if !spec.bare
+                && let Some(previous) = configured.insert(name, spec)
+                && !equivalent(previous, spec, names)
+            {
+                conflict(node, previous, spec);
+                continue;
+            }
             let history = histories.entry(name.to_owned()).or_default();
             apply(node, spec, names, history, &origin);
-            if !spec.top_level
-                && let Some(reference) = &spec.requested
-            {
-                requirements.push((name, reference, origin));
-            }
         }
     }
-    // A replacement may reset owner advice. An explicit requirement from a
-    // retained consumer must still hold regardless of the declaration order.
-    for (name, reference, origin) in requirements {
-        let node = pending.get_mut(name).unwrap();
-        request(node, histories.get_mut(name).unwrap(), reference, &origin);
-    }
     for node in pending.values_mut() {
+        let history = histories.get_mut(&node.name).unwrap();
+        if !node.enabled {
+            node.dependencies.clear();
+        }
+        if let Err(message) =
+            selection::select(node, history, &claims[node.name.as_str()], &mut graph)
+        {
+            graph
+                .selection_errors
+                .insert(node.name.clone(), message.clone());
+            node.error = Some(message);
+        }
         if node.cmd.len() + node.event.len() + node.keys.len() > MAX_TRIGGERS {
             node.error.get_or_insert_with(|| {
                 format!(

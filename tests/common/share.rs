@@ -6,6 +6,99 @@ use super::remote;
 const INSTALL: &str = r#"require("plug").setup({ "alice/waiting.orbmux" })"#;
 
 #[test]
+fn source_conflict_keeps_the_live_command_and_requires_new_consent() {
+    // Both URLs serve the exact same commit. Only the source identity changes.
+    let repo = Repo::new();
+    let commit = repo.commit("plugin/waiting.lua", WAITING);
+    let mut orb = Orb::new();
+    let config = plug::config(&orb.dir);
+    let dir = config.join("lua/plugins");
+    fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("first.lua");
+    let new = dir.join("second.lua");
+    fs::write(&old, "return {'alice/waiting.orbmux'}").unwrap();
+    orb.start();
+    let tm = remote(&orb, &repo);
+    tm.approve("install");
+    let lock = config.join("plug-lock.json");
+    let approvals = orb.dir.join("state/orbmux/plug/approvals.json");
+    let installed = || (fs::read(&lock).unwrap(), fs::read(&approvals).unwrap());
+    let before = installed();
+    let storage_id = |success| super::run(&orb, &repo, &["storage-id", "waiting.orbmux"], success);
+    assert!(storage_id(true).contains("alice/waiting.orbmux"));
+    let pane = tm.dashboard(&orb, &[]);
+    let waiting = || {
+        tm.shows(&pane, "[0] default");
+        tm.command(&pane, "Waiting");
+        tm.shows(&pane, "Waiting for you · 0");
+        tm.keys(&pane, &["q"]);
+    };
+    waiting();
+
+    fs::write(
+        &new,
+        "return {{'bob/waiting.orbmux',opts={note='PRIVATE_OPTION'}}}",
+    )
+    .unwrap();
+    for (args, success) in [
+        (&["health"][..], true),
+        (&["install", "waiting.orbmux"][..], false),
+        (&["clean", "waiting.orbmux"][..], false),
+    ] {
+        let report = super::run(&orb, &repo, args, success);
+        for expected in [
+            "first.lua",
+            "second.lua",
+            "alice/waiting.orbmux",
+            "bob/waiting.orbmux",
+            "--clean",
+        ] {
+            assert!(report.contains(expected), "{report}");
+        }
+        assert!(!report.contains("PRIVATE_OPTION"), "{report}");
+    }
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "waiting.orbmux");
+    assert!(!tm.capture(&pane).contains("PRIVATE_OPTION"));
+    tm.keys(&pane, &["Escape"]);
+    waiting();
+    assert_eq!(installed(), before);
+
+    // A cold client must report the conflict instead of replaying the old setup.
+    let cold = tm.dashboard(&orb, &[]);
+    tm.shows(&cold, "--clean");
+    tm.shows(&cold, "first.lua");
+    tm.shows(&cold, "second.lua");
+    assert!(!tm.capture(&cold).contains("PRIVATE_OPTION"));
+    assert_eq!(installed(), before);
+
+    fs::remove_file(old).unwrap();
+    fs::write(&new, "return {{'bob/waiting.orbmux',resolve=true,api=99}}").unwrap();
+    let blocked = super::run(&orb, &repo, &["install", "waiting.orbmux"], false);
+    for expected in ["waiting.orbmux", "API", "99", "second.lua"] {
+        assert!(blocked.contains(expected), "{blocked}");
+    }
+    assert!(!blocked.contains("pending confirmation"));
+    assert_eq!(installed(), before);
+
+    fs::write(new, "return {{'bob/waiting.orbmux',resolve=true,api=1}}").unwrap();
+    storage_id(false);
+    let review = tm.review("install");
+    tm.shows(&review, "Replacement pending");
+    tm.shows(&review, "bob/waiting.orbmux");
+    tm.shows(&review, &commit);
+    tm.answer(&review, "n", false);
+    assert_eq!(installed(), before);
+    storage_id(false);
+    tm.approve("install");
+    let entry = &super::lock(&orb)["plugins"]["waiting.orbmux"];
+    assert_eq!(entry["commit"], commit);
+    assert_eq!(entry["source"], "https://github.com/bob/waiting.orbmux.git");
+    assert_ne!(installed().1, before.1);
+    assert!(storage_id(true).contains("bob/waiting.orbmux"));
+}
+
+#[test]
 fn portable_board_help_is_available_before_installation() {
     let mut orb = Orb::new();
     orb.start();

@@ -419,6 +419,14 @@ pub fn preview(roots: &Roots, action: Action, name: Option<&str>) -> Result<Plan
         plan.lines = health(roots);
         return Ok(plan);
     }
+    if let Some(reason) = graph.selection_error() {
+        // A reload still has to recheck live grants and report recovery.
+        // Never propose grants, fetch, or rewrite the lock for this graph,
+        // including through a named operation or a clean.
+        ensure!(action == Action::Reload, "Blocked: {reason}");
+        plan.lines.push(reason.to_owned());
+        return Ok(plan);
+    }
     let names = if action == Action::Clean {
         if let Some(name) = name {
             ensure!(plan.old.plugins.contains_key(name), "unknown plugin {name}");

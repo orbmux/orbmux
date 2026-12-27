@@ -86,6 +86,9 @@ impl std::fmt::Display for InvalidHome {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Declarations {
     pub(super) root: PathBuf,
+    // Supplied by a distribution snapshot. A personal lock is installed
+    // state, never an upstream recommendation or permission to run code.
+    pub(super) recommendations: BTreeMap<String, super::store::Entry>,
     pub(super) specs: Vec<Spec>,
     pub(super) diagnostics: Vec<String>,
     pub(super) placements: BTreeMap<String, Placement>,
@@ -115,7 +118,10 @@ pub(super) struct Spec {
     pub top_level: bool,
     pub bare: bool,
     pub error: Option<String>,
+    pub selection_error: Option<String>,
     pub inherit: Option<bool>,
+    pub resolve: Option<bool>,
+    pub api: Option<u32>,
     pub enabled: Option<bool>,
     pub pin: Option<bool>,
     pub dev: Option<bool>,
@@ -142,7 +148,10 @@ impl Spec {
             top_level: true,
             bare: false,
             error: None,
+            selection_error: None,
             inherit: None,
+            resolve: None,
+            api: None,
             enabled: None,
             pin: None,
             dev: None,
@@ -154,6 +163,31 @@ impl Spec {
             opts: None,
             dependencies: None,
         }
+    }
+
+    fn read_selection(&mut self, t: &Table) -> Result<()> {
+        self.resolve = flag(t, "resolve")?;
+        ensure!(
+            self.top_level || self.resolve != Some(true),
+            "resolve requires a top-level declaration"
+        );
+        self.api = match t.raw_get::<Value>("api")? {
+            Value::Nil => None,
+            Value::Integer(n) if (1..=i64::from(u32::MAX)).contains(&n) => Some(n as u32),
+            _ => bail!("api must be a positive integer"),
+        };
+        for kind in ["branch", "tag", "commit"] {
+            if let Some(reference) = field(t, kind)? {
+                ensure!(
+                    matches!(self.source, Source::Git(_)) && self.requested.is_none(),
+                    "choose at most one Git ref"
+                );
+                let requested = format!("{kind}:{reference}");
+                validate_ref(&requested)?;
+                self.requested = Some(requested);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -524,7 +558,7 @@ impl Reader<'_> {
                 + usize::from(url.is_some())
                 + usize::from(!first.is_nil());
             ensure!(sources == 1, "choose exactly one repository, url or dir");
-            node.bare = fields(
+            let count = fields(
                 &t,
                 &[
                     "url",
@@ -535,6 +569,8 @@ impl Reader<'_> {
                     "commit",
                     "enabled",
                     "inherit",
+                    "resolve",
+                    "api",
                     "pin",
                     "dev",
                     "dependencies",
@@ -545,7 +581,19 @@ impl Reader<'_> {
                     "main",
                 ],
                 1,
-            )? == 1;
+            )?;
+            if let Err(error) = node.read_selection(&t) {
+                node.selection_error = Some(error.to_string());
+                return Err(error);
+            }
+            // A dependency can constrain its owner's version and API without
+            // providing a second set of settings for that owner.
+            node.bare = count == 1
+                || (!node.top_level
+                    && count
+                        == 1 + usize::from(node.alias.is_some())
+                            + usize::from(node.requested.is_some())
+                            + usize::from(node.api.is_some()));
             node.inherit = flag(&t, "inherit")?;
             node.enabled = flag(&t, "enabled")?;
             node.pin = flag(&t, "pin")?;
@@ -554,17 +602,6 @@ impl Reader<'_> {
                 node.dev.is_none() || dir.is_some(),
                 "dev requires a local dir"
             );
-            for kind in ["branch", "tag", "commit"] {
-                if let Some(reference) = field(&t, kind)? {
-                    ensure!(
-                        dir.is_none() && node.requested.is_none(),
-                        "choose at most one Git ref"
-                    );
-                    let requested = format!("{kind}:{reference}");
-                    validate_ref(&requested)?;
-                    node.requested = Some(requested);
-                }
-            }
             if let Some(main) = field(&t, "main")? {
                 ensure!(main.split('.').all(valid_component), "invalid main module");
                 node.main = Some(main);

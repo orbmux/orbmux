@@ -66,8 +66,27 @@ With no root init.lua, Plug reads lua/plugins/init.lua first if present, then th
 
 Run :Plug install and review the board, library and revisions before confirming. Open :Kanban or press your prefix then K. Edit your copy and run :Plug reload. Updates leave the file alone.
 
-Keep runnable personal scripts in plugin/. See also  getting-started, checkhealth, reload"#,
+Keep runnable personal scripts in plugin/. See also  getting-started, checkhealth, resolution, reload"#,
         example: example!("examples/portable/lua/plugins/kanban.lua"),
+    },
+    Topic {
+        name: "resolution",
+        aliases: &["resolve", "source conflict", "version conflict", "api requirement"],
+        summary: "Resolve plugin source and version conflicts",
+        body: r#"Run orbmux plug health in a shell or :Plug health in a normal client. Compare both files, sources and revisions. Merge duplicate settings in your profile. To keep both repositories, give each a distinct name.
+
+An unresolved conflict keeps the lock intact. A failed reload keeps the previous authorized setup. On restart Plug reads the current files. Run orbmux --clean to skip user Lua while you repair them.
+
+Current clients read one configuration root. Distribution installation is planned. Across roots, only your personal top-level declaration can settle a conflict between distributions. Use resolve = true with the chosen source. For competing versions or recommended commits, also choose one branch, tag or commit.
+
+{ "team/kanban.orbmux", name = "kanban", resolve = true, tag = "v2", api = 1 }
+
+This example uses a fictional source. If a plugin needs another source or fixed revision, give its dependency a distinct alias or edit the requirement. Review replacements with :Plug install. Private grants stay with the original source.
+
+The optional api field takes a positive integer matching orb.api_version, currently 1. For a mismatch, choose a compatible plugin release or client. Press e for the LuaLS fields.
+
+See also  portable, checkhealth, orb.api_version, reload"#,
+        example: example!("docs/lua/plug.lua"),
     },
     Topic {
         name: "authoring",
@@ -86,7 +105,7 @@ Local approval required? Run :Plug install and review the exact directory. In a 
 
 In the playground only the selected local project and explicit dependencies participate. Use orbmux plug health in a shell for profile paths and declarations.
 
-See also  authoring, reload, dev, neovim",
+See also  authoring, resolution, reload, dev, neovim",
         example: WAITING,
     },
     Topic {
@@ -1450,7 +1469,7 @@ if orb.ui.statusline then
   orb.ui.statusline(formatter)
 end
 
-The example checks the version before registering a command and an event listener.",
+The example checks the version before registering a command and an event listener. Set api = 1 in a plugin declaration to require API major 1 before loading. See :help resolution.",
         example: RECENT,
     },
 ];

@@ -1,9 +1,9 @@
 //! Merge repeated declarations, then visit dependencies before each owner.
 mod composition;
-use super::config::Declarations;
+use super::{config::Declarations, store};
 use composition::Origins;
 pub(super) use composition::compose;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -72,12 +72,18 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub groups: Vec<Vec<String>>,
     pub diagnostics: Vec<String>,
+    pub(super) selection_errors: BTreeMap<String, String>,
+    pub(super) recommendations: BTreeMap<String, store::Entry>,
     local_roots: HashMap<String, PathBuf>,
     // Keep provenance out of Node equality and reload decisions.
     pub(super) origins: HashMap<String, Arc<Origins>>,
 }
 
 impl Graph {
+    pub(super) fn selection_error(&self) -> Option<&str> {
+        self.selection_errors.values().next().map(String::as_str)
+    }
+
     pub fn get(&self, name: &str) -> Option<&Node> {
         self.nodes.iter().find(|node| node.name == name)
     }
@@ -330,3 +336,6 @@ mod tests {
 
 #[cfg(test)]
 mod composition_tests;
+
+#[cfg(test)]
+mod selection_tests;

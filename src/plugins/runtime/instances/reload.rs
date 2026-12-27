@@ -80,6 +80,9 @@ impl Instances {
             profile = (graph::resolve(&config::read(roots)?), store::read(roots)?);
             (&profile.0, &profile.1)
         };
+        if let Some(message) = graph.selection_error() {
+            anyhow::bail!("{message}");
+        }
         ensure!(
             graph.nodes == info.graph.nodes,
             "plugin declarations changed · review with :Plug reload"
@@ -300,19 +303,52 @@ impl Instances {
         } else {
             config::read(roots).ok().map(|input| graph::resolve(&input))
         };
+        self.revoke_against(roots, info, leases, graph.as_ref())
+    }
+
+    pub(in crate::plugins::runtime) fn revoke_against(
+        &mut self,
+        roots: &Roots,
+        info: &Registry,
+        leases: &Leases,
+        graph: Option<&Graph>,
+    ) -> BTreeSet<String> {
+        // Even enabled and dependency edges can come from whichever rejected
+        // source sorted first. Only the live graph identifies what to keep.
+        let mut disputed: BTreeSet<_> = graph
+            .into_iter()
+            .flat_map(|g| g.selection_errors.keys().cloned())
+            .collect();
+        let mut retained: BTreeSet<_> = disputed
+            .iter()
+            .filter(|id| self.entries.get(*id).is_some_and(|e| e.plugin.is_some()))
+            .cloned()
+            .collect();
+        for node in info.graph.nodes.iter().rev() {
+            if retained.contains(&node.name) {
+                retained.extend(node.dependencies.iter().cloned());
+            }
+        }
         let mut revoked = BTreeSet::new();
         for node in &info.graph.nodes {
             let Some(entry) = self.entries.get(&node.name) else {
                 continue;
             };
-            let still_configured = graph.as_ref().is_none_or(|graph| {
-                graph.get(&node.name).is_some_and(|next| {
-                    next.enabled
-                        && next.source == node.source
-                        && next.dependencies == node.dependencies
-                })
-            });
+            // Only a live VM can be retained. Starting a deferred consumer
+            // could read new code from a disputed dependency.
+            if node.dependencies.iter().any(|id| disputed.contains(id)) {
+                disputed.insert(node.name.clone());
+            }
+            let still_configured = retained.contains(&node.name)
+                || graph.is_none_or(|graph| {
+                    graph.get(&node.name).is_some_and(|next| {
+                        next.enabled
+                            && next.source == node.source
+                            && next.dependencies == node.dependencies
+                    })
+                });
             if !still_configured
+                || (entry.plugin.is_none() && disputed.contains(&node.name))
                 || node
                     .dependencies
                     .iter()

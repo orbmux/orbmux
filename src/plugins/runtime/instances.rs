@@ -659,6 +659,9 @@ pub fn validate(
     graph: &Graph,
     paths: &BTreeMap<String, PathBuf>,
 ) -> Result<()> {
+    if let Some(message) = graph.selection_error() {
+        anyhow::bail!("{message}");
+    }
     let mut candidates = Instances::default();
     for node in &graph.nodes {
         if let Some(path) = paths.get(&node.name) {

@@ -8,6 +8,8 @@ local plug = {}
 ---@field name? string Local alias used by roles and Plug.
 ---@field dev? boolean Watch Lua edits in an approved local dir. Defaults to false. See :help dev.
 ---@field inherit? boolean Set false to replace this plugin's settings and dependencies from earlier configuration roots. Defaults to true.
+---@field resolve? boolean Set true on a personal top-level declaration to select its source. For version conflicts also specify branch, tag or commit. See :help resolution.
+---@field api? integer Required client API major, a positive integer matching orb.api_version.
 ---@field [string] any Other options are described in the plugin guide.
 
 ---@param plugins string|(string|OrbPluginSpec)[]
