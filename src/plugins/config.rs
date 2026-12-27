@@ -207,13 +207,15 @@ impl Reader<'_> {
 
     fn source(&mut self, path: &Path) -> Result<&[u8]> {
         let target = self.confined(path)?;
-        let info = target.metadata()?;
+        let file = path.strip_prefix(&self.roots.config).unwrap_or(path);
+        let location = || file.display().to_string();
+        let info = target.metadata().with_context(location)?;
         ensure!(
             info.is_file() && info.len() <= self.remaining as u64,
             "invalid or oversized Lua file: {}",
             path.display()
         );
-        let bytes = fs::read(&target)?;
+        let bytes = fs::read(&target).with_context(location)?;
         self.remaining = self
             .remaining
             .checked_sub(bytes.len())
@@ -308,14 +310,19 @@ impl Reader<'_> {
             })?,
         )?;
         if let Some(init) = init {
-            lua::load(&lua, self.source(init)?, init).exec()?;
+            lua::load(&lua, self.source(init)?, init)
+                .exec()
+                .map_err(|e| lua_error(Path::new("init.lua"), &e))?;
             match lua.named_registry_value::<Value>("specs")? {
                 Value::Nil => (),
                 Value::String(module) => self.import(&module.to_str()?)?,
                 specs => self.specs(specs, init)?,
             }
         } else {
-            self.import("plugins")?;
+            // An implicit setup("plugins") also consumes the one setup call.
+            let module = "plugins";
+            lua.set_named_registry_value("specs", module)?;
+            self.import(module)?;
         }
         self.input.dashboard = ProviderChoice::read(&lua, "dashboard")?;
         self.input.reader = ProviderChoice::read(&lua, "reader").context("plug.reader")?;
@@ -1101,6 +1108,55 @@ mod tests {
         fs::remove_file(&init)?;
         std::os::unix::fs::symlink("missing.lua", &init)?;
         assert!(read(&roots).is_err(), "a broken root is still explicit");
+        Ok(())
+    }
+
+    #[test]
+    fn portable_directory_rejects_a_second_setup_like_explicit_import() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().join("config"),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        let dir = roots.config.join("lua/plugins");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("board.lua"),
+            "require('plug').setup({'alice/hidden'}) return {'alice/board'}",
+        )?;
+        let automatic = read(&roots);
+        fs::write(
+            roots.config.join("init.lua"),
+            "require('plug').setup('plugins')",
+        )?;
+        for result in [automatic, read(&roots)] {
+            let error = format!("{:#}", result.unwrap_err());
+            assert!(error.contains("lua/plugins/board.lua"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn portable_directory_identifies_an_unreadable_file() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().join("config"),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        let dir = roots.config.join("lua/plugins");
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("board.lua");
+        fs::write(&file, "return {}")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0))?;
+        // A privileged test runner can still read a mode-000 file.
+        if fs::File::open(&file).is_err() {
+            let error = format!("{:#}", read(&roots).unwrap_err());
+            assert!(error.contains("lua/plugins/board.lua"), "{error}");
+        }
         Ok(())
     }
 

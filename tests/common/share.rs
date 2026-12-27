@@ -81,6 +81,20 @@ esac
     assert!(!config.join("plug-lock.json").exists());
     fs::remove_file(&root).unwrap();
 
+    let review = tm.review("install");
+    fs::write(&root, "error('PRIVATE_ROOT_MARKER')").unwrap();
+    let response = tm.answer(&review, "y", false);
+    let history = fs::read_to_string(orb.dir.join("state/orbmux/plug/history.log")).unwrap();
+    for text in [response, history] {
+        assert!(
+            text.contains("stale") && text.contains("init.lua:1"),
+            "{text}"
+        );
+        assert!(!text.contains("PRIVATE_ROOT_MARKER"), "{text}");
+    }
+    assert!(!config.join("plug-lock.json").exists());
+    fs::remove_file(&root).unwrap();
+
     let pane = tm.dashboard(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.command(&pane, "Plug install");
