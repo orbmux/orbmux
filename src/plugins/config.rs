@@ -2,6 +2,7 @@
 //! review-time drift checks, including files that return an empty list.
 mod attachment;
 mod connections;
+mod interfaces;
 mod layout;
 mod style;
 mod tab;
@@ -9,6 +10,7 @@ mod window;
 
 pub use attachment::Attachment;
 pub use connections::Connections;
+pub(super) use interfaces::compose_interfaces;
 pub use layout::{
     Layout, LayoutKind, LayoutNode, MAX_SPLIT_DEPTH, MAX_WINDOWS, MIN_WINDOW_HEIGHT,
     MIN_WINDOW_WIDTH,
@@ -57,6 +59,18 @@ impl ProviderChoice {
                 Ok(Some(Self::Plugin(Dashboard::parse(&spec, role)?)))
             }
             Value::Boolean(false) => Ok(Some(Self::Disabled)),
+            Value::String(name) if name.as_bytes() == b"bundled" => {
+                let plugin = match role {
+                    "dashboard" => super::BUNDLED_DASHBOARD_ID,
+                    "reader" => super::BUNDLED_READER_ID,
+                    "composer" => super::BUNDLED_COMPOSER_ID,
+                    _ => unreachable!(),
+                };
+                Ok(Some(Self::Plugin(Dashboard {
+                    plugin: plugin.into(),
+                    view: role.into(),
+                })))
+            }
             _ => Ok(None),
         }
     }
@@ -96,6 +110,7 @@ pub struct Declarations {
     pub(super) distributions: Vec<Distribution>,
     pub(super) layers: Vec<Declarations>,
     pub(super) resolved_lock: Option<super::store::Lock>,
+    pub(super) reviewed: BTreeMap<String, super::trust::Identity>,
     // One layer can be reachable through several reviewed configurations.
     pub(super) publishers: BTreeSet<String>,
     pub(super) published: BTreeMap<String, Vec<(PathBuf, super::store::Entry)>>,
@@ -110,6 +125,9 @@ pub struct Declarations {
     pub(super) tabs: TabConfig,
     pub(super) connections: Option<Connections>,
     pub(super) attachment: Option<Attachment>,
+    pub(super) connections_source: Option<String>,
+    pub(super) attachment_source: Option<String>,
+    pub(super) interface_files: BTreeMap<&'static str, PathBuf>,
     files: BTreeMap<PathBuf, (PathBuf, Vec<u8>)>,
     listings: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub(super) local_paths: BTreeMap<PathBuf, Option<PathBuf>>,
@@ -258,6 +276,7 @@ pub fn read(roots: &Roots) -> Result<Declarations> {
 // publisher in diagnostics and must never be treated as a local directory.
 pub(super) fn downloaded(source: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Result<Declarations> {
     let mut portable = false;
+    let mut scripts = false;
     ensure!(
         files.len() <= MAX_DISTRIBUTION_FILES,
         "too many distribution files"
@@ -269,11 +288,7 @@ pub(super) fn downloaded(source: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Re
             "unsafe distribution path"
         );
         if path.extension().is_some_and(|ext| ext == "lua") {
-            ensure!(
-                !path.starts_with("plugin"),
-                "{} · distribution scripts are unsupported · publish a separate Git plugin",
-                path.display(),
-            );
+            scripts |= path.parent() == Some(Path::new("plugin"));
             portable |= path.parent() == Some(Path::new("lua/plugins"));
         }
     }
@@ -282,13 +297,15 @@ pub(super) fn downloaded(source: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Re
         reader
             .init(Some(&reader.input.root.join("init.lua")))
             .context("init.lua")?;
+    } else if portable {
+        reader.init(None)?;
     } else {
         ensure!(
-            portable,
-            "distribution requires init.lua or lua/plugins/*.lua"
+            scripts,
+            "distribution requires init.lua, lua/plugins/*.lua or plugin/*.lua"
         );
-        reader.init(None)?;
     }
+    super::distribution::scripts(source, files, &mut reader.input)?;
     Ok(reader.input)
 }
 
@@ -449,6 +466,7 @@ impl<'a> Reader<'a> {
                             "expected one {name}(rules) call"
                         )));
                     }
+                    interfaces::record(lua, slot);
                     lua.set_named_registry_value(slot, rules)
                 })?,
             )?;
@@ -464,8 +482,20 @@ impl<'a> Reader<'a> {
                     } else if lua.set_app_data(InvalidHome(name)).is_some() {
                         return Err(mlua::Error::runtime("choose one dashboard or layout"));
                     }
+                    interfaces::record(
+                        lua,
+                        match name {
+                            "layout" | "dashboard" => "home",
+                            _ => name,
+                        },
+                    );
                     match args.pop_front().filter(|_| args.is_empty()) {
                         Some(Value::Table(spec)) => lua.set_named_registry_value(name, spec),
+                        Some(Value::String(value))
+                            if name != "layout" && value.as_bytes() == b"bundled" =>
+                        {
+                            lua.set_named_registry_value(name, value)
+                        }
                         Some(Value::Boolean(false)) if name != "layout" => {
                             lua.set_named_registry_value(name, false)
                         }
@@ -473,24 +503,13 @@ impl<'a> Reader<'a> {
                             Err(mlua::Error::runtime("layout expects one table"))
                         }
                         _ => Err(mlua::Error::runtime(format!(
-                            "{name} expects one table or false"
+                            "{name} expects one table, 'bundled' or false"
                         ))),
                     }
                 })?,
             )?;
         }
         Ok(())
-    }
-
-    fn execution_error(&self, file: &Path, error: &mlua::Error) -> anyhow::Error {
-        let error = lua_error(file, error);
-        if self.snapshot.is_some() {
-            error.context(
-                "distributions support only plug.setup · move interface calls to personal init.lua",
-            )
-        } else {
-            error
-        }
     }
 
     fn init(&mut self, init: Option<&Path>) -> Result<()> {
@@ -505,9 +524,8 @@ impl<'a> Reader<'a> {
                 lua.set_named_registry_value("specs", specs)
             })?,
         )?;
-        if self.snapshot.is_none() {
-            Self::interfaces(&lua, &plug)?;
-        }
+        Self::interfaces(&lua, &plug)?;
+        lua.set_app_data(interfaces::Origins::default());
         lua.globals().set(
             "require",
             lua.create_function(move |_, name: String| {
@@ -518,9 +536,10 @@ impl<'a> Reader<'a> {
             })?,
         )?;
         if let Some(init) = init {
+            interfaces::enter(&lua, init);
             lua::load(&lua, self.source(init)?, init)
                 .exec()
-                .map_err(|e| self.execution_error(Path::new("init.lua"), &e))?;
+                .map_err(|e| lua_error(Path::new("init.lua"), &e))?;
             match lua.named_registry_value::<Value>("specs")? {
                 Value::Nil => (),
                 Value::String(module) => self.import(&module.to_str()?)?,
@@ -532,9 +551,7 @@ impl<'a> Reader<'a> {
             lua.set_named_registry_value("specs", module)?;
             self.import(module)?;
         }
-        if self.snapshot.is_some() {
-            return lua::check_budget(&lua);
-        }
+        self.input.interface_files = lua.remove_app_data::<interfaces::Origins>().unwrap().files;
         self.input.dashboard = ProviderChoice::read(&lua, "dashboard")?;
         self.input.reader = ProviderChoice::read(&lua, "reader").context("plug.reader")?;
         self.input.composer = ProviderChoice::read(&lua, "composer").context("plug.composer")?;
@@ -548,12 +565,10 @@ impl<'a> Reader<'a> {
             self.input.attachment = Some(Attachment::parse(&spec).context("plug.attach")?);
         }
         if let Some(spec) = lua.named_registry_value::<Option<Table>>("style")? {
-            self.input.styles = Styles::parse(&spec, &self.input).context("init.lua plug.style")?;
+            self.input.styles = Styles::parse(&spec).context("init.lua plug.style")?;
         }
         if let Some(spec) = lua.named_registry_value::<Option<Table>>("connect")? {
-            self.input.connections = Some(
-                Connections::parse(&spec, self.input.layout.as_ref()).context("plug.connect")?,
-            );
+            self.input.connections = Some(Connections::parse(&spec).context("plug.connect")?);
         }
         if let Some(rules) = lua.named_registry_value::<Option<Table>>("placements")? {
             for entry in rules.pairs::<Value, Value>() {
@@ -579,6 +594,9 @@ impl<'a> Reader<'a> {
                 self.input.placements.insert(name, placement);
             }
         }
+        if self.snapshot.is_none() && self.input.distributions.is_empty() {
+            compose_interfaces(&mut self.input)?;
+        }
         lua::check_budget(&lua)
     }
 
@@ -603,11 +621,12 @@ impl<'a> Reader<'a> {
             }
             self.imports.push(target);
             let lua = self.lua.clone();
+            interfaces::enter(&lua, &path);
             let specs = lua::load(&lua, self.source(&path)?, &path)
                 .eval::<Value>()
                 .map_err(|e| {
                     let file = path.strip_prefix(&self.input.root).unwrap_or(&path);
-                    self.execution_error(file, &e)
+                    lua_error(file, &e)
                 })?;
             self.specs(specs, &path)
                 .with_context(|| path.display().to_string())?;
@@ -703,7 +722,7 @@ impl<'a> Reader<'a> {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .context("invalid dir basename")?,
-            Source::Personal(_) | Source::Bundled => unreachable!(),
+            Source::Personal(_) | Source::Script { .. } | Source::Bundled => unreachable!(),
         }
         .trim_end_matches(".git");
         let mut node = Spec::new(base.to_owned(), source, origin.to_owned());

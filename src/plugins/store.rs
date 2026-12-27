@@ -176,7 +176,11 @@ fn check_dir(path: &Path) -> Result<()> {
 }
 
 pub fn snapshot(roots: &Roots, entry: &Entry) -> Result<PathBuf> {
-    verify(roots, entry, None)
+    verify(roots, entry, None).map(|(tree, _)| tree)
+}
+
+pub(super) fn verified_digest(roots: &Roots, entry: &Entry) -> Result<String> {
+    verify(roots, entry, None).map(|(_, hash)| hash)
 }
 
 // The runtime keeps exactly the bytes covered by the verified digest, even for
@@ -184,14 +188,14 @@ pub fn snapshot(roots: &Roots, entry: &Entry) -> Result<PathBuf> {
 pub fn verified_sources(
     roots: &Roots,
     entry: &Entry,
-) -> Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>)> {
+) -> Result<(PathBuf, BTreeMap<PathBuf, Vec<u8>>, String)> {
     let mut sources = BTreeMap::new();
-    let tree = verify(roots, entry, Some(&mut sources))?;
+    let (tree, hash) = verify(roots, entry, Some(&mut sources))?;
     sources.retain(|name, _| {
         name.extension().is_some_and(|ext| ext == "lua")
             && (name.starts_with("plugin") || name.starts_with("lua"))
     });
-    Ok((tree.canonicalize()?, sources))
+    Ok((tree.canonicalize()?, sources, hash))
 }
 
 pub(super) fn tree_digest(tree: &Path) -> Result<String> {
@@ -210,7 +214,7 @@ fn verify(
     roots: &Roots,
     entry: &Entry,
     sources: Option<&mut BTreeMap<PathBuf, Vec<u8>>>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, String)> {
     let dir = directory(roots, entry);
     check_dir(&roots.data)?;
     check_dir(dir.parent().unwrap())?;
@@ -224,7 +228,7 @@ fn verify(
             && recorded.hash == tree_hash(&tree, sources)?,
         "snapshot does not match approved revision"
     );
-    Ok(tree)
+    Ok((tree, recorded.hash))
 }
 
 #[derive(Serialize, Deserialize)]

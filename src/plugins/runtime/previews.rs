@@ -30,6 +30,11 @@ impl Access {
                 .to_string(),
             Source::Local(_) => root.path.display().to_string(),
             Source::Git(url) => format!("{url} {}", root.commit.as_deref().unwrap_or_default()),
+            Source::Script { source, path } => format!(
+                "{source} · {} · {}",
+                path.display(),
+                root.commit.as_deref().unwrap_or_default()
+            ),
         };
         Self {
             state: Arc::default(),

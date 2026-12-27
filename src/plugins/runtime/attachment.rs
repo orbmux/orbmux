@@ -9,7 +9,8 @@ use tokio::sync::oneshot;
 
 const BUDGET: Duration = Duration::from_millis(100);
 const EXPIRED: &str = "OrbAttached timed out";
-const UNAVAILABLE: &str = "OrbAttached requires a loaded personal script";
+const UNAVAILABLE: &str =
+    "OrbAttached requires a loaded personal script or the declaring distribution's reviewed script";
 const PREPARATION: Duration = Duration::from_millis(300);
 const LAYOUT_ERROR: &str = "OrbAttached layout unavailable";
 
@@ -128,10 +129,16 @@ impl Registry {
 impl Worker {
     fn attachment_script(&self) -> Result<&Plugin> {
         let policy = self.info.attachment.as_ref().context(UNAVAILABLE)?;
+        self.check_routing_grant(&policy.script)?;
         self.instances
             .entries
             .get(&policy.script)
-            .filter(|entry| matches!(entry.node.source, Source::Personal(_)))
+            .filter(|entry| {
+                entry
+                    .node
+                    .source
+                    .routes_for(self.info.attachment_source.as_deref())
+            })
             .and_then(|entry| entry.plugin.as_ref())
             .filter(|plugin| !plugin.previews.retired())
             .context(UNAVAILABLE)
@@ -175,6 +182,7 @@ impl Preparation {
         let mut prepared = Prepared::default();
         for (slot, home) in &homes {
             self.check()?;
+            worker.check_routing_grant(&home.plugin)?;
             let decl = if let Some(cached) = worker.prepared.get(slot) {
                 cached
             } else {
@@ -205,11 +213,13 @@ impl Preparation {
         self.check()?;
         worker.attachment_script()?;
         for (_, home) in &homes {
+            worker.check_routing_grant(&home.plugin)?;
             ensure!(
                 !worker.callbacks(&home.plugin)?.plugin.previews.retired(),
                 LAYOUT_ERROR
             );
         }
+        self.check()?;
         Ok(prepared)
     }
 }
@@ -264,6 +274,7 @@ impl Request {
                 .capture(plugin, "OrbAttached", callback, error, None)
         })?;
         ensure!(!plugin.previews.retired(), UNAVAILABLE);
+        worker.check_routing_grant(&policy.script)?;
         Ok(if self.context.waiting.is_none() {
             Decision::Resume
         } else {
@@ -293,4 +304,49 @@ fn parse(mut values: MultiValue, policy: &config::Attachment) -> Result<Decision
         }
         _ => anyhow::bail!(INVALID),
     }
+}
+
+#[test]
+fn revoked_while_preparing_a_named_page_cannot_publish_its_documents() -> Result<()> {
+    use crate::plugins::{
+        manager::{self, Action},
+        runtime::{CallbackErrors, tests::distributions::script_profile},
+    };
+    let (_home, roots) = script_profile(
+        "require('plug').attach({script='route.lua',layouts={desk={name='page',plugin='page.lua',view='home'}}})",
+        &[
+            (
+                "plugin/route.lua",
+                "orb.on('OrbAttached', function() return {layout='desk'} end)",
+            ),
+            (
+                "plugin/page.lua",
+                "orb.ui.dashboard('home', function() revoke() return orb.buf.get_or_create('page') end)",
+            ),
+        ],
+    )?;
+    manager::apply(&roots, manager::preview(&roots, Action::Install, None)?)?;
+    let (tx, _rx) = std::sync::mpsc::sync_channel(4);
+    let grants = roots.state.join("approvals.json");
+    let mut worker = Worker::new(roots, false, false, tx, CallbackErrors::default());
+    worker.reload(&[]);
+    let lua = &worker.callbacks("page.lua")?.plugin.lua;
+    let path = grants.clone();
+    lua.globals().set(
+        "revoke",
+        lua.create_function(move |_, ()| {
+            std::fs::write(&path, "[]").map_err(mlua::Error::external)
+        })?,
+    )?;
+    let (reply, mut rx) = oneshot::channel();
+    worker.dispatch(Job::PrepareAttachment(Preparation {
+        generation: worker.info.generation,
+        layout: Some("desk".into()),
+        started: Instant::now(),
+        reply,
+    }));
+    assert_eq!(std::fs::read_to_string(grants)?, "[]");
+    assert!(rx.try_recv()?.is_err());
+    assert!(!worker.prepared.contains_key(&Some("desk/page".to_owned())));
+    Ok(())
 }

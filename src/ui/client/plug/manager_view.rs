@@ -117,18 +117,24 @@ impl ManagerView {
             let name = &node.name;
             let source = match &node.source {
                 Source::Git(url) => url.clone(),
+                Source::Script { source, path } => format!("{source}/{}", path.display()),
                 Source::Bundled => crate::plugins::BUNDLED_DASHBOARD_ID.into(),
                 Source::Local(path) | Source::Personal(path) => path.display().to_string(),
             };
-            let entry = registry.lock.plugins.get(name);
+            let entry = match &node.source {
+                Source::Script { source, .. } => registry.lock.distributions.get(source),
+                _ => registry.lock.plugins.get(name),
+            };
             let error = node
                 .error
                 .as_ref()
                 .or_else(|| registry.diagnostics.iter().find(|line| line.contains(name)));
             let state = if !node.enabled {
                 "Disabled"
-            } else if entry
-                .is_some_and(|entry| entry.source != source || entry.requested != node.requested)
+            } else if !matches!(node.source, Source::Script { .. })
+                && entry.is_some_and(|entry| {
+                    entry.source != source || entry.requested != node.requested
+                })
             {
                 "Replacement pending"
             } else if node.error.is_some() {

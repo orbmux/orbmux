@@ -232,7 +232,7 @@ fn old_cache_and_pending_watches_cannot_outlive_a_local_approval() -> Result<()>
         Source::Local(root.clone()),
         root.join("init.lua"),
     );
-    let store = Store::profile(&roots, node.source.clone(), None);
+    let store = Store::for_source(&roots, node.source.clone(), None, Default::default());
     store
         .backend
         .commit("theme", Some(false.into()), 0)

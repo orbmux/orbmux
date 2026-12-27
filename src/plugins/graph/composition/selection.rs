@@ -57,6 +57,7 @@ impl Claim<'_> {
             Source::Git(url) => short(url, 48),
             Source::Local(path) => short(&path.to_string_lossy(), 48),
             Source::Personal(_) => "personal script".into(),
+            Source::Script { source, .. } => short(source, 48),
             Source::Bundled => "bundled".into(),
         };
         let mut description = format!("{}/{} · {source}", short(root, 16), short(&file, 32));

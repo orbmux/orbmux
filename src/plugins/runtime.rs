@@ -10,6 +10,7 @@ pub(crate) mod dashboard;
 pub(crate) mod debug;
 mod dev;
 mod diagnostics;
+mod distributions;
 mod draft_api;
 pub(crate) mod drafts;
 mod exposed;
@@ -288,8 +289,10 @@ pub struct Registry {
     pub styles: Arc<config::Styles>,
     pub tabs: config::TabConfig,
     pub attachment: Option<config::Attachment>,
+    pub(crate) attachment_source: Option<String>,
     pub attachment_errors: BTreeMap<String, String>,
     pub connections: Option<config::Connections>,
+    pub(crate) connections_source: Option<String>,
     // A revoked factory removes its callbacks immediately. The client keeps
     // the old windows (and any private input) until a valid replacement.
     pub recovering_layout: bool,
@@ -529,6 +532,12 @@ impl Worker {
     }
 
     fn dispatch(&mut self, job: Job) {
+        if !matches!(
+            job,
+            Job::Reload | Job::ReloadKeeping(_) | Job::ReloadLocal(_)
+        ) {
+            self.retire_distribution_callbacks();
+        }
         if !matches!(job, Job::Reload | Job::ReloadKeeping(_)) {
             self.retire_previews(false);
         }
@@ -791,7 +800,7 @@ impl Worker {
         })?;
         let graph = graph::resolve(&input);
         if let Some(message) = graph.selection_error() {
-            self.reject_configuration(Some(&graph));
+            self.reject_configuration(graph.interface_error.is_none().then_some(&graph));
             anyhow::bail!("{message}");
         }
         // Reject edits that would discard a draft before retiring live VMs.
@@ -854,7 +863,9 @@ impl Worker {
                 input.tabs
             },
             attachment: input.attachment.filter(|_| !self.direct_reader),
+            attachment_source: input.attachment_source,
             connections: input.connections.filter(|_| !self.direct_reader),
+            connections_source: input.connections_source,
             placements: input.placements,
             diagnostics: graph.diagnostics.iter().map(|d| plain(d)).collect(),
             graph,
@@ -940,11 +951,15 @@ impl Worker {
                 .entries
                 .get(&links.script)
                 .is_some_and(|entry| {
-                    matches!(entry.node.source, Source::Personal(_)) && entry.plugin.is_some()
+                    entry
+                        .node
+                        .source
+                        .routes_for(info.connections_source.as_deref())
+                        && entry.plugin.is_some()
                 })
         {
             info.diagnostics.push(plain(&format!(
-                "plug.connect: personal script {} unavailable",
+                "plug.connect: routing script {} unavailable",
                 links.script
             )));
             info.connections = None;

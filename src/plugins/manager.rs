@@ -323,6 +323,7 @@ fn source_status(
     match &node.source {
         Source::Bundled => "bundled",
         Source::Personal(_) => "personal script · automatic",
+        Source::Script { .. } => "distribution script · reviewed",
         Source::Local(_) if entry.is_some() => "replacement pending · :Plug install",
         Source::Local(path) => match trust::local(roots, path) {
             Err(_) => {
@@ -522,6 +523,7 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
                     &mut plan.diff,
                     &mut plan.grants,
                 )?;
+                super::distribution::review_interfaces(&input, &mut plan.lines);
                 ensure!(
                     name.is_none() || !plan.needs_confirmation(),
                     "review the complete distribution first with :Plug install"
@@ -745,7 +747,12 @@ fn commit(roots: &Roots, mut plan: Plan) -> Result<Lock> {
                 plan.discovery.check_plugin(name, path)?;
             }
         }
-        super::runtime::validate(roots, &plan.next, &plan.graph, &plan.paths)
+        let scripts = plan.name.is_none()
+            && matches!(
+                plan.action,
+                Action::Install | Action::Sync | Action::Restore
+            );
+        super::runtime::validate(roots, &plan.next, &plan.graph, &plan.paths, scripts)
             .context("plugin validation failed (retry a subset by name)")?;
         recheck(roots, &plan)?;
     }

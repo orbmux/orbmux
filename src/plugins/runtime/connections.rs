@@ -255,6 +255,9 @@ impl<'a> Bus<'a> {
     ) -> Result<()> {
         let recipient = self.plugin(to)?;
         let sender = self.plugin(from)?;
+        if let Source::Client(worker) = self.source {
+            worker.check_routing_grant(&sender.name)?;
+        }
         let visible = &self.window(to).visible;
         ensure!(
             !sender.previews.retired() && !recipient.previews.retired(),
@@ -279,6 +282,12 @@ impl<'a> Bus<'a> {
         input: Input<'_>,
     ) -> Result<()> {
         let plugin = self.plugin(to)?;
+        if let Source::Client(worker) = self.source {
+            worker.check_routing_grant(&self.rules.script)?;
+            if plugin.name != self.rules.script {
+                worker.check_routing_grant(&plugin.name)?;
+            }
+        }
         ensure!(
             self.scope.live() && !plugin.previews.retired(),
             "stale connection"
@@ -319,6 +328,13 @@ impl<'a> Bus<'a> {
         let out = lua.remove_app_data::<Outbox>().unwrap();
         let returned =
             result.map_err(|error| self.errors.capture(plugin, "connection", f, error, None))?;
+        if let Source::Client(worker) = self.source {
+            worker.check_routing_grant(&plugin.name)?;
+        }
+        ensure!(
+            self.scope.live() && !plugin.previews.retired(),
+            "stale connection"
+        );
         if let Recipient::Window(i) = to {
             q.touched.insert(self.scope.windows[i].panel.unwrap());
         }

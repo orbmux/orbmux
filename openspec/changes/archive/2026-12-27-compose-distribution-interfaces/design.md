@@ -15,4 +15,12 @@ Open the chosen dashboard, reader and composer while keeping scripts isolated. A
 
 Use private tmux sockets at 50 and 120 columns. Open a thread from a composed dashboard, return to its pane and compare preserved reader state and draft markers after a rejected layout change.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../docs/tasks/community-plugins.md)
+### Results on 2026-12-27
+
+The [composition tests](../../../../src/plugins/config/distribution_tests.rs) cover two configurations and personal overrides. The [interface guide](../../../../docs/plugins.md#combine-interfaces-from-distributions) and `:help distributions` describe whole policies, placement and style precedence. The explicit role choice `"bundled"` restores a built-in provider. Passing `false` still disables the role.
+
+The [script tests](../../../../src/plugins/runtime/tests/distributions.rs) exercise owner collisions, module isolation and revoked callbacks. [Storage tests](../../../../src/plugins/runtime/storage/view/scripts.rs) check separate local and shared identities, including withdrawal of an importing publisher’s approval. The existing shared storage protocol uses an opaque per-profile identifier for each source and entry path. Lock format version 2 already names the exact approved Git revision.
+
+The [private Git and tmux tests](../../../../tests/distribution_interfaces.rs) install two configurations and override the reader. At 50 and 120 columns, they check a remapped prefix, foreground return, both Ctrl+G exit paths, preservation of a parked draft, a rejected layout, recovery with `--clean` and repair. They also check allowed and denied relays and reject a script that tries to import a personal module.
+
+[Milestone design](../../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../../docs/tasks/community-plugins.md)

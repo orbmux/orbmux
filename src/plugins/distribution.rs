@@ -1,6 +1,7 @@
 //! Resolve ordinary Git configuration roots. Only an interactive manager
 //! review may advance discovery past a newly introduced repository.
 mod bootstrap;
+mod interfaces;
 use super::{
     config::{self, Declarations, Distribution},
     git,
@@ -11,6 +12,7 @@ use super::{
 };
 use anyhow::{Context, Result, ensure};
 pub(super) use bootstrap::Bootstrap;
+pub(super) use interfaces::{check_providers, review_interfaces, scripts};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
@@ -154,11 +156,15 @@ impl Discovery {
         // Every shared root contributes settings once. Its published advice
         // still needs to be evaluated on each independent path to that root.
         for source in &walk.order {
+            input
+                .reviewed
+                .insert(source.clone(), self.snapshots[source].identity());
             let mut layer = self.snapshots[source].input.clone();
             self.compose_paths(&mut layer, &walk.paths[source]);
             input.layers.push(layer);
         }
-        Ok(())
+        config::compose_interfaces(input)?;
+        interfaces::check_owners(input)
     }
 
     fn visit(

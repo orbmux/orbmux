@@ -2,10 +2,9 @@
 //! Each pane owns one cancellation flag and one pair of bounded channels. Even
 //! two views of the same script cannot exchange Lua values or late replies.
 use super::super::{
-    CallbackErrors, Callbacks, Identity, Node, Plugin, Roots, Source, Worker, drafts,
+    CallbackErrors, Callbacks, Node, Plugin, Roots, Source, Worker, drafts,
     regions::{Input, Item, Layout},
     source::Frozen,
-    store, trust,
 };
 pub(crate) use super::direct::Review;
 use super::{direct, identity, offline::Journal, shared::Scope};
@@ -175,7 +174,7 @@ struct Sources {
     source: Source,
     id: String,
     labels: Vec<String>,
-    approvals: Vec<(String, Identity)>,
+    approvals: drafts::Approvals,
     paths: Vec<(PathBuf, PathBuf)>,
     frozen: Vec<Frozen>,
 }
@@ -196,26 +195,7 @@ impl Sources {
         {
             return false;
         }
-        if self.approvals.is_empty() {
-            return true;
-        }
-        let Ok(current) = trust::read(&self.roots) else {
-            return false;
-        };
-        self.approvals.iter().all(|(name, id)| {
-            current.contains(id)
-                && match id {
-                    Identity::Local(_) => true,
-                    Identity::Distribution { .. } => false,
-                    Identity::Git { source, commit } => {
-                        store::read(&self.roots).is_ok_and(|lock| {
-                            lock.plugins
-                                .get(name)
-                                .is_some_and(|pin| pin.source == *source && pin.commit == *commit)
-                        })
-                    }
-                }
-        })
+        self.approvals.verify(&self.roots).is_ok()
     }
 }
 
@@ -225,12 +205,11 @@ impl Worker {
             req.generation == self.info.generation && req.lease.active(),
             "retired request"
         );
-        let (review, roots) = self.private_identity(&req.name)?;
+        let (review, roots, approvals) = self.private_sources(&req.name)?;
         let entry = &self.instances.entries[&req.name];
         let source = entry.buffer_source();
         let owner = entry.node.clone();
         let id = identity::identifier(&self.roots, &source, false)?;
-        let mut approvals = Vec::new();
         let mut paths = Vec::new();
         for name in std::iter::once(&req.name).chain(&owner.dependencies) {
             let entry = self
@@ -246,18 +225,6 @@ impl Worker {
                     paths.push((alias.clone(), path.clone()))
                 }
                 _ => (),
-            }
-            match resolved {
-                Source::Git(source) => approvals.push((
-                    name.clone(),
-                    Identity::Git {
-                        source,
-                        commit: entry.commit().context("missing revision")?.into(),
-                    },
-                )),
-                Source::Local(path) => approvals.push((name.clone(), Identity::Local(path))),
-                Source::Personal(_) => (),
-                Source::Bundled => anyhow::bail!("bundled provider"),
             }
         }
         let frozen = roots
@@ -547,3 +514,6 @@ mod tests {
         assert!(replacement.take_frame().is_none());
     }
 }
+
+#[cfg(test)]
+mod scripts;

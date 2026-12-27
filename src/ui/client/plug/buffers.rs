@@ -468,6 +468,7 @@ impl Browser {
         if let Some(entry) = store.0.get(self.selected) {
             details.push(match &entry.source {
                 Source::Git(url) => url.clone(),
+                Source::Script { source, path } => format!("{source}/{}", path.display()),
                 Source::Bundled => crate::plugins::BUNDLED_DASHBOARD_ID.into(),
                 Source::Local(path) | Source::Personal(path) => path.display().to_string(),
             });

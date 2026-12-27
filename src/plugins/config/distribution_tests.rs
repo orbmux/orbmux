@@ -80,6 +80,35 @@ fn parse(files: &[(&str, &str)]) -> Result<Declarations> {
 }
 
 #[test]
+fn downloaded_interface_choices_include_bundled_and_disabled_roles() -> Result<()> {
+    let input = parse(&[(
+        "init.lua",
+        r#"
+        local p=require('plug')
+        p.dashboard("bundled")
+        p.reader(false)
+        p.composer({plugin="custom",view="input"})
+    "#,
+    )])?;
+    assert_eq!(
+        input.dashboard,
+        Some(ProviderChoice::Plugin(Dashboard {
+            plugin: "bundled/dashboard".into(),
+            view: "dashboard".into(),
+        }))
+    );
+    assert_eq!(input.reader, Some(ProviderChoice::Disabled));
+    assert_eq!(
+        input.composer,
+        Some(ProviderChoice::Plugin(Dashboard {
+            plugin: "custom".into(),
+            view: "input".into(),
+        }))
+    );
+    Ok(())
+}
+
+#[test]
 fn snapshot_imports_are_read_from_verified_bytes_in_a_fresh_interpreter() -> Result<()> {
     let files = [
         (
@@ -124,8 +153,8 @@ fn downloaded_declarations_block_unsupported_code_before_following_children() {
         ("return {{import='../mine'}}", "invalid import"),
         ("return {{import='elsewhere'}}", "elsewhere"),
         ("return {{import='plugins'}}", "cycle"),
-        ("require('plug').dashboard(false) return {}", "interface"),
-        ("require('plug').style({}) return {}", "interface"),
+        ("require('plug').dashboard(true) return {}", "bad profile"),
+        ("require('plug').style(1) return {}", "bad profile"),
         ("require('mine') return {}", "bad profile"),
         ("error('PRIVATE_TEXT')", "bad profile"),
         ("while true do end", "bad profile"),
@@ -141,18 +170,8 @@ fn downloaded_declarations_block_unsupported_code_before_following_children() {
             "{body}: {error}"
         );
     }
-    let script = format!(
-        "{:#}",
-        parse(&[
-            ("init.lua", "error('never run')"),
-            ("plugin/start.lua", "error('PRIVATE_TEXT')")
-        ])
-        .unwrap_err()
-    );
-    assert!(
-        script.contains("plugin/start.lua") && !script.contains("PRIVATE_TEXT"),
-        "{script}"
-    );
+    let scripts = parse(&[("plugin/start.lua", "error('must not run')")]).unwrap();
+    assert_eq!(scripts.specs[0].name(), "start.lua");
     assert!(parse(&[("lua/plugins/../../other.lua", "return {}")]).is_err());
     assert!(parse(&[("README.md", "nothing to configure")]).is_err());
 }
@@ -192,4 +211,219 @@ fn snapshot_directory_with_a_placeholder_is_an_empty_import() -> Result<()> {
     assert_eq!(root.distributions.len(), 1);
     assert!(root.specs.is_empty());
     Ok(())
+}
+
+fn composed(first: &str, second: &str, personal_lua: &str) -> Result<Declarations> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("init.lua"),
+        format!(
+            "local p=require('plug') p.setup({{{{distribution='a/first'}},{{distribution='b/second'}}}}) {personal_lua}"
+        ),
+    )?;
+    let mut input = personal(&profile(dir.path()))?;
+    for (declaration, body) in input.distributions.iter().zip([first, second]) {
+        let bytes = format!("local p=require('plug') {body}").into_bytes();
+        let files = BTreeMap::from([(PathBuf::from("init.lua"), bytes)]);
+        input.layers.push(downloaded(&declaration.source, &files)?);
+    }
+    compose_interfaces(&mut input)?;
+    Ok(input)
+}
+
+#[test]
+fn the_latest_home_wins_independently_of_roles_tabs_and_placements() -> Result<()> {
+    let first = r#"
+        p.dashboard({plugin='main',view='summary'})
+        p.reader({plugin='read',view='preview'})
+        p.composer({plugin='send',view='compose'})
+        p.tabs({name='code',keys={['<prefix>X']='close'}})
+        p.place({read='popup',send='split',main='current'})
+    "#;
+    let second = r#"
+        p.layout({name='board',plugin='main',view='list'})
+        p.place({main='vsplit'})
+    "#;
+    let mine = r#"
+        p.reader('bundled')
+        p.place({read='current'})
+    "#;
+    let input = composed(first, second, mine)?;
+    assert_eq!(input.layout.unwrap().focus, "board");
+    assert!(input.dashboard.is_none());
+    assert!(
+        matches!(input.reader, Some(ProviderChoice::Plugin(c)) if c.plugin == "bundled/reader")
+    );
+    assert!(matches!(input.composer, Some(ProviderChoice::Plugin(c)) if c.plugin == "send"));
+    assert_eq!(input.tabs.name, "code");
+    assert_eq!(input.tabs.keys.len(), 1);
+    assert_eq!(input.placements["main"], Placement::Vsplit);
+    assert_eq!(input.placements["read"], Placement::Current);
+    assert_eq!(input.placements["send"], Placement::Split);
+    let input = composed(
+        first,
+        second,
+        "p.tabs({}) p.dashboard(false) p.composer('bundled')",
+    )?;
+    assert_eq!(input.tabs, TabConfig::default());
+    assert!(input.layout.is_none());
+    assert_eq!(input.dashboard, Some(ProviderChoice::Disabled));
+    assert!(
+        matches!(input.composer, Some(ProviderChoice::Plugin(c)) if c.plugin == "bundled/composer")
+    );
+    Ok(())
+}
+
+#[test]
+fn style_fields_survive_inherited_and_later_layouts() -> Result<()> {
+    let first = r#"
+        p.style({
+            windows={board={
+                highlights={Title='bold',Normal='reverse'},
+                keys={z='x',j='k'},statusline={'Title'}
+            }},
+            reader={highlights={Title='bold',Accent='reverse'}}
+        })
+    "#;
+    let second = r#"
+        p.layout({name='board',plugin='main',view='list'})
+        p.style({windows={board={keys={z=false}}},reader={highlights={Accent='bold'}}})
+    "#;
+    let mine = r#"
+        p.style({
+            windows={board={highlights={Title='reverse'},statusline=false,keys={n='j'}}},
+            composer={statusline={'Ready'}}
+        })
+    "#;
+    let input = composed(first, second, mine)?;
+    let board = &input.styles.windows["board"];
+    assert_eq!(
+        board.keys,
+        BTreeMap::from([('j', Some('k')), ('z', None), ('n', Some('j'))])
+    );
+    assert_eq!(board.statusline, Some(vec![]));
+    assert_eq!(board.highlights["Title"], board.highlights["Normal"]);
+    assert_eq!(
+        input.styles.reader.highlights["Title"],
+        input.styles.reader.highlights["Accent"]
+    );
+    assert_eq!(
+        input.styles.composer.statusline,
+        Some(vec![Segment::Text("Ready".into())])
+    );
+    Ok(())
+}
+
+#[test]
+fn only_effective_policies_and_final_windows_are_checked() -> Result<()> {
+    let first = r#"
+        p.layout({name='old',plugin='first',view='home'})
+        p.attach({script='first.lua',layouts={desk={name='side',plugin='first',view='home'}}})
+        p.connect({script='first.lua',reader='old'})
+    "#;
+    let second = r#"
+        p.layout({name='new',plugin='other',view='other'})
+        p.connect({script='second.lua'})
+    "#;
+    let input = composed(first, second, "p.style({windows={['desk/side']={}}})")?;
+    assert_eq!(
+        input.attachment_source.as_deref(),
+        Some("https://github.com/a/first.git")
+    );
+    assert_eq!(
+        input.connections_source.as_deref(),
+        Some("https://github.com/b/second.git")
+    );
+    assert!(input.connections.unwrap().reader.is_none());
+    let mine = "p.connect({script='own.lua',reader='new'}) p.attach({script='own.lua'})";
+    let input = composed(first, second, mine)?;
+    assert!(input.attachment_source.is_none() && input.connections_source.is_none());
+    assert!(input.attachment.unwrap().layouts.is_empty());
+    assert_eq!(input.connections.unwrap().reader.as_deref(), Some("new"));
+    Ok(())
+}
+
+#[test]
+fn dangling_references_report_both_the_rule_and_replacing_layout() {
+    for (first, second, expected) in [
+        (
+            "p.connect({script='links.lua',reader='missing'})",
+            "p.layout({name='new',plugin='p',view='v'})",
+            "plug.connect",
+        ),
+        (
+            "p.connect({script='links.lua',allow={missing={'new'}}})",
+            "p.layout({name='new',plugin='p',view='v'})",
+            "plug.connect",
+        ),
+        (
+            "p.style({windows={missing={}}})",
+            "p.dashboard(false)",
+            "plug.style",
+        ),
+        (
+            "p.style({windows={['desk/missing']={}}})",
+            "p.attach({script='policy.lua'})",
+            "plug.style",
+        ),
+    ] {
+        let error = format!("{:#}", composed(first, second, "").unwrap_err());
+        for marker in [
+            "a/first.git/init.lua",
+            "b/second.git/init.lua",
+            "missing",
+            expected,
+        ] {
+            assert!(error.contains(marker), "{error}");
+        }
+    }
+}
+
+#[test]
+fn style_origins_include_the_declaring_import() -> Result<()> {
+    let mut input = Declarations::default();
+    input.layers.push(parse(&[(
+        "lua/plugins/theme.lua",
+        "require('plug').style({windows={gone={}}}) return {}",
+    )])?);
+    let error = format!("{:#}", compose_interfaces(&mut input).unwrap_err());
+    assert!(
+        error.contains("lua/plugins/theme.lua") && error.contains("gone"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_bundled_choices_do_not_accept_arbitrary_owner_names() {
+    for role in ["dashboard", "reader", "composer", "layout"] {
+        let body = format!("require('plug').{role}('other')");
+        assert!(parse(&[("init.lua", &body)]).is_err());
+    }
+    assert!(parse(&[("init.lua", "require('plug').layout('bundled')")]).is_err());
+}
+
+#[test]
+fn a_personal_connection_can_target_the_earlier_layout_without_replacing_it() -> Result<()> {
+    let first = "p.layout({columns={{name='from',plugin='one',view='x'}, {name='to',plugin='two',view='y'}}})";
+    let second = "p.connect({script='old.lua',allow={to={'from'}}})";
+    let mine = "p.connect({script='mine.lua',allow={from={'to'}},reader='to'})";
+    let input = composed(first, second, mine)?;
+    let policy = input.connections.unwrap();
+    assert_eq!(policy.reader.as_deref(), Some("to"));
+    assert_eq!(policy.allow, BTreeSet::from([("from".into(), "to".into())]));
+    assert_eq!(input.connections_source, None);
+    Ok(())
+}
+
+#[test]
+fn combined_key_maps_still_obey_the_host_key_limit() {
+    let first = r#"
+        local keys = {}
+        for i=1,64 do keys[string.char(196+math.floor(i/64),128+i%64)]='j' end
+        p.style({dashboard={keys=keys}})
+    "#;
+    let result = composed(first, "", "p.style({dashboard={keys={n='j'}}})");
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("too many local keys"), "{error}");
 }

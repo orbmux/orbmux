@@ -1,8 +1,8 @@
 # Community plugins and distributions
 
-**ORB-81 through ORB-84 are complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The resolver [merges settings](../plugins.md#how-plug-combines-settings) and [checks source, version and API conflicts](../plugins.md#resolve-plugin-source-and-version-conflicts). You can now [install a Git configuration](../plugins.md#install-a-git-configuration) and keep personal overrides in your own Lua files. The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
+**ORB-81 through ORB-85 are complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The resolver [merges settings](../plugins.md#how-plug-combines-settings) and [checks source, version and API conflicts](../plugins.md#resolve-plugin-source-and-version-conflicts). You can [install a Git configuration](../plugins.md#install-a-git-configuration), [combine interfaces](../plugins.md#combine-interfaces-from-distributions) and keep overrides in your own Lua files. The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
 
-ORB-85 through ORB-91 are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
+ORB-86 through ORB-91 are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
 
 [ORB-74 and ORB-79](plugin-development.md) provide the authoring and storage foundations. The ORB-80 independent trial remains open and can proceed separately. The [programmable Orbmux roadmap](programmable-orbmux.md#roadmap) tracks both milestones.
 
@@ -21,7 +21,7 @@ ORB-84 applies the same merge and selection rules to reviewed Git configurations
 | Task | Acceptance scenarios | Start after | Max effort |
 | --- | --- | --- | --- |
 | [ORB-84 · Install ordinary configuration repositories · Complete](../../openspec/changes/archive/2026-12-27-install-plug-distributions/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-install-plug-distributions/tasks.md) | [Review and install a Git configuration without overwriting personal files.](../../openspec/changes/archive/2026-12-27-install-plug-distributions/specs/distribution-installation/spec.md) | ORB-83 | **Yes** (`ultra`) |
-| [ORB-85 · Compose full terminal interfaces](../../openspec/changes/compose-distribution-interfaces/proposal.md) · [Tasks](../../openspec/changes/compose-distribution-interfaces/tasks.md) | [Open the chosen dashboard, reader and composer while keeping scripts isolated.](../../openspec/changes/compose-distribution-interfaces/specs/distribution-interfaces/spec.md) | ORB-84 | **Yes** (`ultra`) |
+| [ORB-85 · Compose full terminal interfaces · Complete](../../openspec/changes/archive/2026-12-27-compose-distribution-interfaces/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-compose-distribution-interfaces/tasks.md) | [Open the chosen dashboard, reader and composer while keeping scripts isolated.](../../openspec/changes/archive/2026-12-27-compose-distribution-interfaces/specs/distribution-interfaces/spec.md) | ORB-84 | **Yes** (`ultra`) |
 | [ORB-86 · Explain the effective configuration](../../openspec/changes/explain-plug-configuration/proposal.md) · [Tasks](../../openspec/changes/explain-plug-configuration/tasks.md) | [Trace a setting or conflict to the file that supplied it without loading the plugin.](../../openspec/changes/explain-plug-configuration/specs/plug-configuration-inspection/spec.md) | ORB-85 | **No** (`default`) |
 
 ## Updates and recovery
@@ -49,7 +49,8 @@ cargo test --locked --bin orbmux plugins::graph::composition_tests
 cargo test --locked --bin orbmux plugins::graph::selection_tests
 cargo test --locked --test plug_sharing source_conflict_keeps
 cargo test --locked --test plug_distributions
-openspec status --change compose-distribution-interfaces
+cargo test --locked --test distribution_interfaces
+openspec status --change explain-plug-configuration
 openspec validate --all --strict --no-interactive
 ```
 

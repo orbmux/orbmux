@@ -1,4 +1,4 @@
-//! init.lua selects a personal policy and declares the layouts it may choose.
+//! A configuration selects a policy and declares the layouts it may choose.
 use super::{Layout, dashboard_name, field, fields, text, valid_owner};
 use anyhow::{Context, Result, ensure};
 use mlua::{Table, Value};
@@ -13,10 +13,10 @@ pub struct Attachment {
 impl Attachment {
     pub(super) fn parse(spec: &Table) -> Result<Self> {
         fields(spec, &["script", "layouts"], 0)?;
-        let script = field(spec, "script")?.context("missing personal attachment script")?;
+        let script = field(spec, "script")?.context("missing attachment script")?;
         ensure!(
             script.ends_with(".lua") && valid_owner(&script),
-            "expected a personal .lua filename"
+            "expected a .lua filename in plugin/"
         );
         let mut layouts = BTreeMap::new();
         if let Some(choices) = spec.raw_get::<Option<Table>>("layouts")? {

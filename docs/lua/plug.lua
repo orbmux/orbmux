@@ -1,6 +1,6 @@
 ---@meta
 
----Plug configuration. Downloaded configurations can call plug.setup only.
+---Personal or distributed Plug configuration. See :help distributions.
 local plug = {}
 
 ---@class OrbPluginSpec
@@ -25,16 +25,16 @@ local plug = {}
 function plug.setup(plugins) end
 
 ---@class OrbProvider
----@field plugin string Plug name or personal script filename.
+---@field plugin string Plug name or unique script filename under plugin/.
 ---@field view string Name registered by this plugin.
 
----@param role OrbProvider|false
+---@param role OrbProvider|false|"bundled" Use "bundled" to restore the built-in provider or false to disable the role.
 function plug.dashboard(role) end
 
----@param role OrbProvider|false
+---@param role OrbProvider|false|"bundled" Use "bundled" to restore the built-in provider or false to disable the role.
 function plug.reader(role) end
 
----@param role OrbProvider|false
+---@param role OrbProvider|false|"bundled" Use "bundled" to restore the built-in provider or false to disable the role.
 function plug.composer(role) end
 
 ---@class OrbWindow: OrbProvider
@@ -80,7 +80,7 @@ function plug.tabs(tabs) end
 function plug.style(styles) end
 
 ---@class OrbConnections
----@field script string Personal script filename under plugin/.
+---@field script string Filename under plugin/ in the configuration declaring this policy.
 ---@field reader? string Window that follows committed opens.
 ---@field allow? table<string,string[]>
 
@@ -88,7 +88,7 @@ function plug.style(styles) end
 function plug.connect(connections) end
 
 ---@class OrbAttachment
----@field script string Personal script filename under plugin/.
+---@field script string Filename under plugin/ in the configuration declaring this policy.
 ---@field layouts? table<string,OrbLayout|OrbWindow>
 
 ---@param policy OrbAttachment

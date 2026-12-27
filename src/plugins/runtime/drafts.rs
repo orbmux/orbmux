@@ -1,8 +1,12 @@
 //! Draft calls run in their own Lua state, loaded from the reviewed bytes.
 //! This state never publishes registrations, panels, events or diagnostics.
-use super::{Action, Identity, Plugin, Reply, Route, Source, Worker, draft_api, lua, store, trust};
+use super::{
+    Action, Identity, Plugin, Reply, Roots, Route, Source, Worker, draft_api, lua,
+    source::SourceRoot, store, trust,
+};
 use anyhow::{Context, Result, ensure};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     sync::{
         Arc,
@@ -92,6 +96,40 @@ pub(super) struct Private {
     plugin: Plugin,
 }
 
+// A shared storage view runs outside the plugin worker. Carry the same
+// approved code and publisher selection checked for draft and reader calls.
+#[derive(Default)]
+pub(super) struct Approvals {
+    identities: BTreeSet<Identity>,
+    plugins: BTreeMap<String, store::Entry>,
+    distributions: BTreeMap<String, store::Entry>,
+}
+
+impl Approvals {
+    pub(super) fn verify(&self, roots: &Roots) -> Result<()> {
+        if !self.identities.is_empty() {
+            ensure!(
+                self.identities.is_subset(&trust::read(roots)?),
+                "approval changed"
+            );
+        }
+        if !self.plugins.is_empty() || !self.distributions.is_empty() {
+            let lock = store::read(roots)?;
+            ensure!(
+                self.plugins
+                    .iter()
+                    .all(|(name, pin)| lock.plugins.get(name) == Some(pin))
+                    && self
+                        .distributions
+                        .iter()
+                        .all(|(source, pin)| lock.distributions.get(source) == Some(pin)),
+                "plugin or distribution version changed"
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn private_vm() -> Result<mlua::Lua> {
     let vm = lua::restricted()?;
     // Lua 5.1 shares the process RNG across VMs. Remove access before
@@ -112,35 +150,71 @@ impl Worker {
         });
     }
 
-    pub(super) fn private_identity(
+    pub(super) fn private_identity(&self, name: &str) -> Result<(Review, Vec<SourceRoot>)> {
+        let (review, roots, _) = self.private_sources(name)?;
+        Ok((review, roots))
+    }
+
+    pub(super) fn private_sources(
         &self,
         name: &str,
-    ) -> Result<(Review, Vec<super::source::SourceRoot>)> {
+    ) -> Result<(Review, Vec<SourceRoot>, Approvals)> {
         let owner = self.instances.entries.get(name).context("missing plugin")?;
         let plugin = owner.plugin.as_ref().context("plugin not loaded")?;
         let (roots, sources) = self.instances.draft_sources(name)?;
+        let mut approvals = Approvals::default();
         for id in std::iter::once(name).chain(owner.node.dependencies.iter().map(String::as_str)) {
             let entry = &self.instances.entries[id];
+            let graph = &self.info.graph;
+            for source in graph.distributions.get(id).into_iter().flatten() {
+                let identity = graph
+                    .reviewed
+                    .get(source)
+                    .context("missing distribution review")?;
+                let pin = self
+                    .info
+                    .lock
+                    .distributions
+                    .get(source)
+                    .context("missing distribution")?;
+                approvals.identities.insert(identity.clone());
+                approvals.distributions.insert(source.clone(), pin.clone());
+            }
             let identity = match entry.buffer_source() {
                 Source::Bundled => anyhow::bail!("bundled plugin does not request private access"),
                 Source::Personal(_) => continue,
                 Source::Local(path) => Identity::Local(path),
                 Source::Git(source) => {
-                    let lock = store::read(&self.roots)?;
                     let saved = self.info.lock.plugins.get(id).context("missing version")?;
                     ensure!(
-                        lock.plugins.get(id) == Some(saved)
-                            && entry.commit() == Some(saved.commit.as_str()),
+                        saved.source == source && entry.commit() == Some(saved.commit.as_str()),
                         "plugin version changed"
                     );
+                    approvals.plugins.insert(id.into(), saved.clone());
                     Identity::Git {
                         source,
                         commit: saved.commit.clone(),
                     }
                 }
+                Source::Script { source, .. } => {
+                    let saved = approvals
+                        .distributions
+                        .get(&source)
+                        .context("missing script publisher")?;
+                    let loaded = entry
+                        .distribution_identity()
+                        .context("missing script review")?;
+                    ensure!(
+                        graph.reviewed.get(&source) == Some(loaded)
+                            && entry.commit() == Some(saved.commit.as_str()),
+                        "distribution version changed"
+                    );
+                    continue;
+                }
             };
-            ensure!(trust::approved(&self.roots, &identity)?, "approval changed");
+            approvals.identities.insert(identity);
         }
+        approvals.verify(&self.roots)?;
         Ok((
             Review {
                 name: name.into(),
@@ -149,6 +223,7 @@ impl Worker {
                 order: plugin.order,
             },
             roots,
+            approvals,
         ))
     }
 

@@ -18,20 +18,13 @@ fn unavailable_distributions(roots: &Roots, info: &Registry, leases: &Leases) ->
                 if !leases.contains(roots, entry) {
                     return false;
                 }
-                let Ok((hash, _)) =
-                    store::snapshot(roots, entry).and_then(|path| store::distribution_files(&path))
+                let Some(id @ Identity::Distribution { hash, .. }) =
+                    info.graph.reviewed.get(source)
                 else {
                     return false;
                 };
-                trust::approved(
-                    roots,
-                    &Identity::Distribution {
-                        source: source.clone(),
-                        commit: entry.commit.clone(),
-                        hash,
-                    },
-                )
-                .unwrap_or(false)
+                trust::approved(roots, id).unwrap_or(false)
+                    && store::verified_digest(roots, entry).as_ref().ok() == Some(hash)
             });
             if !*available {
                 revoked.insert(name.clone());
@@ -43,6 +36,23 @@ fn unavailable_distributions(roots: &Roots, info: &Registry, leases: &Leases) ->
 }
 
 impl Instance {
+    // unavailable_distributions already checked each leased distribution
+    // once. Avoid re-reading the same tree for every script at teardown.
+    fn still_authorized(&self, roots: &Roots, info: &Registry, leases: &Leases) -> bool {
+        if let Source::Script { source, .. } = &self.node.source {
+            return self.check_grant().is_ok()
+                && info
+                    .graph
+                    .distributions
+                    .get(&self.node.name)
+                    .is_some_and(|s| s.contains(source))
+                && self
+                    .distribution_identity()
+                    .is_some_and(|id| info.graph.reviewed.get(source) == Some(id));
+        }
+        self.reviewed_root(roots, &info.lock, leases).is_ok()
+    }
+
     pub(in crate::plugins::runtime) fn watched_source(
         &self,
         roots: &Roots,
@@ -85,7 +95,9 @@ impl Instance {
         }
         let fresh = approved_root(roots, &self.node, lock, leases, &mut Vec::new())?;
         ensure!(
-            fresh.path == self.root.path && fresh.commit == self.root.commit,
+            fresh.path == self.root.path
+                && fresh.commit == self.root.commit
+                && fresh.distribution_identity() == self.distribution_identity(),
             "plugin source changed · review with :Plug reload"
         );
         Ok(fresh)
@@ -314,7 +326,7 @@ impl Instances {
         for node in &previous.graph.nodes {
             if let Some(entry) = self.entries.get(&node.name)
                 && (node.dependencies.iter().any(|id| revoked.contains(id))
-                    || entry.reviewed_root(roots, &previous.lock, leases).is_err())
+                    || !entry.still_authorized(roots, previous, leases))
             {
                 revoked.insert(node.name.clone());
             }
@@ -394,7 +406,7 @@ impl Instances {
                     .dependencies
                     .iter()
                     .any(|id| !self.entries.contains_key(id))
-                || entry.reviewed_root(roots, &info.lock, leases).is_err()
+                || !entry.still_authorized(roots, info, leases)
             {
                 self.entries.remove(&node.name);
                 revoked.insert(node.name.clone());

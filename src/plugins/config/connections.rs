@@ -1,6 +1,6 @@
-//! Only a personal script routes events. An installed plugin can chain
-//! operations only along explicit, directed edges in the user's layout.
-use super::{Layout, field, fields, list, text, valid_owner};
+//! Only the selected script routes events. Validate the winning rule
+//! against the final layout, including sources with no outgoing edges.
+use super::{MAX_WINDOWS, dashboard_name, field, fields, list, text, valid_owner};
 use anyhow::{Context, Result, ensure};
 use mlua::{Table, Value};
 use std::collections::BTreeSet;
@@ -10,22 +10,22 @@ pub struct Connections {
     pub script: String,
     pub reader: Option<String>,
     pub allow: BTreeSet<(String, String)>,
+    pub(super) windows: BTreeSet<String>,
 }
 
 impl Connections {
-    pub(super) fn parse(spec: &Table, layout: Option<&Layout>) -> Result<Self> {
+    pub(super) fn parse(spec: &Table) -> Result<Self> {
         fields(spec, &["script", "reader", "allow"], 0)?;
-        let script = field(spec, "script")?.context("missing personal connection script")?;
+        let script = field(spec, "script")?.context("missing connection script")?;
         ensure!(
             script.ends_with(".lua") && valid_owner(&script),
-            "expected a personal .lua filename"
+            "expected a .lua filename in plugin/"
         );
-        let windows = layout.map(Layout::windows).unwrap_or_default();
-        let check = |name: &str| {
-            ensure!(
-                windows.iter().any(|(w, _)| *w == name),
-                "unknown window {name}"
-            );
+        let mut windows = BTreeSet::new();
+        let mut check = |name: &str| {
+            dashboard_name(name).context("invalid connection window name")?;
+            windows.insert(name.to_owned());
+            ensure!(windows.len() <= MAX_WINDOWS, "too many connected windows");
             Ok::<_, anyhow::Error>(())
         };
         let reader = field(spec, "reader")?;
@@ -52,6 +52,7 @@ impl Connections {
             script,
             reader,
             allow,
+            windows,
         })
     }
 }

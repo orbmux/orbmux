@@ -8,8 +8,27 @@ use std::{
     fs,
     io::{ErrorKind, Write},
     os::unix::fs::MetadataExt,
+    path::Path,
 };
 use uuid::Uuid;
+
+pub(super) fn profile(roots: &Roots) -> Sha256 {
+    let mut hash = Sha256::new();
+    for root in [&roots.config, &roots.state] {
+        hash.update(root.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+    }
+    hash
+}
+
+// A script's local records and its opaque shared identity use the same
+// owner. A new approved revision may reuse it, a different path cannot.
+pub(super) fn script(hash: &mut Sha256, source: &str, path: &Path) {
+    hash.update(b"script\0");
+    hash.update(source.as_bytes());
+    hash.update([0]);
+    hash.update(path.as_os_str().as_encoded_bytes());
+}
 
 pub(crate) fn lookup(roots: &Roots, name: &str) -> Result<String> {
     let graph = graph::resolve(&config::read(roots)?);
@@ -52,6 +71,9 @@ pub(crate) fn lookup(roots: &Roots, name: &str) -> Result<String> {
             );
             Source::Personal(path)
         }
+        // config::read has already verified the full distribution snapshot
+        // and its local approval before exposing this entry to the graph.
+        Source::Script { .. } => node.source.clone(),
         Source::Bundled => anyhow::bail!("Bundled providers cannot request storage grants"),
     };
     identifier(roots, &source, true)
@@ -64,6 +86,12 @@ pub(in crate::plugins::runtime) fn identifier(
 ) -> Result<String> {
     let (kind, path, dir) = match source {
         Source::Git(url) => return Ok(format!("git:{url}")),
+        Source::Script { source, path } => {
+            let mut hash = profile(roots);
+            script(&mut hash, source, path);
+            let file = format!("script-{:x}", hash.finalize());
+            return opaque(roots, "local", file, create);
+        }
         Source::Local(path) => ("local", path, path.as_path()),
         Source::Personal(path) => (
             "personal",
@@ -81,8 +109,12 @@ pub(in crate::plugins::runtime) fn identifier(
     }
     hash.update(metadata.dev().to_be_bytes());
     hash.update(metadata.ino().to_be_bytes());
+    opaque(roots, kind, format!("{kind}-{:x}", hash.finalize()), create)
+}
+
+fn opaque(roots: &Roots, kind: &str, file: String, create: bool) -> Result<String> {
     let base = roots.state.join("plugin-sources");
-    let file = base.join(format!("{kind}-{:x}", hash.finalize()));
+    let file = base.join(file);
     if create && !file.try_exists()? {
         fs::create_dir_all(&base)?;
         let mut staged = tempfile::NamedTempFile::new_in(&base)?;

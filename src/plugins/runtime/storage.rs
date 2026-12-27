@@ -11,13 +11,14 @@ mod tests;
 pub(crate) mod view;
 
 use super::{
-    Access, Identity, Plugin, Roots, Source, Worker, buffers, diagnostics, exposed, lua, payload,
-    trust,
+    Access, Graph, Identity, Plugin, Roots, Source, Worker, buffers, diagnostics, exposed,
+    instances::Instance, lua, payload, trust,
 };
 use backend::{Backend, Commit, Record, Snapshot};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, SerializeOptions, Table, Value};
-use sha2::{Digest, Sha256};
+use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -32,7 +33,7 @@ const INVALID_VALUE: &str = "Use plain non-nil data within the size and nesting 
 #[derive(Clone)]
 pub(super) struct Store {
     backend: Backend,
-    review: Option<(Roots, Identity)>,
+    review: Option<(Roots, Arc<BTreeSet<Identity>>)>,
 }
 
 impl Store {
@@ -43,46 +44,73 @@ impl Store {
         }
     }
 
+    // Watches may run between worker jobs. Keep the complete set of owners
+    // that authorized this instance, including any importing configurations.
+    pub fn profile(roots: &Roots, entry: &Instance, graph: &Graph) -> Self {
+        let mut approvals = BTreeSet::new();
+        for source in graph
+            .distributions
+            .get(&entry.node.name)
+            .into_iter()
+            .flatten()
+        {
+            approvals.insert(graph.reviewed[source].clone());
+        }
+        if let Some(identity) = entry.distribution_identity() {
+            approvals.insert(identity.clone());
+        }
+        Self::for_source(roots, entry.buffer_source(), entry.commit(), approvals)
+    }
+
     // The configuration and consent roots distinguish profiles that share
     // XDG_DATA_HOME. Neither a display alias nor a Git revision is an owner.
-    pub fn profile(roots: &Roots, source: Source, commit: Option<&str>) -> Self {
-        let mut id = Sha256::new();
-        for path in [&roots.config, &roots.state] {
-            id.update(path.as_os_str().as_encoded_bytes());
-            id.update([0]);
-        }
-        let identity = match source {
+    fn for_source(
+        roots: &Roots,
+        source: Source,
+        commit: Option<&str>,
+        mut approvals: BTreeSet<Identity>,
+    ) -> Self {
+        let mut id = identity::profile(roots);
+        match source {
             Source::Local(path) => {
                 id.update(b"local\0");
                 id.update(path.as_os_str().as_encoded_bytes());
-                Some(Identity::Local(path))
+                approvals.insert(Identity::Local(path));
             }
             Source::Git(source) => {
                 id.update(b"git\0");
                 id.update(source.as_bytes());
-                Some(Identity::Git {
+                approvals.insert(Identity::Git {
                     source,
                     commit: commit.expect("loaded Git snapshot").into(),
-                })
+                });
+            }
+            Source::Script { source, path } => {
+                identity::script(&mut id, &source, &path);
             }
             Source::Personal(path) => {
                 id.update(b"personal\0");
                 id.update(path.as_os_str().as_encoded_bytes());
-                None
             }
             Source::Bundled => return Self::memory(),
         };
         let path = roots.plugin_data().join(format!("{:x}", id.finalize()));
         Self {
             backend: Backend::disk(path),
-            review: identity.map(|id| (roots.clone(), id)),
+            review: (!approvals.is_empty()).then(|| (roots.clone(), Arc::new(approvals))),
         }
     }
 
-    fn approved(&self) -> bool {
+    pub fn approved_by(&self, current: &BTreeSet<Identity>) -> bool {
         self.review
             .as_ref()
-            .is_none_or(|(roots, id)| trust::approved(roots, id).unwrap_or(false))
+            .is_none_or(|(_, required)| required.is_subset(current))
+    }
+
+    fn approved(&self) -> bool {
+        self.review.as_ref().is_none_or(|(roots, _)| {
+            trust::read(roots).is_ok_and(|current| self.approved_by(&current))
+        })
     }
 }
 
@@ -298,7 +326,16 @@ fn write(lua: &Lua, mut args: MultiValue, delete: bool) -> mlua::Result<Table> {
         h.retire();
         return reject("Approval changed · review with :Plug install");
     }
-    let (status, record) = match h.store.backend.commit(&name, data, expected) {
+    // A queued write can wait for another client holding the data lock.
+    // Check the original approval again immediately before publication.
+    let result = if h.store.review.is_some() {
+        h.store.backend.commit_checked(&name, data, expected, || {
+            !h.access.as_ref().is_some_and(Access::retired) && h.store.approved()
+        })
+    } else {
+        h.store.backend.commit(&name, data, expected)
+    };
+    let (status, record) = match result {
         Ok(Commit::Committed(record)) => {
             h.observed.insert(name.clone(), record.revision);
             ("committed", Some(record))

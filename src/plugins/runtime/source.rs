@@ -1,5 +1,5 @@
 //! Lua can read only the owner's sources and those of declared dependencies.
-use super::{Node, Roots, Source, lua, store};
+use super::{Identity, Node, Roots, Source, lua, store};
 use anyhow::{Context, Result, ensure};
 use mlua::{Function, Lua, Value};
 use rustix::{
@@ -151,6 +151,7 @@ impl Loaded {
 pub(super) struct SourceRoot {
     pub path: PathBuf,
     pub commit: Option<String>,
+    distribution: Option<Identity>,
     verified: Option<Arc<Sources>>,
     watched: Option<(u64, u64)>,
     loaded: Rc<RefCell<Loaded>>,
@@ -162,6 +163,7 @@ pub(super) struct SourceRoot {
 pub(super) struct Frozen {
     path: PathBuf,
     commit: Option<String>,
+    distribution: Option<Identity>,
     files: Arc<Sources>,
 }
 
@@ -169,6 +171,7 @@ impl Frozen {
     pub fn open(self) -> SourceRoot {
         SourceRoot {
             commit: self.commit,
+            distribution: self.distribution,
             verified: Some(self.files),
             ..SourceRoot::local(self.path)
         }
@@ -180,6 +183,7 @@ impl SourceRoot {
         Ok(Frozen {
             path: self.path,
             commit: self.commit,
+            distribution: self.distribution,
             files: self.verified.context("unreviewed plugin source")?,
         })
     }
@@ -200,6 +204,7 @@ impl SourceRoot {
         Ok(Self {
             path: id.into(),
             commit: None,
+            distribution: None,
             verified: Some(Arc::new(BTreeMap::from([(
                 file.into(),
                 source.as_bytes().to_vec(),
@@ -214,6 +219,7 @@ impl SourceRoot {
         Self {
             path,
             commit: None,
+            distribution: None,
             verified: None,
             watched: None,
             loaded: Rc::default(),
@@ -222,9 +228,26 @@ impl SourceRoot {
     }
 
     pub fn snapshot(roots: &Roots, entry: &store::Entry) -> Result<Self> {
-        let (path, sources) = store::verified_sources(roots, entry)?;
+        Self::managed(roots, entry, false)
+    }
+
+    pub(super) fn distribution_identity(&self) -> Option<&Identity> {
+        self.distribution.as_ref()
+    }
+
+    pub(super) fn distribution(roots: &Roots, entry: &store::Entry) -> Result<Self> {
+        Self::managed(roots, entry, true)
+    }
+
+    fn managed(roots: &Roots, entry: &store::Entry, distribution: bool) -> Result<Self> {
+        let (path, sources, hash) = store::verified_sources(roots, entry)?;
         Ok(Self {
             path,
+            distribution: distribution.then(|| Identity::Distribution {
+                source: entry.source.clone(),
+                commit: entry.commit.clone(),
+                hash,
+            }),
             commit: Some(entry.commit.clone()),
             verified: Some(Arc::new(sources)),
             watched: None,
@@ -323,6 +346,17 @@ impl SourceRoot {
                 let revision = self.commit.as_ref().context("missing verified revision")?;
                 ensure!(self.verified.is_some(), "unverified snapshot");
                 return Ok((self.clone(), format!("{url} · {revision}")));
+            }
+            Source::Script { source, path } => {
+                let revision = self.commit.as_ref().context("missing verified revision")?;
+                ensure!(
+                    self.distribution.is_some(),
+                    "unverified distribution script"
+                );
+                return Ok((
+                    self.clone(),
+                    format!("{source}/{} · {revision}", path.display()),
+                ));
             }
             Source::Local(_) => (self.path.clone(), false),
             Source::Personal(script) => {
@@ -485,7 +519,16 @@ impl SourceRoot {
 
     pub fn scripts(&self, lua: &Lua, node: &Node, syntax_only: bool) -> Result<()> {
         let mut paths = vec![];
-        if let Some(sources) = &self.verified {
+        if let Source::Script { source, path } = &node.source {
+            ensure!(
+                matches!(&self.distribution, Some(Identity::Distribution { source: owner, .. }) if owner == source)
+                    && path == &Path::new("plugin").join(&node.name)
+                    && self.verified.is_some(),
+                "unverified distribution entry point"
+            );
+            // Siblings share immutable bytes, never a VM or a module cache.
+            paths.push(self.path.join(path));
+        } else if let Some(sources) = &self.verified {
             for path in sources.keys() {
                 if path.parent() == Some(Path::new("plugin"))
                     || (syntax_only && path.starts_with("lua"))

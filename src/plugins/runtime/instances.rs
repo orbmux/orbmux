@@ -27,7 +27,7 @@ enum Origin {
 
 pub(super) struct Instance {
     pub node: Node,
-    storage: super::storage::Store,
+    pub(super) storage: super::storage::Store,
     storage_views: Vec<Weak<AtomicBool>>,
     origin: Origin,
     root: SourceRoot,
@@ -129,6 +129,10 @@ impl Instance {
         self.root.commit.as_deref()
     }
 
+    pub(super) fn distribution_identity(&self) -> Option<&Identity> {
+        self.root.distribution_identity()
+    }
+
     // Keep notes across updates of the same repository. A local alias
     // may point to a different checkout by the time plugins reload.
     pub(super) fn buffer_source(&self) -> Source {
@@ -137,7 +141,7 @@ impl Instance {
             Source::Personal(_) => {
                 Source::Personal(self.root.path.join("plugin").join(&self.node.name))
             }
-            Source::Git(_) | Source::Bundled => self.node.source.clone(),
+            Source::Git(_) | Source::Script { .. } | Source::Bundled => self.node.source.clone(),
         }
     }
 
@@ -165,6 +169,25 @@ fn approved_root(
     match &node.source {
         Source::Bundled => SourceRoot::bundled(&node.name),
         Source::Personal(_) => Ok(SourceRoot::local(roots.config.canonicalize()?)),
+        Source::Script { source, .. } => {
+            let entry = lock
+                .distributions
+                .get(source)
+                .context("missing distribution lock")?;
+            ensure!(
+                leases.contains(roots, entry),
+                "missing distribution · :Plug install"
+            );
+            let root = SourceRoot::distribution(roots, entry)?;
+            let identity = root
+                .distribution_identity()
+                .context("missing distribution identity")?;
+            ensure!(
+                trust::approved(roots, identity)?,
+                "distribution approval required · :Plug install"
+            );
+            Ok(root)
+        }
         Source::Local(path) => {
             ensure!(
                 entry.is_none(),
@@ -347,12 +370,14 @@ impl Instances {
         .map(|id| Node::new(id.into(), Source::Bundled, id.into()))
         .collect();
         selected.extend(bundled.iter().map(|node| node.name.clone()));
+        let mut scripts = BTreeMap::<&str, SourceRoot>::new();
         for node in info.graph.nodes.iter().chain(&bundled) {
             let name = &node.name;
             if !selected.contains(name) || !node.enabled || node.error.is_some() {
                 continue;
             }
-            let root = match approved_root(roots, node, &info.lock, leases, &mut info.pending) {
+            let load = || approved_root(roots, node, &info.lock, leases, &mut info.pending);
+            let root = match script_root(&mut scripts, &info.graph, node, load) {
                 Ok(root) => root,
                 Err(err) => {
                     info.diagnostics.push(plain(&format!("{name}: {err:#}")));
@@ -369,8 +394,7 @@ impl Instances {
                 continue;
             }
             let mut entry = Instance::new(node, root);
-            entry.storage =
-                super::storage::Store::profile(roots, entry.buffer_source(), entry.commit());
+            entry.storage = super::storage::Store::profile(roots, &entry, &info.graph);
             entry.selected_home = homes.contains(name);
             // A selected role can force a deferred owner to load. After a
             // switch, only its own triggers should activate it again.
@@ -652,22 +676,62 @@ fn conflict(diagnostics: &mut Vec<String>, name: &str, winner: &str, owner: &str
     }
 }
 
+// Share the verified snapshot among siblings. Each entry still gets a
+// separate Lua state, require cache, grant set and storage namespace.
+fn script_root<'a>(
+    cache: &mut BTreeMap<&'a str, SourceRoot>,
+    graph: &Graph,
+    node: &'a Node,
+    load: impl FnOnce() -> Result<SourceRoot>,
+) -> Result<SourceRoot> {
+    let Source::Script { source, .. } = &node.source else {
+        return load();
+    };
+    if let Some(root) = cache.get(source.as_str()) {
+        return Ok(root.clone());
+    }
+    let root = load()?;
+    let identity = root
+        .distribution_identity()
+        .context("missing script identity")?;
+    ensure!(
+        graph.reviewed.get(source) == Some(identity),
+        "{source} changed after review"
+    );
+    cache.insert(source, root.clone());
+    Ok(root)
+}
+
 /// Check the reviewed paths only. Lazy entries are compiled but not executed.
 pub fn validate(
     roots: &Roots,
     lock: &store::Lock,
     graph: &Graph,
     paths: &BTreeMap<String, PathBuf>,
+    include_scripts: bool,
 ) -> Result<()> {
     if let Some(message) = graph.selection_error() {
         anyhow::bail!("{message}");
     }
     let mut candidates = Instances::default();
+    let mut scripts = BTreeMap::new();
     for node in &graph.nodes {
-        if let Some(path) = paths.get(&node.name) {
+        let root = if let Source::Script { source, .. } = &node.source {
+            if !include_scripts {
+                continue;
+            }
+            script_root(&mut scripts, graph, node, || {
+                SourceRoot::distribution(
+                    roots,
+                    lock.distributions
+                        .get(source)
+                        .context("missing distribution lock")?,
+                )
+            })?
+        } else if let Some(path) = paths.get(&node.name) {
             // A reviewed local path is already canonical. Resolving it again
             // would silently accept a symlink substituted since the preview.
-            let root = match node.source {
+            match node.source {
                 Source::Git(_) => SourceRoot::snapshot(
                     roots,
                     lock.plugins
@@ -675,18 +739,20 @@ pub fn validate(
                         .context("missing reviewed Git snapshot")?,
                 )?,
                 _ => SourceRoot::local(path.clone()),
-            };
-            let entry = Instance::new(node, root);
-            entry.check_path()?;
-            entry
-                .root
-                .scripts(&lua::restricted()?, node, true)
-                .with_context(|| format!("invalid source in {}", node.name))?;
-            let eager = entry.eager();
-            candidates.entries.insert(node.name.clone(), entry);
-            if eager {
-                candidates.activate(&node.name)?;
             }
+        } else {
+            continue;
+        };
+        let entry = Instance::new(node, root);
+        entry.check_path()?;
+        entry
+            .root
+            .scripts(&lua::restricted()?, node, true)
+            .with_context(|| format!("invalid source in {}", node.name))?;
+        let eager = entry.eager();
+        candidates.entries.insert(node.name.clone(), entry);
+        if eager {
+            candidates.activate(&node.name)?;
         }
     }
     Ok(())

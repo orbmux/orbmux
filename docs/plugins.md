@@ -113,7 +113,7 @@ For a Git plugin, copy the author's self-contained declaration including its dep
 
 ## Install a Git configuration
 
-A distribution is an ordinary Orbmux configuration in a Git repository. It can supply Git plugins, dependencies, options, mappings and other distributions. Your personal Lua has final say over [settings](#how-plug-combines-settings). The sources below are fictional. Substitute the repositories you want to review.
+A distribution is an ordinary Orbmux configuration in a Git repository. It can supply Git plugins, dependencies, options, mappings, [complete interfaces](#combine-interfaces-from-distributions) and other distributions. Your personal Lua has final say over [settings](#how-plug-combines-settings). The sources below are fictional. Substitute the repositories you want to review.
 
 **Fresh profile.** Run this in an interactive terminal.
 
@@ -133,17 +133,48 @@ require("plug").setup({
 })
 ```
 
-Each distribution accepts a GitHub shorthand, HTTPS or SSH source and at most one `branch`, `tag` or full `commit`. Plug expands nested distributions first, follows list order among siblings and applies a shared distribution once. Each import stays inside its own configuration. Leave local checkouts (`dir`), file watches (`dev`), executable `plugin/*.lua` files and interface calls in your personal profile. Downloaded configurations currently support only plugin declarations through `plug.setup` or [automatic discovery](#install-from-one-copied-lua-file). Support for distribution scripts and interfaces is [planned for ORB-85](tasks/community-plugins.md).
+Each distribution accepts a GitHub shorthand, HTTPS or SSH source and at most one `branch`, `tag` or full `commit`. Plug expands nested distributions first, follows list order among siblings and applies a shared distribution once. Each import stays inside its own configuration. Keep local checkouts (`dir`) and file watches (`dev`) in your personal profile. A distribution can declare Git plugins through `plug.setup` or [automatic discovery](#install-from-one-copied-lua-file). It can also contain standalone scripts under `plugin/`.
 
 ### Review the repositories and code
 
 1. Plug fetches sources you named. When downloaded configuration introduces another repository, **Fetch [y/N]** asks permission to contact that source for this review. Decline to stop. Plug reads configuration in a restricted interpreter and leaves plugin scripts unloaded during discovery.
-2. Compare the distribution and plugin sources, exact commits and dependencies. Press `d` for the diff. If Alice builds on Bob’s setup, you can see both tested revisions. For a first install, Plug proposes Alice’s matching locked revision where available and otherwise uses Bob’s recommendation. Selecting Bob separately can require an [explicit choice](#resolve-plugin-source-and-version-conflicts).
+2. Compare the sources, commits and dependencies. Check which scripts run, which views open and which script can route events between windows. Press `d` for the diff. If Alice builds on Bob’s setup, you can see both tested revisions. For a first install, Plug proposes Alice’s matching locked revision where available and otherwise uses Bob’s recommendation. Selecting Bob separately can require an [explicit choice](#resolve-plugin-source-and-version-conflicts).
 3. Confirm with `y` only if you trust every listed change. Press `n` to cancel. A noninteractive invocation stops at the first unanswered decision. After installing from the shell, use `:Plug reload` in any open client.
 
 Plug records exact revisions in version 2 of `plug-lock.json`. The `distributions` map uses canonical Git sources as keys. The `plugins` map uses plugin names. Each entry holds `source`, `requested` and `commit`. Existing version 1 profiles remain readable. Each machine needs its own approvals for the distribution and plugins. Private access grants stay separate.
 
 Startup and reload verify local snapshots offline. If verification fails, run `orbmux plug health` to identify the source. Reinstall missing snapshots or review missing approvals with `orbmux plug install`. For damaged files, restore a known good copy before restarting. Use `orbmux --clean` to [recover](#manage-versions-and-recover) with user Lua disabled.
+
+### Combine interfaces from distributions
+
+Suppose Alice supplies a dashboard, reader and composer. Bob supplies a two-window layout. To keep Bob’s layout and Alice’s composer but use the built-in reader, put these choices in your own `init.lua`. The repositories and plugin name are examples.
+
+```lua
+local plug = require("plug")
+plug.setup({
+  { distribution = "alice/orbmux" },
+  { distribution = "bob/tools" },
+  { import = "plugins" },
+})
+plug.reader("bundled")
+plug.place({ ["notes.lua"] = "popup" })
+```
+
+Nested configurations apply first, then distributions in list order, then your own declarations. Plug combines the choices as follows.
+
+| Choice | What wins |
+| --- | --- |
+| `plug.dashboard` or `plug.layout` | The last home selection replaces the whole previous home. |
+| `plug.reader`, `plug.composer` | Each role uses its last selection. For dashboard, reader or composer, `"bundled"` restores the built-in provider and `false` disables the role. |
+| `plug.tabs`, `plug.attach`, `plug.connect` | Each call replaces that entire policy, including its mappings, layouts or allowed connections. |
+| `plug.place` | Each plugin keeps its last placement. |
+| `plug.style` | Highlight names and key mappings merge individually for each role or window. A later status line replaces the whole earlier one. |
+
+A provider can come from another selected distribution. A [connection](#connect-plugin-views) or [attachment](#choose-what-opens-on-attachment) handler must live under `plugin/` in the same configuration as its policy. For example, Alice’s `plug.attach({ script = "route.lua" })` selects Alice’s `plugin/route.lua`. Your own `plug.attach` must select your own script. Choose unique filenames across scripts and plugin aliases. If they collide, rename an entry and update its references, or remove one of the declarations.
+
+Each downloaded script runs in its own Lua state after review. Scripts in one repository can require the same modules under its `lua/` directory. Each script gets its own module cache, persistent data and private access checks. Storage follows the profile, canonical Git source and relative script path across revisions. Shared storage uses an opaque per-profile identifier. Moving or renaming a script changes its identity. Approval covers the exact revision and tree. Revoking a publisher also affects scripts inherited through that publisher.
+
+Plug checks style and connection targets against the final layout. If a replacement removes a referenced window, `:Plug health` shows both origins. Fix the declarations or restore the window, then run `:Plug reload`. A rejected layout leaves the previous authorized layout and unsent drafts in place. Use `orbmux --clean` to recover at startup. Returning from the Ctrl+G editor leaves the attachment policy alone.
 
 ## Generate a local plugin
 
@@ -930,8 +961,8 @@ Register dashboards, commands, prefix bindings and event callbacks while the plu
 | [`orb.view.open(notes, options)`](#edit-a-scratchpad) | Open the document [where the user prefers](#choose-where-a-plugin-opens). Choose [`render`](#draw-around-a-buffer) to draw around the editor or [`regions`](#select-rows-and-cards) for selectable items. |
 | [`orb.view.define(name, factory)`](#rebuild-an-open-view) | Register a factory that returns a fresh buffer handle and optional view settings. |
 | [`orb.view.show(name)`](#rebuild-an-open-view) | Open a registered view from a command or prefix key. |
-| `orb.on(event, callback)` | Listen for `DashboardEnter`, `ThreadEnter` or `ThreadStatusChanged`. The two thread events supply a summary. [`:Recent`](../examples/recent.orbmux/plugin/recent.lua) remembers the last thread address. A [personal script](#connect-plugin-views) can also listen for selection, focus, document changes and custom events. |
-| [`orb.on("OrbAttached", callback)`](#choose-what-opens-on-attachment) | Return a view choice from the personal script selected by `plug.attach`. |
+| `orb.on(event, callback)` | Listen for `DashboardEnter`, `ThreadEnter` or `ThreadStatusChanged`. The two thread events supply a summary. [`:Recent`](../examples/recent.orbmux/plugin/recent.lua) remembers the last thread address. A [routing script](#connect-plugin-views) can also listen for selection, focus, document changes and custom events. |
+| [`orb.on("OrbAttached", callback)`](#choose-what-opens-on-attachment) | Return a view choice from the script selected by `plug.attach`. |
 | [`orb.export(name, callback)`](#connect-plugin-views) | Offer an operation on this instance inside its dashboard factory. |
 | [`orb.call(window, operation, value, callback)`](#connect-plugin-views) | Queue a call in the current tab. The optional callback receives the result. |
 | [`orb.emit(event, data)`](#connect-plugin-views) | Publish an event under your own plugin name. |
@@ -1453,7 +1484,7 @@ orb.export("preview", function(thread, event)
 end)
 ```
 
-**Events.** Subscribe with `orb.on` in the selected personal script. All four kinds below include `event.tab` and `event.window`. Existing `ThreadEnter` listeners still receive a thread summary after a successful open. `DashboardEnter` and `ThreadStatusChanged` keep their original arguments.
+**Events.** Subscribe with `orb.on` in the selected routing script. All four kinds below include `event.tab` and `event.window`. Existing `ThreadEnter` listeners still receive a thread summary after a successful open. `DashboardEnter` and `ThreadStatusChanged` keep their original arguments.
 
 | Name | Additional fields | When to use it |
 | --- | --- | --- |
@@ -1464,7 +1495,7 @@ end)
 
 Use `orb.emit("notes.lua:Saved", { revision = 4 })` in a mapped key of a named dashboard or a connected callback. The prefix before the colon must match the emitting plugin’s exact name. The host reserves built-in events. Test handlers with [synthetic events](#choose-the-plugin-and-input) before wiring them to a live dashboard.
 
-**Calls and permissions.** The personal script can call exports directly. To let one export call another window, add a directed permission such as `allow = { conversation = { "session" } }` to the same `plug.connect` table. To receive a result, pass a fourth argument to `orb.call`, a callback taking `(result, event)`. The host queues delivery. Each operation runs in the provider’s own Lua state. Background callbacks cannot take focus, send prompts or answer requests.
+**Calls and permissions.** The routing script can call exports directly. To let one export call another window, add a directed permission such as `allow = { conversation = { "session" } }` to the same `plug.connect` table. To receive a result, pass a fourth argument to `orb.call`, a callback taking `(result, event)`. The host queues delivery. Each operation runs in the provider’s own Lua state. Background callbacks cannot take focus, send prompts or answer requests.
 
 Arguments, results and custom event data can contain `nil`, booleans, finite numbers, UTF-8 strings, dense arrays and string-keyed tables. Each payload can have up to 256 values including the root, eight levels and 16 KiB of UTF-8 across keys and values. When passing a thread, include `execution_host`, `thread_id`, `session_host` and `session_id` together. The thread must be online and visible to both windows.
 
@@ -1486,7 +1517,7 @@ By default, pressing `prefix a` in tmux returns you to the Orbmux view you left.
 3. Start a fresh client. While no agent is waiting, begin a reply and switch to tmux and back with `prefix a`. Your cursor returns to the unsent reply.
 4. Switch to tmux again. When another agent in the same workspace asks a question or requests approval, press `prefix a`. The dashboard opens. Run `:Tab resume` to return to the suspended tab with the same focus, scroll position and draft.
 
-**Choose a view.** Register one `OrbAttached` handler in the personal script selected by `plug.attach`. Orbmux asks only that script before the first frame on launch and each successful return from tmux. The event excludes conversation text and drafts.
+**Choose a view.** Register one `OrbAttached` handler in the script selected by `plug.attach`. Orbmux asks only that script before the first frame on launch and each successful return from tmux. The event excludes conversation text and drafts.
 
 ```lua
 -- plugin/attach.lua

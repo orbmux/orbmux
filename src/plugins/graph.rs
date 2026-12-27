@@ -13,6 +13,21 @@ pub enum Source {
     Git(String),
     Local(PathBuf),
     Personal(PathBuf),
+    /// Persistent owner. The reviewed revision belongs to the loaded instance.
+    Script {
+        source: String,
+        path: PathBuf,
+    },
+}
+
+impl Source {
+    pub(super) fn routes_for(&self, publisher: Option<&str>) -> bool {
+        match self {
+            Self::Personal(_) => publisher.is_none(),
+            Self::Script { source, .. } => publisher == Some(source),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,10 +88,12 @@ pub struct Graph {
     pub groups: Vec<Vec<String>>,
     pub diagnostics: Vec<String>,
     pub(super) selection_errors: BTreeMap<String, String>,
+    pub(super) interface_error: Option<String>,
     pub(super) recommendations: BTreeMap<String, store::Entry>,
     // Keep the configuration approvals behind each running plugin separate
     // from the plugin's own code identity.
     pub(super) distributions: HashMap<String, BTreeSet<String>>,
+    pub(super) reviewed: BTreeMap<String, super::trust::Identity>,
     local_roots: HashMap<String, PathBuf>,
     // Keep provenance out of Node equality and reload decisions.
     pub(super) origins: HashMap<String, Arc<Origins>>,
@@ -84,7 +101,11 @@ pub struct Graph {
 
 impl Graph {
     pub(super) fn selection_error(&self) -> Option<&str> {
-        self.selection_errors.values().next().map(String::as_str)
+        self.selection_errors
+            .values()
+            .next()
+            .or(self.interface_error.as_ref())
+            .map(String::as_str)
     }
 
     pub fn get(&self, name: &str) -> Option<&Node> {
@@ -114,7 +135,17 @@ impl Graph {
 }
 
 pub fn resolve(input: &Declarations) -> Graph {
-    compose(input, &input.layers.iter().collect::<Vec<_>>())
+    let mut graph = compose(input, &input.layers.iter().collect::<Vec<_>>());
+    graph.reviewed.clone_from(&input.reviewed);
+    if !input.layers.is_empty()
+        && graph.selection_errors.is_empty()
+        && let Err(error) = super::distribution::check_providers(input, &graph)
+    {
+        let message = format!("{error:#}");
+        graph.diagnostics.push(message.clone());
+        graph.interface_error = Some(message);
+    }
+    graph
 }
 
 fn visit(

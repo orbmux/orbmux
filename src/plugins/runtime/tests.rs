@@ -6,7 +6,7 @@ mod attachment_tests;
 mod composer_selection;
 mod dashboard_actions;
 mod dev;
-mod distributions;
+pub(super) mod distributions;
 mod layout;
 mod lifecycle_worker;
 mod local_reload;
@@ -2213,10 +2213,10 @@ fn validate_deferred_syntax_and_eager_registration() -> Result<()> {
     let paths = BTreeMap::from([("target".into(), dir.clone())]);
     fs::write(dir.join("plugin/a.lua"), "error('late failure')")?;
     let graph = graph::resolve(&config::read(&roots)?);
-    validate(&roots, &store::Lock::default(), &graph, &paths)?;
+    validate(&roots, &store::Lock::default(), &graph, &paths, true)?;
     let module = dir.join("lua/sub/c.lua");
     fs::write(&module, "syntax error")?;
-    assert!(validate(&roots, &store::Lock::default(), &graph, &paths).is_err());
+    assert!(validate(&roots, &store::Lock::default(), &graph, &paths, true).is_err());
     fs::remove_file(module)?;
     fs::write(config_file, r#"require("plug").setup({{dir="target"}})"#)?;
     assert!(
@@ -2224,7 +2224,8 @@ fn validate_deferred_syntax_and_eager_registration() -> Result<()> {
             &roots,
             &store::Lock::default(),
             &graph::resolve(&config::read(&roots)?),
-            &paths
+            &paths,
+            true
         )
         .is_err()
     );
@@ -2249,7 +2250,7 @@ fn validation_and_lazy_load_recheck_the_approved_directory() -> Result<()> {
     let moved = roots.config.join("moved");
     fs::rename(&dir, &moved)?;
     std::os::unix::fs::symlink(moved, dir)?;
-    assert!(validate(&roots, &store::Lock::default(), &graph, &paths).is_err());
+    assert!(validate(&roots, &store::Lock::default(), &graph, &paths, true).is_err());
     rt.submit(Job::Invoke(ROUTE, "Waiting".into()))?;
     assert!(registry(&rt).commands.is_empty());
     assert!(matches!(receive(&rt), Reply::Error(Some(_), _)));

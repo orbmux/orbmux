@@ -152,7 +152,7 @@ fn incompatible_api_blocks_validation_and_preserves_the_previous_vm() -> Result<
     )?;
     let graph = graph::resolve(&config::read(&roots)?);
     let paths = BTreeMap::from([("board".into(), roots.config.join("working"))]);
-    let failure = validate(&roots, &old.lock, &graph, &paths).unwrap_err();
+    let failure = validate(&roots, &old.lock, &graph, &paths, true).unwrap_err();
     assert!(failure.to_string().contains("99"), "{failure}");
     rt.submit(Job::Reload)?;
     let held = registry(&rt);

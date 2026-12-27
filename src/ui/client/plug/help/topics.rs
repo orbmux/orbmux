@@ -79,11 +79,15 @@ orbmux plug install-distribution alice/orbmux
 
 After review, Plug creates init.lua and a personal lua/plugins/ directory. With an existing profile, add { distribution = "alice/orbmux" } to your setup list and run :Plug install. Keep { import = "plugins" } to read your own declarations.
 
-Fetch [y/N] asks permission to contact one repository introduced by a distribution. Check each source, then review the exact commits and dependencies. Press d for the diff, y to approve or n to cancel.
+Fetch [y/N] asks permission to contact a new repository. Check the commits, scripts, selected windows and routing permissions. Press d for the diff, y to approve or n to cancel.
 
-Plug reads nested distributions first, siblings in list order and personal settings last. Each root imports its own files. Distributions can declare Git plugins through plug.setup. Keep interface calls, plugin/ scripts, dir and dev in personal configuration.
+plug-lock.json pins each revision. Approvals stay local. Startup checks snapshots offline. For recovery, try orbmux --clean, orbmux plug health and orbmux plug install.
 
-plug-lock.json records distributions separately from plugins. Approvals stay local. Startup verifies the installed snapshots offline. For a missing snapshot or approval, run orbmux plug health and orbmux plug install. Use orbmux --clean for recovery.
+Plug reads nested distributions first, siblings in order and personal settings last. The last plug.dashboard or plug.layout selects the home. Reader, composer, tabs, attachment and connections each use the last complete declaration. Placements merge by target and styles by field.
+
+Use require("plug").reader("bundled") to restore the built-in reader. Passing false disables it. If a window disappears, fix references in plug.style and plug.connect before reloading. A failed reload keeps the previous authorized layout and its drafts.
+
+Each plugin/NAME.lua runs separately with modules from its own lua/ directory. Use unique filenames. Keep each plug.attach or plug.connect script in the configuration that selects it. Local checkouts (dir) and watches (dev) belong in personal configuration.
 
 See also  portable, resolution, checkhealth, neovim"#,
         example: example!("docs/lua/plug.lua"),
@@ -1176,7 +1180,7 @@ See also  windows, dashboard, attach, scratch"#,
 
 require("plug").attach({ script = "attach.lua" })
 
-Register one OrbAttached handler. Orbmux asks only the selected personal script before the first frame on launch and each successful return from tmux. A notification alone leaves you in tmux.
+Register one OrbAttached handler. Orbmux asks only the selected script before the first frame on launch and each successful return from tmux. A notification alone leaves you in tmux.
 
 event.reason      "initial" on launch, "tmux" on return
 event.can_resume  true when your previous view is available
@@ -1328,7 +1332,7 @@ See also  connections, attach, orb.emit",
             "OrbUIEvent", "OrbThreadSelected", "OrbBufferChanged",
         ],
         summary: "Connect named views in a tab",
-        body: r#"After plug.layout in init.lua, choose a personal script and an optional reader window.
+        body: r#"After plug.layout in init.lua, choose a script in the same configuration and an optional reader window.
 require("plug").connect({ script = "links.lua", reader = "conversation" })
 
 In plugin/links.lua, use orb.on to listen for changes. Each event includes tab and window names.
@@ -1351,7 +1355,7 @@ See also  windows, orb.export, orb.emit"#,
 
 Register inside a dashboard factory. Keep state local to that view. Orbmux redraws the view after delivery. A callback can return a plain value to the caller. It cannot change focus or submit an action.
 
-The personal script can call exports directly. For an export in preview to call log, add allow = { preview = { "log" } } in plug.connect.
+The routing script can call exports directly. For an export in preview to call log, add allow = { preview = { "log" } } in plug.connect.
 
 Use nil, booleans, finite numbers, UTF-8 strings, arrays and string-keyed tables. Each payload has a limit of 16 KiB of strings, 256 values and eight levels. Access restrictions apply to later sends and results too.
 
@@ -1364,7 +1368,7 @@ See also  connections, orb.emit, previews"#,
         summary: "Publish a namespaced event",
         body: r#"orb.emit("trace.lua:Seen", data)
 
-Use the exact plugin name, a colon and a topic. Emit from a connected callback or a named dashboard's key mapping. The selected personal script subscribes with orb.on and receives event.data. Built-in events belong to Orbmux.
+Use the exact plugin name, a colon and a topic. Emit from a connected callback or a named dashboard's key mapping. The selected routing script subscribes with orb.on and receives event.data. Built-in events belong to Orbmux.
 
 Save the example as trace.lua. Use this events.json with the fixture runner.
 {"threads":[{"execution_host":"devbox","thread_id":"review"}],"events":[{"name":"ThreadSelected","window":"threads","index":1}]}

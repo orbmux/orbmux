@@ -1,6 +1,6 @@
 //! Declarative overrides are validated before the worker swaps generations.
 //! Keys refer to the view's original mappings. No user callback sees input.
-use super::{Declarations, fields, list, text};
+use super::{MAX_WINDOWS, dashboard_name, fields, list, text};
 use crate::ui::terminal;
 use anyhow::{Context, Result, bail, ensure};
 use clap::builder::styling::Style;
@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Styles {
     pub dashboard: ViewStyle,
+    pub(super) dashboard_set: bool,
     pub windows: BTreeMap<String, ViewStyle>,
     pub reader: ViewStyle,
     pub composer: ViewStyle,
@@ -30,7 +31,7 @@ pub enum Segment {
 }
 
 impl Styles {
-    pub(super) fn parse(spec: &Table, config: &Declarations) -> Result<Self> {
+    pub(super) fn parse(spec: &Table) -> Result<Self> {
         fields(spec, &["dashboard", "windows", "reader", "composer"], 0)?;
         let mut styles = Self::default();
         for (role, style) in [
@@ -39,10 +40,7 @@ impl Styles {
             ("composer", &mut styles.composer),
         ] {
             if let Some(view) = spec.raw_get::<Option<Table>>(role).context(role)? {
-                ensure!(
-                    role != "dashboard" || config.layout.is_none(),
-                    "use windows for a named layout"
-                );
+                styles.dashboard_set |= role == "dashboard";
                 *style = ViewStyle::parse(&view, role == "dashboard").context(role)?;
             }
         }
@@ -50,17 +48,17 @@ impl Styles {
             for pair in windows.pairs::<Value, Value>() {
                 let (name, view) = pair?;
                 let name = text(&name)?;
-                let (layout, slot) = match name.split_once('/') {
-                    Some((page, slot)) => (
-                        config.attachment.as_ref().and_then(|a| a.layouts.get(page)),
-                        slot,
-                    ),
-                    None => (config.layout.as_ref(), name.as_str()),
-                };
+                // One ordinary layout plus at most 16 attachment layouts.
                 ensure!(
-                    layout.is_some_and(|l| l.windows().iter().any(|(n, _)| *n == slot)),
-                    "unknown window {name}"
+                    styles.windows.len() < 17 * MAX_WINDOWS,
+                    "too many styled windows"
                 );
+                if let Some((page, slot)) = name.split_once('/') {
+                    dashboard_name(page).context("invalid attachment layout name")?;
+                    dashboard_name(slot).context("invalid style window name")?;
+                } else {
+                    dashboard_name(&name).context("invalid style window name")?;
+                }
                 let view = view
                     .as_table()
                     .with_context(|| format!("expected style table for {name}"))?;
@@ -70,6 +68,20 @@ impl Styles {
             }
         }
         Ok(styles)
+    }
+
+    pub(super) fn merge(&mut self, next: &Self) -> Result<()> {
+        self.dashboard_set |= next.dashboard_set;
+        self.dashboard.merge(&next.dashboard)?;
+        self.reader.merge(&next.reader)?;
+        self.composer.merge(&next.composer)?;
+        for (window, style) in &next.windows {
+            self.windows
+                .entry(window.clone())
+                .or_default()
+                .merge(style)?;
+        }
+        Ok(())
     }
 
     pub fn home(&self, window: Option<&str>) -> Option<&ViewStyle> {
@@ -89,6 +101,16 @@ fn character(key: &str) -> Result<char> {
 }
 
 impl ViewStyle {
+    fn merge(&mut self, next: &Self) -> Result<()> {
+        self.highlights.extend(next.highlights.clone());
+        self.keys.extend(&next.keys);
+        ensure!(self.keys.len() <= 64, "too many local keys");
+        if next.statusline.is_some() {
+            self.statusline.clone_from(&next.statusline);
+        }
+        Ok(())
+    }
+
     fn parse(view: &Table, dashboard: bool) -> Result<Self> {
         fields(view, &["highlights", "keys", "statusline"], 0)?;
         let mut style = Self::default();
