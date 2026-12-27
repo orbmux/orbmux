@@ -848,3 +848,6 @@ mod guide;
 
 #[path = "plug_distributions/demo.rs"]
 mod demo;
+
+#[path = "plug_distributions/workflow.rs"]
+mod workflow;

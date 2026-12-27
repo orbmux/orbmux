@@ -115,7 +115,7 @@ label.seen = true
     repo.git(&["rev-parse", "HEAD"])
 }
 
-fn review(orb: &Orb, repo: &Repo, action: &str) -> (tmux::Tmux, String) {
+fn review_client(orb: &Orb, repo: &Repo) -> tmux::Tmux {
     let tm = plug::client(orb, &orb.dir);
     let mut cmd = std::process::Command::new("git");
     repo.env(&mut cmd);
@@ -127,6 +127,10 @@ fn review(orb: &Orb, repo: &Repo, action: &str) -> (tmux::Tmux, String) {
             value.unwrap().to_str().unwrap(),
         ]);
     }
+    tm
+}
+
+fn review(tm: &tmux::Tmux, action: &str) -> String {
     let pane = tm.run(&[
         "new-window",
         "-P",
@@ -139,7 +143,7 @@ fn review(orb: &Orb, repo: &Repo, action: &str) -> (tmux::Tmux, String) {
     ]);
     tm.run(&["resize-window", "-t", &pane, "-x", "180", "-y", "52"]);
     tm.shows(&pane, "Confirm [y/N/d for diff]");
-    (tm, pane)
+    pane
 }
 
 #[test]
@@ -151,7 +155,8 @@ fn a_downloaded_script_cannot_fall_back_to_a_personal_module() {
     let repo = Repo::new();
     repo.commit("init.lua", "require('plug').setup({})");
     repo.commit("plugin/check.lua", "assert(require('private_helper'))");
-    let (tm, pane) = review(&orb, &repo, "install-distribution alice/ui");
+    let tm = review_client(&orb, &repo);
+    let pane = review(&tm, "install-distribution alice/ui");
     tm.shows(&pane, "check.lua");
     tm.keys(&pane, &["y", "Enter"]);
     tm.shows(&pane, "exit=1");
@@ -208,7 +213,8 @@ esac
         ),
     )
     .unwrap();
-    let config = plug::config(&orb.dir);
+    let original = Orb::new();
+    let config = plug::config(&original.dir);
     fs::write(config.join("init.lua"), PERSONAL).unwrap();
     fs::create_dir_all(config.join("lua")).unwrap();
     fs::write(
@@ -217,8 +223,9 @@ esac
     )
     .unwrap();
 
-    let (tm, pane) = review(orb, &alice, "install");
-    let review = tm.capture(&pane).to_ascii_lowercase();
+    let tm = review_client(&original, &alice);
+    let pane = review(&tm, "install");
+    let report = tm.capture(&pane).to_ascii_lowercase();
     for token in [
         a.as_str(),
         b.as_str(),
@@ -230,7 +237,7 @@ esac
         "connect",
         "book",
     ] {
-        assert!(review.contains(token), "{token} missing in {review}");
+        assert!(report.contains(token), "{token} missing in {report}");
     }
     tm.keys(&pane, &["y", "Enter"]);
     tm.shows(&pane, "exit=0");
@@ -238,6 +245,56 @@ esac
         fs::read_to_string(config.join("init.lua")).unwrap(),
         PERSONAL
     );
+
+    // Transfer only the profile after both branches have moved. The recipient
+    // must review the original commits and grant its own approvals.
+    let tips = [
+        alice.commit("init.lua", &format!("{ALICE}\n-- next")),
+        bob.commit("init.lua", &format!("{BOB}\n-- next")),
+    ];
+    let recipient = plug::config(&orb.dir);
+    fs::create_dir_all(recipient.join("lua")).unwrap();
+    for file in ["init.lua", "lua/label.lua", "plug-lock.json"] {
+        fs::copy(config.join(file), recipient.join(file)).unwrap();
+    }
+    let approvals = orb.dir.join("state/orbmux/plug/approvals.json");
+    let locked = fs::read(config.join("plug-lock.json")).unwrap();
+    let tm = review_client(orb, &alice);
+    for action in ["restore", "update", "rollback"] {
+        let pane = review(&tm, action);
+        if action == "restore" {
+            assert!(!approvals.exists());
+            let preview = tm.capture(&pane);
+            assert!(tips.iter().all(|tip| !preview.contains(tip)));
+        }
+        let expected = if action == "update" {
+            [&tips[0], &tips[1]]
+        } else {
+            [&a, &b]
+        };
+        for revision in expected {
+            tm.shows(&pane, revision);
+        }
+        tm.keys(&pane, &["y", "Enter"]);
+        tm.shows(&pane, "exit=0");
+        let applied = fs::read(recipient.join("plug-lock.json")).unwrap();
+        let selected: serde_json::Value = serde_json::from_slice(&applied).unwrap();
+        let grants = fs::read_to_string(&approvals).unwrap();
+        for (author, revision) in ["alice", "bob"].into_iter().zip(expected) {
+            let url = format!("https://github.com/{author}/ui.git");
+            assert_eq!(selected["distributions"][url]["commit"], *revision);
+            assert!(grants.contains(revision));
+        }
+        if action != "update" {
+            assert_eq!(applied, locked);
+        }
+        for file in ["init.lua", "lua/label.lua"] {
+            assert_eq!(
+                fs::read(recipient.join(file)).unwrap(),
+                fs::read(config.join(file)).unwrap()
+            );
+        }
+    }
 }
 
 fn trial(width: &str) {
@@ -284,6 +341,7 @@ fn trial(width: &str) {
     client.shows("private-85 edited");
     client.keys(&["C-g"]);
     client.shows("Editor exited with exit status: 1");
+    client.shows("private-85 edited");
     assert!(!tm.capture(pane).contains("rejected"));
     client.keys(&["Escape"]);
     client.shows("Live devbox/default");
@@ -331,8 +389,47 @@ fn trial(width: &str) {
     client.shows("private-85 edited");
     client.keys(&["C-a", "a"]);
     client.at(&source);
+    let before = orb.run(&["status"]);
+    assert!(!orb.run(&["list"]).to_string().contains("private-85"));
+    assert!(!before.to_string().contains("private-85"));
+    assert_eq!(before["turns"], serde_json::json!([]));
+
+    // Restart both processes so an in-memory draft cannot satisfy the check.
+    tm.run(&["kill-pane", "-t", pane]);
+    orb.stop();
+    orb.start();
+    let resumed = rig.attach("plain");
+    let next = &resumed.pane;
+    resumed.at(&source);
+    tm.run(&["resize-window", "-t", next, "-x", width]);
+    resumed.keys(&["C-a", "a"]);
+    resumed.shows("Preview  devbox/default");
+    assert!(!tm.capture(next).contains("private-85"));
+    resumed.keys(&["Enter"]);
+    resumed.shows("Live devbox/default · readable 0");
+    resumed.keys(&["i"]);
+    resumed.shows("private-85 edited");
+    resumed.keys(&["Escape"]);
+    resumed.shows("Live devbox/default");
+    tm.command(next, "DraftDiscard");
+    resumed.shows("Discard draft?");
+    resumed.keys(&["y"]);
+    resumed.shows("Draft discarded");
+    tm.command(next, "Drafts");
+    resumed.shows("No private drafts");
+    resumed.keys(&["Escape"]);
+    resumed.shows("Live devbox/default");
+    resumed.keys(&["C-a", "a"]);
+    resumed.at(&source);
+    let clean = tm.dashboard(&orb, &["--clean"]);
+    tm.shows(&clean, "[0] default");
+    tm.command(&clean, "Drafts");
+    tm.shows(&clean, "No private drafts");
+    assert!(!tm.capture(&clean).contains("private-85"));
+    let after = orb.run(&["status"]);
+    assert!(!after.to_string().contains("private-85"));
+    assert_eq!(after["turns"], serde_json::json!([]));
     assert_eq!(fs::read(config.join("plug-lock.json")).unwrap(), lock);
-    assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
 }
 
 #[test]
@@ -383,7 +480,8 @@ end)
             ("route.lua", route),
         ],
     );
-    let (tm, pane) = review(&orb, &repo, "install-distribution alice/ui");
+    let tm = review_client(&orb, &repo);
+    let pane = review(&tm, "install-distribution alice/ui");
     tm.shows(&pane, "Allow source -> sink");
     tm.keys(&pane, &["y", "Enter"]);
     tm.shows(&pane, "exit=0");
