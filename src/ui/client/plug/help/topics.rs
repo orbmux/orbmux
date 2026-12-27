@@ -53,8 +53,21 @@ pub(super) const TOPICS: &[Topic] = &[
 
 Open :Commands to find commands by name or description. In --clean mode, use :help or test from the shell. User plugins stay disabled.
 
-See also  authoring, checkhealth, bundled-dashboard, bundled-reader, bundled-composer, neovim, fixtures, reload",
+See also  portable, authoring, checkhealth, bundled-dashboard, bundled-reader, bundled-composer, neovim, fixtures, reload",
         example: WAITING,
+    },
+    Topic {
+        name: "portable",
+        aliases: &["lua/plugins", "plugin declarations"],
+        summary: "Install from one copied Lua file",
+        body: r#"Run :Plug health to find the config directory. Save a trusted declaration as lua/plugins/kanban.lua there. Press e for the example. Replace both fictional repositories with the author's sources.
+
+With no root init.lua, Plug reads lua/plugins/init.lua first if present, then the other Lua files in filename order. Each file returns a list. A root init.lua controls discovery even when empty. Use require("plug").setup("plugins") there or add { import = "plugins" } to your existing setup list.
+
+Run :Plug install and review the board, library and revisions before confirming. Open :Kanban or press your prefix then K. Edit your copy and run :Plug reload. Updates leave the file alone.
+
+Keep runnable personal scripts in plugin/. See also  getting-started, checkhealth, reload"#,
+        example: example!("examples/portable/lua/plugins/kanban.lua"),
     },
     Topic {
         name: "authoring",

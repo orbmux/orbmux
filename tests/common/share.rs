@@ -6,6 +6,116 @@ use super::remote;
 const INSTALL: &str = r#"require("plug").setup({ "alice/waiting.orbmux" })"#;
 
 #[test]
+fn portable_board_help_is_available_before_installation() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--clean"]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "help portable");
+    tm.shows(&pane, "lua/plugins/kanban.lua");
+    tm.keys(&pane, &["e"]);
+    tm.shows(&pane, "alice/cards.orbmux");
+    tm.shows(&pane, "<cmd>Kanban<cr>");
+}
+
+#[test]
+fn portable_board_installs_and_updates_from_just_the_copied_declaration() {
+    let board = Repo::new();
+    let cards = Repo::new();
+    // Only the two independent upstreams are reachable in this fixture.
+    fs::write(
+        board.ssh_command(),
+        format!(
+            r#"#!/bin/sh
+set -eu
+for arg; do last="$arg"; done
+case "$last" in
+    "git-upload-pack '/alice/kanban.orbmux.git'") exec git upload-pack "$(dirname "$0")" ;;
+    "git-upload-pack '/alice/cards.orbmux.git'") exec git upload-pack '{}' ;;
+    *) exit 1 ;;
+esac
+"#,
+            cards.path().join(".git").display()
+        ),
+    )
+    .unwrap();
+    let library = cards.commit("lua/cards.lua", "return {}");
+    // Give the example board a configurable heading from the library.
+    let script = include_str!("../../examples/kanban.orbmux/plugin/kanban.lua")
+        .replace("\"Kanban  \" .. total", "cards.title .. '  ' .. total");
+    board.commit(
+        "plugin/kanban.lua",
+        &format!("local cards = require('cards')\n{script}"),
+    );
+    let setup = r#"
+        local cards = require("cards")
+        return { setup = function(opts)
+            assert(cards.title == nil)
+            cards.title = opts.title .. " v1"
+        end }
+    "#;
+    let first = board.commit("lua/kanban.lua", setup);
+    let mut orb = Orb::new();
+    let config = orb.dir.join("config/orbmux");
+    let root = config.join("init.lua");
+    let file = config.join("lua/plugins/kanban.lua");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let original = fs::read("examples/portable/lua/plugins/kanban.lua").unwrap();
+    fs::write(&file, &original).unwrap();
+    let preview = super::run(&orb, &board, &["install"], false);
+    for expected in [
+        "alice/kanban.orbmux",
+        "alice/cards.orbmux",
+        &first,
+        &library,
+    ] {
+        assert!(preview.contains(expected), "{preview}");
+    }
+    assert!(!root.exists() && !config.join("plug-lock.json").exists());
+    orb.start();
+    let tm = remote(&orb, &board);
+    let review = tm.review("install");
+    fs::write(&root, "require('plug').setup('plugins')").unwrap();
+    assert!(tm.answer(&review, "y", false).contains("stale"));
+    assert!(!config.join("plug-lock.json").exists());
+    fs::remove_file(&root).unwrap();
+
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "Plug install");
+    tm.shows(&pane, "Confirm");
+    tm.keys(&pane, &["y"]);
+    tm.shows(&pane, "Reloaded");
+    tm.command(&pane, "Plug");
+    tm.shows(&pane, "On demand  kanban");
+    tm.keys(&pane, &["q", "C-b", "K"]);
+    tm.shows_row(&pane, "My board v1 1");
+    tm.keys(&pane, &["q"]);
+    fs::write(&file, "error('PRIVATE_MARKER')").unwrap();
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "lua/plugins/kanban.lua");
+    assert!(!tm.capture(&pane).contains("PRIVATE_MARKER"));
+    tm.keys(&pane, &["q"]);
+    tm.command(&pane, "Kanban");
+    tm.shows_row(&pane, "My board v1 1");
+    tm.keys(&pane, &["q"]);
+    fs::write(&file, &original).unwrap();
+    let second = board.commit("lua/kanban.lua", &setup.replace("v1", "v2"));
+    tm.command(&pane, "Plug update kanban");
+    tm.shows(&pane, "Confirm");
+    tm.keys(&pane, &["y"]);
+    tm.shows(&pane, "Reloaded");
+    tm.command(&pane, "Kanban");
+    tm.shows_row(&pane, "My board v2 1");
+    let lock = super::lock(&orb);
+    assert_eq!(lock["plugins"]["kanban"]["commit"], second);
+    assert_eq!(lock["plugins"]["cards.orbmux"]["commit"], library);
+    assert_eq!(fs::read(file).unwrap(), original);
+    assert!(!root.exists());
+}
+
+#[test]
 fn share_unchanged_waiting() {
     let repo = Repo::new();
     let mut alice = Orb::new();

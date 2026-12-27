@@ -343,7 +343,7 @@ pub fn health(roots: &Roots) -> Vec<String> {
             let graph = graph::resolve(&input);
             if !graph.diagnostics.is_empty() {
                 lines.extend(graph.diagnostics);
-                lines.push("Fix the declarations in init.lua, then :Plug reload".into());
+                lines.push("Fix the reported declarations, then :Plug reload".into());
             }
             if let (Ok(lock), Ok(approvals)) = (lock, approvals) {
                 for node in graph.nodes {
@@ -358,9 +358,16 @@ pub fn health(roots: &Roots) -> Vec<String> {
                 }
             }
         }
-        Err(error) => lines.push(format!(
-            "Config error: {error:#} · fix init.lua and :Plug reload"
-        )),
+        Err(error) => {
+            let target = if roots.config.join("init.lua").exists() {
+                "init.lua or its imports"
+            } else {
+                "the reported configuration"
+            };
+            lines.push(format!(
+                "Config error: {error:#} · fix {target} and :Plug reload"
+            ));
+        }
     }
     lines
         .into_iter()

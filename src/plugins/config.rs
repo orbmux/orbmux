@@ -124,21 +124,26 @@ pub(super) fn profile_error(error: anyhow::Error) -> anyhow::Error {
         return anyhow::anyhow!("invalid JSON at line {}, column {}", e.line(), e.column());
     }
     if let Some(e) = error.downcast_ref::<mlua::Error>() {
-        let line = e
-            .to_string()
-            .split_once("init.lua:")
-            .and_then(|(_, tail)| tail.split_once(':'))
-            .and_then(|(n, _)| n.parse::<u32>().ok());
-        let location = line.map(|n| format!(":{n}")).unwrap_or_default();
-        return anyhow::anyhow!("bad profile · check Lua in init.lua{location} and its imports");
+        return lua_error(Path::new("init.lua"), e);
     }
     error
 }
 
+fn lua_error(file: &Path, error: &mlua::Error) -> anyhow::Error {
+    // Lua can abbreviate long paths. Take only the line number from the
+    // diagnostic and always use the path supplied by the reader.
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let line = error
+        .to_string()
+        .split_once(&format!("{name}:"))
+        .and_then(|(_, tail)| tail.split_once(':'))
+        .and_then(|(n, _)| n.parse::<u32>().ok());
+    let location = line.map(|n| format!(":{n}")).unwrap_or_default();
+    anyhow::anyhow!("bad profile · check Lua in {}{location}", file.display())
+}
+
 pub fn read(roots: &Roots) -> Result<Declarations> {
-    let init = roots.config.join("init.lua");
-    let scripts = roots.config.join("plugin");
-    if !init.try_exists()? && !scripts.try_exists()? {
+    if !roots.config.try_exists()? {
         return Ok(Declarations::default());
     }
     let mut reader = Reader {
@@ -150,7 +155,7 @@ pub fn read(roots: &Roots) -> Result<Declarations> {
     };
     // Keep an attempted home selection visible to the client even if
     // a later step, such as enumerating personal plugins, fails.
-    if let Err(error) = reader.read_files(&init, &scripts) {
+    if let Err(error) = reader.read_files() {
         if let Some(home) = reader.lua.app_data_ref::<InvalidHome>() {
             return Err(error.context(*home));
         }
@@ -160,15 +165,21 @@ pub fn read(roots: &Roots) -> Result<Declarations> {
 }
 
 impl Reader<'_> {
-    fn read_files(&mut self, init: &Path, scripts: &Path) -> Result<()> {
-        if init.try_exists()? {
-            self.init(init)
+    fn read_files(&mut self) -> Result<()> {
+        let init = self.roots.config.join("init.lua");
+        // A broken root symlink is an explicit setup error, not permission
+        // to switch to automatic discovery.
+        if init.try_exists()? || init.is_symlink() {
+            self.init(Some(&init))
                 .with_context(|| init.display().to_string())?;
+        } else if self.roots.config.join("lua/plugins").try_exists()? {
+            self.init(None)?;
         }
+        let scripts = self.roots.config.join("plugin");
         if !scripts.try_exists()? {
             return Ok(());
         }
-        for path in self.list(scripts)? {
+        for path in self.list(&scripts)? {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let mut node = Node::new(name, Source::Personal(path.clone()), path.clone());
             if let Err(error) = self.source(&path) {
@@ -230,7 +241,7 @@ impl Reader<'_> {
         Ok(files)
     }
 
-    fn init(&mut self, init: &Path) -> Result<()> {
+    fn init(&mut self, init: Option<&Path>) -> Result<()> {
         let lua = self.lua.clone();
         let plug = lua.create_table()?;
         plug.set(
@@ -296,11 +307,15 @@ impl Reader<'_> {
                 Ok(plug.clone())
             })?,
         )?;
-        lua::load(&lua, self.source(init)?, init).exec()?;
-        match lua.named_registry_value::<Value>("specs")? {
-            Value::Nil => (),
-            Value::String(module) => self.import(&module.to_str()?)?,
-            specs => self.specs(specs, init)?,
+        if let Some(init) = init {
+            lua::load(&lua, self.source(init)?, init).exec()?;
+            match lua.named_registry_value::<Value>("specs")? {
+                Value::Nil => (),
+                Value::String(module) => self.import(&module.to_str()?)?,
+                specs => self.specs(specs, init)?,
+            }
+        } else {
+            self.import("plugins")?;
         }
         self.input.dashboard = ProviderChoice::read(&lua, "dashboard")?;
         self.input.reader = ProviderChoice::read(&lua, "reader").context("plug.reader")?;
@@ -370,7 +385,12 @@ impl Reader<'_> {
             }
             self.imports.push(target);
             let lua = self.lua.clone();
-            let specs = lua::load(&lua, self.source(&path)?, &path).eval::<Value>()?;
+            let specs = lua::load(&lua, self.source(&path)?, &path)
+                .eval::<Value>()
+                .map_err(|e| {
+                    let file = path.strip_prefix(&self.roots.config).unwrap_or(&path);
+                    lua_error(file, &e)
+                })?;
             self.specs(specs, &path)
                 .with_context(|| path.display().to_string())?;
             self.imports.pop();
@@ -1026,6 +1046,84 @@ mod tests {
         )?;
         let graph = resolve(&read(&roots)?);
         assert!(graph.get("tool").unwrap().error.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn portable_directory_matches_explicit_import() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().join("config"),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        assert_eq!(read(&roots)?, Declarations::default());
+        assert!(!roots.config.exists());
+        let dir = roots.config.join("lua/plugins");
+        let init = roots.config.join("init.lua");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("z.lua"), "return {'alice/last'}")?;
+        fs::write(dir.join("a.lua"), "return {'alice/second'}")?;
+        fs::write(
+            dir.join("init.lua"),
+            "assert(require('plug') and not seen and not os and not orb) seen = true return {'alice/first'}",
+        )?;
+        let discovered = read(&roots)?;
+        let names = |d: &Declarations| {
+            d.specs
+                .iter()
+                .map(|s| s.node.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&discovered), ["first", "second", "last"]);
+        assert!(!init.exists());
+        assert_eq!(fs::read_dir(&roots.config)?.count(), 1);
+        fs::create_dir(roots.config.join("plugin"))?;
+        fs::write(
+            roots.config.join("plugin/mine.lua"),
+            "error('runtime only')",
+        )?;
+        let with_script = read(&roots)?;
+        assert_eq!(names(&with_script), ["first", "second", "last", "mine.lua"]);
+        for setup in ["'plugins'", "{{import='plugins'}}"] {
+            fs::write(&init, format!("require('plug').setup({setup})"))?;
+            let explicit = read(&roots)?;
+            assert_eq!(explicit.specs, with_script.specs);
+            assert_eq!(explicit.listings, with_script.listings);
+            assert_ne!(explicit, with_script, "review must notice a new root");
+        }
+        fs::write(&init, "")?;
+        assert_eq!(names(&read(&roots)?), ["mine.lua"]);
+        fs::write(&init, "require('plug').setup({'bob/only'})")?;
+        assert_eq!(names(&read(&roots)?), ["only", "mine.lua"]);
+        fs::write(&init, "error('broken root')")?;
+        assert!(read(&roots).is_err());
+        fs::remove_file(&init)?;
+        std::os::unix::fs::symlink("missing.lua", &init)?;
+        assert!(read(&roots).is_err(), "a broken root is still explicit");
+        Ok(())
+    }
+
+    #[test]
+    fn portable_directory_rejects_bad_lists_cycles_and_escapes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let roots = Roots {
+            config: home.path().join("config"),
+            data: home.path().join("data"),
+            state: home.path().join("state"),
+        };
+        let dir = roots.config.join("lua/plugins");
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("board.lua");
+        for body in ["return {cmd='Board'}", "return {{import='plugins'}}"] {
+            fs::write(&file, body)?;
+            let error = format!("{:#}", read(&roots).unwrap_err());
+            assert!(error.contains("board.lua"), "{error}");
+        }
+        fs::rename(&file, home.path().join("external.lua"))?;
+        std::os::unix::fs::symlink(home.path().join("external.lua"), file)?;
+        let error = format!("{:#}", read(&roots).unwrap_err());
+        assert!(error.contains("escapes config root"), "{error}");
         Ok(())
     }
 

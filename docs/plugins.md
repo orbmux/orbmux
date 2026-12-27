@@ -11,6 +11,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | Try | What you’ll find |
 | --- | --- |
 | `:help getting-started` | [Your first command](#try-a-personal-command) |
+| `:help portable` | [Install from one copied Lua file](#install-from-one-copied-lua-file) |
 | `:help neovim` | [LuaLS completion](#completion-in-neovim) and the bundled type definitions |
 | `:help scratch` | [Edit a scratchpad](#edit-a-scratchpad) and add a local Normal mode key |
 | `:help bundled-dashboard` | [Customize the bundled dashboard](#customize-the-bundled-dashboard) or recover with Lua disabled |
@@ -83,6 +84,28 @@ end, { desc = "Show threads waiting for input" })
 ```
 
 Tab completes a command and Esc cancels it. While typing a prompt or using Insert mode, `:` is ordinary text. For a direct jump to the next pending request, the built-in `:NextWaiting` works even without this script. The Codex command `/plugins` browses provider plugins on the execution host. Orbmux’s `:Plug` manages extensions for this client.
+
+## Install from one copied Lua file
+
+Run `orbmux plug health` to find your configuration directory. Save a trusted plugin declaration as `lua/plugins/kanban.lua` under that directory. With no root `init.lua`, Plug discovers it automatically. Each file returns a **list** of plugin declarations. Keep executable personal scripts in the separate `plugin/` directory.
+
+To try this with the [local Kanban example](../examples/kanban.orbmux), put its directory at `~/src/kanban.orbmux` or change `dir` to your checkout's absolute path. Save these lines in `lua/plugins/kanban.lua`.
+
+```lua
+return {
+  {
+    dir = "~/src/kanban.orbmux",
+    cmd = "Kanban",
+    keys = { { "<prefix>K", "<cmd>Kanban<cr>", desc = "Open board" } },
+  },
+}
+```
+
+**Already have a root `init.lua`?** Even an empty one controls discovery. Add `{ import = "plugins" }` to your existing setup list. If the file has no setup call yet, add `require("plug").setup("plugins")` once. Plug reads `lua/plugins/init.lua` first when present, then the remaining Lua files in filename order.
+
+Run `:Plug install`, review the directory and confirm if you trust it. Open `:Kanban` or press your prefix then `K`. Edit the mapping in your copy and run `:Plug reload`. If a file fails to load, check `:Plug health`, repair the indicated file and reload.
+
+For a Git plugin, copy the author's self-contained declaration including its dependencies. The [Git example](../examples/portable/lua/plugins/kanban.lua) uses fictional repositories and a board that supports a title option. Replace both sources and use the options supported by your plugin. Review the exact revisions before confirming. Plug updates the installed repositories and leaves your Lua file untouched. You can keep using it without the original distribution.
 
 ## Generate a local plugin
 
@@ -735,7 +758,7 @@ The first matching command, key or event loads dependencies first, activates the
 | `keys` | List prefix chords, command targets and optional descriptions as above. |
 | `opts`, `main` | Pass a data table to the module’s `setup` function. Use `main` to override the module name. |
 
-For multiple config files, use `require("plug").setup("plugins")` or include `{ import = "plugins" }` in an inline list. The loader reads `lua/plugins/init.lua` first if present, then the other `lua/plugins/*.lua` files in filename order. Each file returns a list.
+You can [keep each declaration in its own file](#install-from-one-copied-lua-file). Plug discovers `lua/plugins/` automatically when the profile has no root `init.lua`. With a root file, use `require("plug").setup("plugins")` or include `{ import = "plugins" }` in an inline list.
 
 ```lua
 -- lua/plugins/waiting.lua

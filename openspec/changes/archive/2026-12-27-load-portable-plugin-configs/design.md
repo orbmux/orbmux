@@ -14,4 +14,10 @@ Open Kanban from one copied Lua file in a fresh profile. Today an author can sha
 
 Compare a fresh profile with an explicit directory import. Both must produce the same review and exactly one deferred command. Repeat with the distribution repository absent.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../docs/tasks/community-plugins.md)
+### Results on 2026-12-27
+
+The [local walkthrough](../../../../docs/plugins.md#install-from-one-copied-lua-file) opened the unmodified example board through both `:Kanban` and prefix `K` in a private tmux session. The profile had no root `init.lua` before or after installation.
+
+Run `cargo test --locked --test plug_sharing portable_board` to repeat the offline help and Git checks. The [copied declaration](../../../../examples/portable/lua/plugins/kanban.lua) uses two fictional sources served by isolated test repositories. Adding a root file during review invalidated confirmation. After fresh review, the board loaded on demand, retained its previous view command through a broken reload and picked up a new plugin revision with the declaration unchanged.
+
+[Milestone design](../../../../docs/superpowers/specs/2026-12-27-community-plugins-design.md) · [Task index](../../../../docs/tasks/community-plugins.md)

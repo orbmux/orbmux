@@ -102,6 +102,28 @@ fn health_without_orb() {
 }
 
 #[test]
+fn portable_directory_reports_the_copied_file_and_clean_skips_it() {
+    let mut orb = Orb::new();
+    let dir = plug::config(&orb.dir);
+    fs::create_dir_all(dir.join("lua/plugins")).unwrap();
+    fs::write(dir.join("lua/plugins/board.lua"), "error('PRIVATE_MARKER')").unwrap();
+    fs::write(dir.join("plugin/oops.lua"), "error('PRIVATE_SCRIPT')").unwrap();
+    let out = plug::shell(&orb).args(["plug", "health"]).output().unwrap();
+    assert!(out.status.success());
+    let report = String::from_utf8(out.stdout).unwrap();
+    assert!(report.contains("lua/plugins/board.lua:1"), "{report}");
+    assert!(!report.contains("PRIVATE_") && !report.contains("fix init.lua"));
+    assert!(!dir.join("init.lua").exists() && !dir.join("plug-lock.json").exists());
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--clean"]);
+    tm.shows(&pane, "[0] default");
+    tm.command(&pane, "Plug health");
+    tm.shows(&pane, "Clean mode");
+    assert!(!tm.capture(&pane).contains("PRIVATE_"));
+}
+
+#[test]
 fn clean_skips_config() {
     let mut orb = Orb::new();
     orb.start();
