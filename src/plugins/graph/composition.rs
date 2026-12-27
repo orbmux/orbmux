@@ -3,7 +3,7 @@
 mod selection;
 use super::{Graph, Node, Source, groups, visit};
 use crate::plugins::config::{Declarations, MAX_TRIGGERS, Spec};
-use selection::Claim;
+pub(in crate::plugins) use selection::Claim;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -298,10 +298,22 @@ fn layers<'a>(
     layers
 }
 
+#[cfg(test)]
 pub(in crate::plugins) fn compose(
     personal: &Declarations,
     distributions: &[&Declarations],
 ) -> Graph {
+    compose_with_claims(personal, distributions).0
+}
+
+// Inspection can borrow both sides of a failed selection until the profile
+// is dropped. Runtime graphs retain only the value-free field history.
+pub(in crate::plugins) type Claims<'a> = HashMap<&'a str, Vec<Claim<'a>>>;
+
+pub(super) fn compose_with_claims<'a>(
+    personal: &'a Declarations,
+    distributions: &[&'a Declarations],
+) -> (Graph, Claims<'a>) {
     let choices: HashMap<_, _> = personal
         .specs
         .iter()
@@ -432,5 +444,5 @@ pub(in crate::plugins) fn compose(
         }
     }
     graph.groups = groups(&graph.nodes);
-    graph
+    (graph, claims)
 }

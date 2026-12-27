@@ -298,6 +298,10 @@ pub struct Registry {
     pub recovering_layout: bool,
     // A failed replacement leaves the current panels and routes valid.
     pub dashboard_reload_error: Option<String>,
+    // The short notice is cleared after announce(). Inspectors still need
+    // to distinguish a rejected profile and individual groups kept alive.
+    pub(crate) rejected_profile: bool,
+    pub(crate) retained: BTreeSet<String>,
     pub placements: BTreeMap<String, config::Placement>,
     pub commands: BTreeMap<String, Binding>,
     pub keys: BTreeMap<String, Binding>,
@@ -760,6 +764,7 @@ impl Worker {
                     let path = format!("{}: ", self.roots.config.join("init.lua").display());
                     detail.replacen(&path, "", 1)
                 };
+                self.info.rejected_profile = true;
                 self.info.dashboard_reload_error = Some(plain(&notice));
                 self.announce();
                 return;
@@ -944,7 +949,7 @@ impl Worker {
                 }
             }
         }
-        let retired = self.instances.replace(next, failed, &info.graph);
+        let retired = self.instances.replace(next, failed, &mut info);
         if let Some(links) = &info.connections
             && !self
                 .instances

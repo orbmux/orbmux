@@ -12,6 +12,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | --- | --- |
 | `:help getting-started` | [Your first command](#try-a-personal-command) |
 | `:help portable` | [Install from one copied Lua file](#install-from-one-copied-lua-file) |
+| `:help explain` | [Trace a setting to its file and compare the client with disk](#explain-plugin-settings) |
 | `:help distributions` | [Install a Git configuration and keep personal overrides](#install-a-git-configuration) |
 | `:help resolution` | [Resolve plugin source and version conflicts](#resolve-plugin-source-and-version-conflicts) |
 | `:help neovim` | [LuaLS completion](#completion-in-neovim) and the bundled type definitions |
@@ -68,6 +69,31 @@ Run **`:checkhealth`** or **`:Plug health`**. Scroll with `j/k` and press `q` to
 | A command or mapping takes priority | Rename the losing command or change its key and reload. Use `:Inspect` to locate the active handler. |
 | On demand | The plugin is waiting for its trigger. Checking health leaves it unloaded. |
 | Git or LuaLS unavailable | Local tests and playground sessions still work. Install Git to share plugins or LuaLS for editor completion. |
+
+## Explain plugin settings
+
+Run **`:Plug explain kanban`** in a client or select Kanban in `:Plug` and press **`e`**. Tab completes the action and names the client knows. Scroll with `j/k` or Page Up and Page Down. Backspace returns to the selected plugin and `q` closes the manager.
+
+Run `orbmux plug explain kanban` in a shell for the same **Disk** report without a daemon. Use the plugin name or its configured alias. Plug reads the profile and reviewed local snapshots offline. It leaves on-demand plugins unloaded and makes no changes to approvals or the lock.
+
+For example, Alice supplies columns and a preview setting, Bob chooses the sort order and your own file overrides previews. Look for these lines under Settings.
+
+```text
+  opts.columns  alice/setup/lua/plugins/board.lua
+  opts.show_preview  personal/lua/plugins/mine.lua
+    replaces alice/setup/lua/plugins/board.lua
+  opts.sort  bob/base/init.lua
+```
+
+`personal/` starts at your Orbmux config directory. Other paths start with the distribution source. A removed field records its earlier file after a reset such as `inherit = false`. Lists have one origin. The report omits option values and SSH login names, hides unsafe labels and limits long reports.
+
+| What you see | What to check |
+| --- | --- |
+| Client differs from disk | Compare the client’s source and commit with **Locked** and the distribution revisions. Another client may have updated them. Review the changes, then use `:Plug reload` when ready. |
+| Previous selection kept | A reload failed. Check `:Plug health`, repair the file and retry. Review a replacement source with `:Plug install`. |
+| Unresolved | Compare the competing files and requirements. [Resolve the conflict](#resolve-plugin-source-and-version-conflicts) before reloading. The proposed fields may differ from the active settings. |
+| Requires API 2, client provides API 1 | Choose a compatible plugin release or client. See `:help resolution`. |
+| Dependency disabled | Follow the dependency names to the file setting `enabled`. Enable that plugin or remove the requirement. |
 
 ## Try a personal command
 
@@ -2128,6 +2154,7 @@ Disk operations also work from a terminal with `orbmux plug <action> [name]`, ev
 
 | Action | When to use it |
 | --- | --- |
+| `explain NAME` | [Find the source of each setting](#explain-plugin-settings) and compare the active selection with disk. |
 | `install` | Install missing declarations or review a replacement after changing a source or requested ref. The old snapshot remains on disk while the replacement is pending. |
 | `check` | Fetch a preview without changing active code or the lockfile. Inspect moved tags here. |
 | `update` | Review new commits for installed tracking plugins. |

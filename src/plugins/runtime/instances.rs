@@ -507,8 +507,13 @@ impl Instances {
             })
     }
 
-    pub fn replace(&mut self, mut next: Self, failed: BTreeSet<String>, graph: &Graph) -> Self {
-        for group in &graph.groups {
+    pub fn replace(
+        &mut self,
+        mut next: Self,
+        failed: BTreeSet<String>,
+        info: &mut Registry,
+    ) -> Self {
+        for group in &info.graph.groups {
             if !group.iter().any(|name| failed.contains(name)) {
                 continue;
             }
@@ -524,6 +529,7 @@ impl Instances {
                         .iter()
                         .all(|dep| next.entries.contains_key(dep))
                 {
+                    info.retained.insert(name.clone());
                     next.entries
                         .insert(name.clone(), self.entries.remove(name).unwrap());
                 }

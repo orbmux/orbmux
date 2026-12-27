@@ -249,6 +249,10 @@ pub(super) fn parse(input: &str) -> Result<Invocation<'_>> {
             };
             let name = args.next().map(str::to_owned);
             ensure!(args.next().is_none(), "Expected :Plug <action> [name]");
+            ensure!(
+                action != Action::Explain || name.is_some(),
+                "Expected :Plug explain NAME"
+            );
             Invocation::Manage(action, name)
         }
         None => {
@@ -322,6 +326,7 @@ pub(super) fn complete<'a>(
             "reload",
             "dev",
             "health",
+            "explain",
             "buffers",
             "previews",
             "revoke",
@@ -469,7 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn dev_completes_only_local_plugins_and_off() -> Result<()> {
+    fn explain_completes_all_plugins_and_dev_only_local_plugins_and_off() -> Result<()> {
         use crate::plugins::{graph, paths::Roots};
         let home = tempfile::tempdir()?;
         let roots = Roots {
@@ -490,6 +495,10 @@ mod tests {
             ..Registry::default()
         };
         for (start, expected) in [
+            ("Plug ex", "Plug explain"),
+            ("Plug explain colu", "Plug explain columns"),
+            ("Plug explain cold", "Plug explain cold"),
+            ("Plug explain colo", "Plug explain colors"),
             ("Plug de", "Plug dev"),
             ("Plug dev co", "Plug dev columns"),
             ("Plug dev columns o", "Plug dev columns off"),

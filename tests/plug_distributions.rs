@@ -380,6 +380,11 @@ fn shared_base_uses_the_outer_tested_revisions_until_also_selected_directly() {
     );
     assert_eq!(sources.trace(), ["alice/setup", "bob/base", "team/kanban"]);
     let saved = fs::read(approvals(&orb)).unwrap();
+    let report = sources.run(&orb, "explain kanban", true);
+    assert!(
+        report.contains(&format!("Distribution recommendation  {b}")),
+        "{report}"
+    );
     assert!(
         sources
             .run(&orb, "storage-id kanban", true)
@@ -393,8 +398,13 @@ fn shared_base_uses_the_outer_tested_revisions_until_also_selected_directly() {
     )
     .unwrap();
     let error = sources.run(&orb, "install", false);
+    let report = sources.run(&orb, "explain kanban", true);
     for part in [&a[..], &b[..], "resolve"] {
         assert!(error.contains(part), "{error}");
+        assert!(report.contains(part), "{report}");
+    }
+    for file in ["alice/setup/plug-lock.json", "bob/base/plug-lock.json"] {
+        assert!(report.contains(file), "{report}");
     }
     assert_eq!(selection, lock(&orb));
     assert_eq!(saved, fs::read(approvals(&orb)).unwrap());
@@ -612,4 +622,214 @@ fn revoked_distribution_or_plugin_retires_its_command_and_keeps_personal_command
         tm.shows(&pane, "Personal board");
         assert_eq!(sources.trace(), ["alice/setup", "team/kanban"]);
     }
+}
+
+#[test]
+fn explain_traces_three_files_without_activating_fetching_or_writing() {
+    use std::os::unix::fs::MetadataExt;
+    let mut orb = Orb::new();
+    let sources = Sources::new();
+    sources.alice.commit(
+        "lua/plugins/board.lua",
+        r#"return {{"team/kanban",cmd="Kanban",opts={columns={"PRIVATE"},show_preview=true}}}"#,
+    );
+    sources.bob.commit(
+        "init.lua",
+        r#"require('plug').setup({{"team/kanban",opts={sort="PRIVATE"}}})"#,
+    );
+    sources
+        .kanban
+        .commit("lua/kanban.lua", "return {setup=function(opts) end}");
+    let first = sources.kanban.commit("plugin/kanban.lua", KANBAN);
+    let config = plug::config(&orb.dir);
+    let init = config.join("init.lua");
+    let mine = config.join("lua/plugins/mine.lua");
+    fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    fs::write(&init, "require('plug').setup({{import='plugins'},{distribution='alice/setup'},{distribution='bob/base'}})").unwrap();
+    fs::write(
+        &mine,
+        r#"return {{"team/kanban",opts={show_preview=false}}}"#,
+    )
+    .unwrap();
+    orb.start();
+    let tm = sources.client(&orb);
+    let install = tm.cli("install");
+    tm.shows(&install, CONFIRM);
+    tm.finish(&install, "y", true);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    let snapshot = || {
+        let files = [
+            &init,
+            &mine,
+            &config.join("plug-lock.json"),
+            &approvals(&orb),
+        ]
+        .map(|file| {
+            let meta = fs::metadata(file).unwrap();
+            (
+                meta.ino(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                fs::read(file).unwrap(),
+            )
+        });
+        (sources.trace(), files)
+    };
+    let commands = || {
+        tm.command(&pane, "Commands");
+        tm.shows(&pane, ":Kanban");
+        let text = tm.capture(&pane);
+        tm.keys(&pane, &["Escape"]);
+        tm.shows(&pane, "[0] default");
+        text
+    };
+    let compact = |text: &str| text.split_whitespace().collect::<String>();
+    let before = snapshot();
+    let disk = sources.run(&orb, "explain kanban", true);
+    for expected in [
+        "opts.columns  alice/setup/lua/plugins/board.lua",
+        "opts.sort  bob/base/init.lua",
+        "opts.show_preview  personal/lua/plugins/mine.lua\n    replaces alice/setup/lua/plugins/board.lua",
+        &first,
+    ] {
+        assert!(disk.contains(expected), "{disk}");
+    }
+    assert!(
+        !disk.contains("PRIVATE") && !disk.contains("Client"),
+        "{disk}"
+    );
+    assert_eq!(before, snapshot());
+    for width in ["50", "120"] {
+        tm.run(&["resize-window", "-t", &pane, "-x", width, "-y", "65"]);
+        let registered = commands();
+        tm.keys(&pane, &[":Plug ex", "Tab", "Space", "kan", "Tab", "Enter"]);
+        tm.shows(&pane, "opts.show_preview");
+        let text = tm.capture(&pane);
+        assert!(compact(&text).contains(&compact(&disk)), "{text}\n{disk}");
+        assert!(
+            text.contains("0 loaded   1 on demand") && !text.contains("PRIVATE"),
+            "{text}"
+        );
+        tm.keys(&pane, &["q"]);
+        tm.shows(&pane, "[0] default");
+        assert_eq!(registered, commands());
+        assert_eq!(before, snapshot());
+    }
+
+    let active = tm.dashboard(&orb, &[]);
+    tm.shows(&active, "[0] default");
+    tm.command(&active, "Kanban");
+    tm.shows(&active, "Reviewed board");
+    tm.keys(&active, &["Escape"]);
+    tm.shows(&active, "[0] default");
+    // A separate shell changes the lock while the dashboard remains open.
+    let second = sources
+        .kanban
+        .commit("plugin/kanban.lua", &format!("{KANBAN}\n-- second"));
+    let update = tm.cli("update kanban");
+    tm.shows(&update, CONFIRM);
+    tm.finish(&update, "y", true);
+    let updated = snapshot();
+    for (client, state) in [(&active, "Client  active"), (&pane, "Client  on demand")] {
+        tm.command(client, "Plug explain kanban");
+        tm.shows(client, "Client differs from disk");
+        tm.shows(client, state);
+        tm.shows(client, &first);
+        tm.shows(client, &second);
+        tm.shows(client, ":Plug reload");
+        tm.keys(client, &["q"]);
+        tm.shows(client, "[0] default");
+        assert_eq!(updated, snapshot());
+    }
+    let disk = sources.run(&orb, "explain kanban", true);
+    assert!(
+        disk.contains(&second) && !disk.contains(&first) && !disk.contains("Client"),
+        "{disk}"
+    );
+    assert_eq!(updated, snapshot());
+
+    fs::write(
+        &mine,
+        r#"return {{"team/kanban",inherit=false,enabled=false}}"#,
+    )
+    .unwrap();
+    let reset = sources.run(&orb, "explain kanban", true);
+    for part in [
+        "Disabled",
+        "inherit=false",
+        "opts.columns  removed",
+        "opts.sort  removed",
+        "replaces bob/base/init.lua",
+    ] {
+        assert!(reset.contains(part), "{reset}");
+    }
+    fs::write(&mine, r#"return {{"other/kanban",resolve=true}}"#).unwrap();
+    let choice = sources.run(&orb, "explain kanban", true);
+    for part in [
+        "resolve=true",
+        "Rejected team/kanban",
+        "Source  other/kanban",
+        "replacement pending",
+    ] {
+        assert!(choice.contains(part), "{choice}");
+    }
+    fs::write(&mine, r#"return {{"other/kanban",opts={title="PRIVATE"}}}"#).unwrap();
+    let conflicted = snapshot();
+    let conflict = sources.run(&orb, "explain kanban", true);
+    for part in [
+        "alice/setup/lua/plugins/board.lua",
+        "personal/lua/plugins/mine.lua",
+        "other/kanban",
+        "team/kanban",
+    ] {
+        assert!(conflict.contains(part), "{conflict}");
+    }
+    for width in ["50", "120"] {
+        tm.run(&["resize-window", "-t", &pane, "-x", width, "-y", "65"]);
+        tm.command(&pane, "Plug explain kanban");
+        tm.shows(&pane, "Unresolved");
+        tm.shows(&pane, "resolve=true");
+        let text = tm.capture(&pane);
+        assert!(
+            !text.contains("PRIVATE") && text.contains("0 loaded   1 on demand"),
+            "{text}"
+        );
+        tm.keys(&pane, &["q"]);
+        tm.shows(&pane, "[0] default");
+        assert_eq!(conflicted, snapshot());
+    }
+}
+
+#[test]
+fn explain_compares_distribution_revisions_even_when_the_plugin_is_unchanged() {
+    let mut orb = Orb::new();
+    let (sources, tm, first) = installed(&orb);
+    let original = lock(&orb);
+    orb.start();
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "[0] default");
+    let second = sources
+        .alice
+        .commit("init.lua", &format!("{PLAIN}\n-- new distribution"));
+    fs::write(
+        orb.dir.join("config/orbmux/init.lua"),
+        format!("require('plug').setup({{{{distribution='alice/setup',commit='{second}'}}}})"),
+    )
+    .unwrap();
+    let install = tm.cli("install");
+    tm.shows(&install, CONFIRM);
+    tm.finish(&install, "y", true);
+    assert_eq!(lock(&orb)["plugins"], original["plugins"]);
+    let requests = sources.trace();
+    tm.command(&pane, "Plug explain kanban");
+    tm.shows(&pane, "Client differs from disk");
+    tm.shows(&pane, &format!("Client distribution  alice/setup {first}"));
+    tm.shows(&pane, &format!("Distribution  alice/setup {second}"));
+    let report = sources.run(&orb, "explain kanban", true);
+    assert!(
+        report.contains(&second) && !report.contains(&first),
+        "{report}"
+    );
+    assert_eq!(requests, sources.trace());
 }

@@ -725,6 +725,7 @@ impl ClientWindow {
 enum Outcome {
     Review(Box<Plan>),
     Health(Vec<String>),
+    Explanation(Vec<String>),
     Reload,
 }
 
@@ -876,6 +877,12 @@ impl Client {
             .clone();
         ensure!(self.work.len() < 4, "Plug is busy");
         let view = app.plug.manager.as_mut().unwrap();
+        if self.clean && action == Action::Explain {
+            view.explanation(vec![
+                "Clean mode · user Lua and plugins are disabled".into(),
+            ]);
+            return Ok(());
+        }
         if self.clean {
             view.report(vec![
                 "Clean mode · user Lua and plugins are disabled".into(),
@@ -885,6 +892,15 @@ impl Client {
         }
         let (tx, result) = mpsc::sync_channel(1);
         self.request += 1;
+        let inspection = if action == Action::Explain {
+            let name = name.as_ref().context("Expected :Plug explain NAME")?;
+            Some((
+                name.clone(),
+                manager::explain::LiveSelection::capture(&self.registry, name),
+            ))
+        } else {
+            None
+        };
         view.busy(self.request, action);
         let work = Work {
             pane: app.plug.id,
@@ -894,6 +910,13 @@ impl Client {
         self.work.push(work);
         tokio::task::spawn_blocking(move || {
             let run = || -> Result<Outcome> {
+                if let Some((name, client)) = inspection {
+                    return Ok(Outcome::Explanation(manager::explain::read(
+                        &roots,
+                        &name,
+                        Some(client),
+                    )));
+                }
                 if action == Action::Health {
                     return Ok(Outcome::Health(manager::health(&roots)));
                 }
@@ -962,6 +985,11 @@ impl Client {
                 Ok(Outcome::Review(plan)) => {
                     if let Some(view) = view {
                         view.review(plan)
+                    }
+                }
+                Ok(Outcome::Explanation(lines)) => {
+                    if let Some(view) = view {
+                        view.explanation(lines);
                     }
                 }
                 Ok(Outcome::Health(lines)) => {
@@ -1591,6 +1619,7 @@ impl Client {
                 matches!(
                     invocation,
                     Invocation::Manage(Action::Reload | Action::Health | Action::Install, None)
+                        | Invocation::Manage(Action::Explain, Some(_))
                         | Invocation::Inspect
                         | Invocation::Lua(_)
                         | Invocation::Messages(_)
@@ -1610,6 +1639,7 @@ impl Client {
                         | Invocation::DraftRevoke(_)
                         | Invocation::Command(_)
                         | Invocation::Manage(Action::Reload | Action::Health, None)
+                        | Invocation::Manage(Action::Explain, Some(_))
                 ) || (app.plug.composer_blocked()
                     && matches!(invocation, Invocation::Manage(Action::Install, None))),
                 "Use a draft command or close the composer with Esc"
@@ -1718,7 +1748,7 @@ impl Client {
             Invocation::Manage(action, name) => Some((action, name)),
         };
         app.plug.revision += 1;
-        if !matches!(operation, Some((Action::Health, _))) {
+        if !matches!(operation, Some((Action::Health | Action::Explain, _))) {
             self.end_draft_access(app);
         }
         let roots = self.roots.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;

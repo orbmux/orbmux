@@ -235,6 +235,11 @@ impl ManagerView {
         self.request = request;
     }
 
+    pub fn explanation(&mut self, lines: Vec<String>) {
+        // Runtime diagnostics can contain Lua errors and private paths.
+        self.page(Page::Text(lines));
+    }
+
     pub fn report(&mut self, mut lines: Vec<String>) {
         lines.extend(self.diagnostics.clone());
         self.page(Page::Text(lines));
@@ -322,6 +327,7 @@ impl ManagerView {
             Key::Char('?') => self.page(Page::Text(vec![
                 "I install · U update · S sync · C check · X clean · R restore".into(),
                 "Lowercase i/u/c/x/r acts on the selected plugin and its dependencies.".into(),
+                "e explain settings · :Plug explain NAME · :help explain".into(),
                 "Enter details · d diff · j/k move · PgUp/PgDn scroll · Backspace list".into(),
                 "L log · b review rollback · h health · :Plug reload".into(),
                 "Review exact revisions. y confirms the whole batch. n cancels.".into(),
@@ -332,7 +338,9 @@ impl ManagerView {
             Key::PageUp => self.scroll = self.scroll.saturating_sub(5),
             Key::Home => {
                 self.scroll = 0;
-                self.selected = 0;
+                if matches!(self.page, Page::List) {
+                    self.selected = 0;
+                }
             }
             Key::Char(k) if self.request == 0 => {
                 let action = match k {
@@ -345,9 +353,10 @@ impl ManagerView {
                     'L' => Action::Log,
                     'b' => Action::Rollback,
                     'h' => Action::Health,
+                    'e' if matches!(self.page, Page::List) => Action::Explain,
                     _ => return Choice::Stay,
                 };
-                let name = if matches!(k, 'i' | 'u' | 'c' | 'r' | 'x') {
+                let name = if matches!(k, 'i' | 'u' | 'c' | 'r' | 'x' | 'e') {
                     let Some(row) = self.rows.get(self.selected) else {
                         return Choice::Stay;
                     };
@@ -445,7 +454,7 @@ impl ManagerView {
                         }
                     }
                 }
-                "I install  U update  S sync  C check  X clean  R restore  L log  Enter details  ? help  q close"
+                "I install  U update  e explain  S sync  C check  X clean  R restore  L log  Enter details  ? help  q close"
             }
             page => {
                 let (content, footer) = match page {

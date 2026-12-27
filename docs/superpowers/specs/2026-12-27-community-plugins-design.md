@@ -2,7 +2,7 @@
 
 Phase 9 gives a tmux user two ways to start. Copy one Lua file to get a Kanban board, or install someone’s complete Orbmux setup and return to it with the tmux prefix and `a`. Both paths use [Plug](../../plugins.md#manage-versions-and-recover). A board installed independently must still work after its original distribution disappears.
 
-**Status** · ORB-81 supports [installing from a single declaration](../../plugins.md#install-from-one-copied-lua-file). ORB-82 adds [settings composition](../../plugins.md#how-plug-combines-settings) in the resolver. ORB-83 adds [explicit source and version choices](../../plugins.md#resolve-plugin-source-and-version-conflicts), API checks and clean recovery. ORB-84 adds [reviewed Git configuration installs](../../plugins.md#install-a-git-configuration) and offline startup. ORB-85 adds [interface composition and isolated scripts](../../plugins.md#combine-interfaces-from-distributions). [ORB-86 through ORB-91](../../tasks/community-plugins.md) remain proposals. The [plugin development milestone](../../tasks/plugin-development.md) still has a separate acceptance exercise open under ORB-80.
+**Status** · ORB-81 supports [installing from a single declaration](../../plugins.md#install-from-one-copied-lua-file). ORB-82 adds [settings composition](../../plugins.md#how-plug-combines-settings) in the resolver. ORB-83 adds [explicit source and version choices](../../plugins.md#resolve-plugin-source-and-version-conflicts), API checks and clean recovery. ORB-84 adds [reviewed Git configuration installs](../../plugins.md#install-a-git-configuration) and offline startup. ORB-85 adds [interface composition and isolated scripts](../../plugins.md#combine-interfaces-from-distributions). ORB-86 adds [read-only inspection](../../plugins.md#explain-plugin-settings). [ORB-87 through ORB-91](../../tasks/community-plugins.md) remain proposals. The [plugin development milestone](../../tasks/plugin-development.md) still has a separate acceptance exercise open under ORB-80.
 
 ## What users control
 
@@ -12,7 +12,7 @@ Phase 9 gives a tmux user two ways to start. Copy one Lua file to get a Kanban b
 - Updating a plugin independently follows its upstream until the user chooses the distribution again. When Alice publishes a setup based on Bob's distribution, installing Alice alone proposes her tested revisions and shows differences from Bob's recommendations.
 - The local lock records the versions actually chosen. Credentials, host connections, permissions, approvals, persistent plugin data and private drafts remain local to their existing scopes.
 
-**Scope.** The [Plug guide](../../plugins.md) documents the commands and Lua fields available today. The inspection, update and recovery workflows for ORB-86 through ORB-91 are proposals.
+**Scope.** The [Plug guide](../../plugins.md) documents the commands and Lua fields available today. The update and recovery workflows for ORB-87 through ORB-91 are proposals.
 
 ## 1. Copy a single file · ORB-81
 
@@ -95,7 +95,7 @@ Treat a repository's `plugin/*.lua` as reviewed Git code. Key each script by can
 
 ## 4. Explain and review changes · ORB-86 and ORB-87
 
-Propose `:Plug explain kanban` and `orbmux plug explain kanban`. Show the active source, selection reason, requested and locked revisions, dependencies and the file behind each setting. A row for `opts.show_preview` should point to the personal file and show which earlier declaration it replaced. Distinguish the running version from a pending or failed change. The shell reports the profile on disk. Use bounded field names and safe locations. Omit option payloads, credential material, private content and storage values. Never activate a lazy plugin for inspection.
+Run `:Plug explain kanban` or press `e` on a plugin in `:Plug`. The client compares its active or deferred selection with the profile on disk. A failed reload identifies a retained selection. The matching `orbmux plug explain kanban` command reports disk state only. Both show safe sources, requested and locked revisions, dependencies and the files behind settings such as `opts.show_preview`, including earlier declarations. Inspection keeps deferred plugins unloaded and omits option values, runtime diagnostics and private paths. See the [implementation and acceptance results](../../../openspec/changes/archive/2026-12-27-explain-plug-configuration/design.md).
 
 Keep the existing keyboard review in `:Plug`. The client and shell share decisions. Show what changes after applying personal overrides, including added or removed plugins, role changes, conflicts and compatibility failures.
 

@@ -1,4 +1,5 @@
 //! Shared disk operations. Preview reads declarations and Git data, never plugin code.
+pub mod explain;
 use super::{
     config::{self, Declarations},
     distribution::{Bootstrap, Discovery, Mode},
@@ -20,6 +21,8 @@ use tempfile::TempDir;
 pub enum Action {
     /// Check client paths, declarations and tools.
     Health,
+    /// Explain the files, choices and conflicts for NAME without loading it.
+    Explain,
     /// Fetch available revisions for review without installing.
     Check,
     /// Review missing plugins and changed declarations.
@@ -405,6 +408,7 @@ pub fn health(roots: &Roots) -> Vec<String> {
             ));
         }
     }
+    lines.push("Trace settings with :Plug explain NAME or orbmux plug explain NAME".into());
     lines
         .into_iter()
         .map(|line| git::plain(&line, 1024))

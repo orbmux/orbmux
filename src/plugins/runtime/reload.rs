@@ -340,10 +340,13 @@ impl Worker {
             }
             let message = plain(&format!("Reload failed · {name} · {error:#}"));
             if self.info.graph.get(&name).is_some() {
+                self.info.retained.insert(name.clone());
                 self.info.diagnostics.push(message.clone());
             }
             update.error = Some(message);
             update.changed = self.revoke_invalid();
+        } else {
+            self.info.retained.retain(|id| !update.changed.contains(id));
         }
         self.retire_changed(&update.changed);
         self.errors.retain_active(&self.instances);

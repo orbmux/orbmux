@@ -1,8 +1,9 @@
 //! Merge repeated declarations, then visit dependencies before each owner.
 mod composition;
 use super::{config::Declarations, store};
-use composition::Origins;
+#[cfg(test)]
 pub(super) use composition::compose;
+pub(super) use composition::{Claim, Claims, Origin, Origins};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -135,7 +136,12 @@ impl Graph {
 }
 
 pub fn resolve(input: &Declarations) -> Graph {
-    let mut graph = compose(input, &input.layers.iter().collect::<Vec<_>>());
+    resolve_with_claims(input).0
+}
+
+pub(super) fn resolve_with_claims(input: &Declarations) -> (Graph, Claims<'_>) {
+    let (mut graph, claims) =
+        composition::compose_with_claims(input, &input.layers.iter().collect::<Vec<_>>());
     graph.reviewed.clone_from(&input.reviewed);
     if !input.layers.is_empty()
         && graph.selection_errors.is_empty()
@@ -145,7 +151,7 @@ pub fn resolve(input: &Declarations) -> Graph {
         graph.diagnostics.push(message.clone());
         graph.interface_error = Some(message);
     }
-    graph
+    (graph, claims)
 }
 
 fn visit(

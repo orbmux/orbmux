@@ -187,6 +187,13 @@ fn execute(args: PlugArgs) -> Result<()> {
     }
     let action = args.action.context("missing Plug action")?;
     let roots = Roots::discover()?;
+    if action == Action::Explain {
+        let name = args.name.context("Expected orbmux plug explain NAME")?;
+        for line in manager::explain::read(&roots, &name, None) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     if action == Action::Health {
         for line in manager::health(&roots) {
             println!("{line}");

@@ -93,6 +93,21 @@ See also  portable, resolution, checkhealth, neovim"#,
         example: example!("docs/lua/plug.lua"),
     },
     Topic {
+        name: "explain",
+        aliases: &["plug explain", "setting origins"],
+        summary: "Trace settings and compare the running plugin with disk",
+        body: r#"Try :Plug explain kanban or select a plugin in :Plug and press e. Tab completes names. Scroll with j/k. Backspace returns to the selected row. Press q to close.
+
+Disk shows the selected source, requested revision, lock and files. Read opts.show_preview and the indented file it replaces. Personal settings apply last. On demand means the plugin is still unloaded.
+
+If you see "requires API 2, client provides API 1", check the listed file and choose a compatible release or client. See :help resolution for competing sources and versions.
+
+"Client differs from disk" can mean another client installed a new revision. Compare the commits and run :Plug reload when ready. If a reload failed, check :Plug health, repair the file and retry. Review changed sources with :Plug install.
+
+Run orbmux plug explain kanban for disk only. Inspection reads the profile offline and skips runtime modules and option values."#,
+        example: example!("examples/portable/lua/plugins/kanban.lua"),
+    },
+    Topic {
         name: "resolution",
         aliases: &["resolve", "source conflict", "version conflict", "api requirement"],
         summary: "Resolve plugin source and version conflicts",
@@ -108,7 +123,7 @@ This example uses a fictional source. If a plugin needs another source or fixed 
 
 The optional api field takes a positive integer matching orb.api_version, currently 1. For a mismatch, choose a compatible plugin release or client. Press e for the LuaLS fields.
 
-See also  portable, distributions, checkhealth, orb.api_version, reload"#,
+See also  portable, distributions, explain, checkhealth, orb.api_version, reload"#,
         example: example!("docs/lua/plug.lua"),
     },
     Topic {
@@ -122,7 +137,7 @@ See also  portable, distributions, checkhealth, orb.api_version, reload"#,
         name: "checkhealth",
         aliases: &["health", "plug health"],
         summary: "Check approvals, tools and command owners",
-        body: "Run :checkhealth or :Plug health. Use j/k to scroll and q to return. The report lists tool availability, source approvals, registered commands and mappings. A deferred command waits for its first trigger. Browsing leaves it unloaded.
+        body: "Run :checkhealth or :Plug health. Use j/k to scroll and q to return. The report lists tool availability, source approvals, registered commands and mappings. A deferred command waits for its first trigger. Browsing leaves it unloaded. Trace a setting with :Plug explain NAME or see :help explain.
 
 Local approval required? Run :Plug install and review the exact directory. In a composer, Ctrl+O opens the command line. A missing directory needs its path repaired first. For an invalid factory, check the selected view and its orb.ui registration, then :Plug reload. Rename a duplicate command or remap the losing key.
 

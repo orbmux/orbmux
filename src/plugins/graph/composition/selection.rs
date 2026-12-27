@@ -11,7 +11,7 @@ use crate::plugins::{
 use std::{path::Path, sync::Arc};
 type Advice<'a> = (&'a Path, &'a store::Entry);
 
-pub(super) struct Claim<'a> {
+pub(in crate::plugins) struct Claim<'a> {
     pub spec: &'a Spec,
     pub origin: Arc<Origin>,
     pub consumer: Option<&'a str>,
