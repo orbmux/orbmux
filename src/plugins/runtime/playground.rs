@@ -3,7 +3,7 @@
 pub(crate) mod scenario;
 pub(crate) use super::fixture::Target;
 use super::{
-    CallbackErrors, Job, Node, Registry, Reply, Roots, Route, Source, Worker, config, connections,
+    CallbackErrors, Job, Registry, Reply, Roots, Route, Source, Worker, config, connections,
     dashboard, fixture, graph, instances::Instance, reader,
 };
 use anyhow::{Context, Result, ensure};
@@ -91,24 +91,19 @@ fn declarations(
                     .is_none(),
             "duplicate playground checkout"
         );
-        let mut node = Node::new(
+        let mut node = config::Spec::new(
             format!("{owner}-dependency-{}", index + 1),
             Source::Local(dir.clone()),
             dir,
         );
         node.top_level = false;
-        node.dev = true;
-        input.specs.push(config::Spec {
-            node,
-            dependencies: vec![],
-        });
+        node.dev = Some(true);
+        input.specs.push(node);
     }
-    let mut node = Node::new(owner.clone(), Source::Local(root.to_owned()), path.clone());
-    node.dev = true;
-    input.specs.push(config::Spec {
-        node,
-        dependencies: (0..dependencies.len()).collect(),
-    });
+    let mut node = config::Spec::new(owner.clone(), Source::Local(root.to_owned()), path.clone());
+    node.dev = Some(true);
+    node.dependencies = Some((0..dependencies.len()).collect());
+    input.specs.push(node);
     Ok((graph::resolve(&input), owner, script))
 }
 

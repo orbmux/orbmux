@@ -752,6 +752,7 @@ The first matching command, key or event loads dependencies first, activates the
 | `branch`, `tag`, or `commit` | Choose at most one. A branch tracks updates. A tag or full 40-digit hexadecimal commit stays fixed. Omitting all three follows the default branch. |
 | `pin = true` | Keep the installed version on update. Restore still honors the lock. |
 | `dev = true` | [Watch an approved local directory](#watch-a-local-plugin) for Lua changes. Off by default. |
+| `inherit = false` | Start this plugin afresh [across configuration roots](#how-plug-combines-settings). Defaults to `true`. |
 | `enabled = false` | Unload this plugin and block dependents. Retain its installation and lock entry. |
 | `dependencies` | List strings or nested specs, for example `{ "alice/library" }`. Declare every dependency in user config. Shared dependencies load once. |
 | `cmd`, `event` | Use a single name or a list of names. A promised command must be registered when the plugin loads. |
@@ -795,6 +796,24 @@ require("plug").setup({
 ```
 
 With `opts`, Plug calls `require("waiting").setup(opts)` once after sourcing the plugin scripts. Run `:Configured` for the additional panel. The module name defaults to the basename without `.orbmux`, with hyphens changed to underscores. A module must resolve to one file, either `lua/waiting.lua` or `lua/waiting/init.lua`, in the plugin or a declared dependency. Imported code runs with the caller’s access.
+
+### How Plug combines settings
+
+**Current scope.** Plug uses multiple configuration roots only in tests today. Installing distributions is [planned for ORB-84](tasks/community-plugins.md). Your `init.lua` and all its imports share one root. Within that root, Plug accepts identical declarations and bare references to a configured plugin. Conflicting declarations still report both files, even with `inherit = false`.
+
+Across roots, Plug matches the plugin name (including any alias) and normalized source. It applies distributions in the order selected, then your personal Lua, even when your import comes first. Import order cannot settle a source or version conflict.
+
+| What the later declaration supplies | How Plug applies it |
+| --- | --- |
+| Omitted setting | The earlier value. Plug fills in defaults after merging. |
+| Scalar setting | The supplied value, including `false`. |
+| Nested `opts` | Merge string keys recursively. A list or a change of type replaces the whole value at that key. An empty table clears that part of the options. |
+| `cmd`, `event`, `keys` | Replace each supplied list in full. Use `keys = {}` to clear inherited mappings while keeping commands and events. |
+| `dependencies` | Combine dependencies in first-seen order. A bare reference keeps the library's settings and prefers the alias in its own root. Shared libraries load once. |
+| `inherit = false` | Use only this declaration's settings, triggers and dependencies for this plugin. Other plugins can still require the previous libraries and their specific revisions. |
+| `enabled = false` | Keep the lock entry. Skip installation and activation, explain blocked dependents and leave unrelated plugins available. |
+
+For example, Alice sets Kanban's columns and enables previews. Bob adds sorting. With `opts = { show_preview = false }` in your personal declaration, you keep Alice's columns and Bob's sorting with previews off.
 
 ## Completion in Neovim
 

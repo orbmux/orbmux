@@ -1,8 +1,8 @@
 # Community plugins and distributions
 
-**ORB-81 is complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
+**ORB-81 and ORB-82 are complete.** [Install from one copied Lua file](../plugins.md#install-from-one-copied-lua-file) or open `:help portable` in the client. The resolver also supports [merging settings across configuration roots](../plugins.md#how-plug-combines-settings). The [Phase 9 design](../superpowers/specs/2026-12-27-community-plugins-design.md) extends that workflow to a complete, updatable configuration.
 
-ORB-82 through ORB-91 are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
+ORB-83 through ORB-91 are proposed. Each row links to the proposal, checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Individual checklist steps also carry an effort recommendation.
 
 [ORB-74 and ORB-79](plugin-development.md) provide the authoring and storage foundations. The ORB-80 independent trial remains open and can proceed separately. The [programmable Orbmux roadmap](programmable-orbmux.md#roadmap) tracks both milestones.
 
@@ -11,7 +11,7 @@ ORB-82 through ORB-91 are proposed. Each row links to the proposal, checklist an
 | Task | Acceptance scenarios | Start after | Max effort |
 | --- | --- | --- | --- |
 | [ORB-81 · Load a copied plugin declaration · Complete](../../openspec/changes/archive/2026-12-27-load-portable-plugin-configs/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-load-portable-plugin-configs/tasks.md) | [Open Kanban from one copied Lua file in a fresh profile.](../../openspec/changes/archive/2026-12-27-load-portable-plugin-configs/specs/portable-plugin-config/spec.md) | ORB-74 and ORB-79 | **No** (`default`) |
-| [ORB-82 · Merge settings across configurations](../../openspec/changes/compose-plugin-settings/proposal.md) · [Tasks](../../openspec/changes/compose-plugin-settings/tasks.md) | [Keep two distributions' compatible settings and give personal Lua final precedence.](../../openspec/changes/compose-plugin-settings/specs/plugin-settings-composition/spec.md) | ORB-81 | **Yes** (`ultra`) |
+| [ORB-82 · Merge settings across configurations · Complete](../../openspec/changes/archive/2026-12-27-compose-plugin-settings/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-27-compose-plugin-settings/tasks.md) | [Keep two distributions' compatible settings and give personal Lua final precedence.](../../openspec/changes/archive/2026-12-27-compose-plugin-settings/specs/plugin-settings-composition/spec.md) | ORB-81 | **Yes** (`ultra`) |
 | [ORB-83 · Resolve source and version conflicts explicitly](../../openspec/changes/resolve-plugin-versions/proposal.md) · [Tasks](../../openspec/changes/resolve-plugin-versions/tasks.md) | [Select a repository or version deliberately and catch incompatible API requirements.](../../openspec/changes/resolve-plugin-versions/specs/plugin-source-selection/spec.md) | ORB-82 | **Yes** (`ultra`) |
 
 ORB-82 and ORB-83 use isolated configuration roots in tests so merge and selection rules can be verified before adding remote sources.
@@ -45,7 +45,8 @@ OpenSpec status tracks planning artifacts. Checklists track implementation and a
 
 ```sh
 cargo test --locked --test plug_sharing portable_board
-openspec status --change compose-plugin-settings
+cargo test --locked --bin orbmux plugins::graph::composition_tests
+openspec status --change resolve-plugin-versions
 openspec validate --all --strict --no-interactive
 ```
 

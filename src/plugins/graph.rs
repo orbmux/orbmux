@@ -1,7 +1,11 @@
 //! Merge repeated declarations, then visit dependencies before each owner.
+mod composition;
 use super::config::Declarations;
+use composition::Origins;
+pub(super) use composition::compose;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -35,13 +39,16 @@ pub struct Node {
     pub main: String,
     pub top_level: bool,
     pub error: Option<String>,
-    pub(super) bare: bool,
+}
+
+fn default_main(base: &str) -> String {
+    base.trim_end_matches(".orbmux").replace('-', "_")
 }
 
 impl Node {
     pub(super) fn new(name: String, source: Source, origin: PathBuf) -> Self {
         Self {
-            main: name.trim_end_matches(".orbmux").replace('-', "_"),
+            main: default_main(&name),
             name,
             source,
             origin,
@@ -56,36 +63,7 @@ impl Node {
             opts: None,
             top_level: true,
             error: None,
-            bare: false,
         }
-    }
-
-    fn merge(&mut self, mut other: Node) {
-        let top_level = self.top_level || other.top_level;
-        if self.source == other.source {
-            if self.bare && self.error.is_none() {
-                *self = other;
-                self.top_level = top_level;
-                return;
-            }
-            other.top_level = self.top_level;
-            let origin = other.origin.clone();
-            other.origin.clone_from(&self.origin);
-            if (other.bare && other.error.is_none()) || other == *self {
-                self.top_level = top_level;
-                return;
-            }
-            other.origin = origin;
-        }
-        let name = &self.name;
-        self.error.get_or_insert_with(|| {
-            format!(
-                "conflicting declarations for {name} in {} and {}",
-                self.origin.display(),
-                other.origin.display()
-            )
-        });
-        self.top_level = top_level;
     }
 }
 
@@ -95,6 +73,8 @@ pub struct Graph {
     pub groups: Vec<Vec<String>>,
     pub diagnostics: Vec<String>,
     local_roots: HashMap<String, PathBuf>,
+    // Keep provenance out of Node equality and reload decisions.
+    pub(super) origins: HashMap<String, Arc<Origins>>,
 }
 
 impl Graph {
@@ -125,67 +105,7 @@ impl Graph {
 }
 
 pub fn resolve(input: &Declarations) -> Graph {
-    let mut configured = HashMap::<&Source, HashSet<&str>>::new();
-    for spec in &input.specs {
-        let node = &spec.node;
-        if node.top_level {
-            configured
-                .entry(&node.source)
-                .or_default()
-                .insert(&node.name);
-        }
-    }
-    let names: Vec<_> = input
-        .specs
-        .iter()
-        .map(|spec| {
-            let n = &spec.node;
-            if !n.top_level
-                && n.bare
-                && let Some(names) = configured.get(&n.source)
-                && names.len() == 1
-            {
-                return *names.iter().next().unwrap();
-            }
-            &n.name
-        })
-        .collect();
-    let mut pending = HashMap::<String, Node>::new();
-    let mut roots = vec![];
-    for (spec, name) in input.specs.iter().zip(&names) {
-        let mut node = spec.node.clone();
-        node.name = (*name).to_owned();
-        for &dep in &spec.dependencies {
-            let dependency = names[dep];
-            if !node.dependencies.iter().any(|name| name == dependency) {
-                node.dependencies.push(dependency.to_owned());
-            }
-        }
-        if node.top_level {
-            roots.push(node.name.clone());
-        }
-        if let Some(first) = pending.get_mut(&node.name) {
-            first.merge(node);
-        } else {
-            pending.insert(node.name.clone(), node);
-        }
-    }
-    let mut graph = Graph {
-        diagnostics: input.diagnostics.clone(),
-        ..Graph::default()
-    };
-    for name in roots {
-        visit(&name, &mut pending, &mut vec![], &mut graph);
-    }
-    for node in &graph.nodes {
-        if let Source::Local(path) = &node.source
-            && let Some(Some(root)) = input.local_paths.get(path)
-        {
-            graph.local_roots.insert(node.name.clone(), root.clone());
-        }
-    }
-    graph.groups = groups(&graph.nodes);
-    graph
+    compose(input, &[])
 }
 
 fn visit(
@@ -407,3 +327,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod composition_tests;

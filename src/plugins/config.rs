@@ -18,7 +18,7 @@ pub use tab::{TabAction, TabConfig};
 pub use window::WindowAction;
 
 use super::{
-    graph::{Key, Node, Source},
+    graph::{Key, Source},
     lua,
     paths::Roots,
 };
@@ -85,6 +85,7 @@ impl std::fmt::Display for InvalidHome {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Declarations {
+    pub(super) root: PathBuf,
     pub(super) specs: Vec<Spec>,
     pub(super) diagnostics: Vec<String>,
     pub(super) placements: BTreeMap<String, Placement>,
@@ -101,12 +102,59 @@ pub struct Declarations {
     pub(super) local_paths: BTreeMap<PathBuf, Option<PathBuf>>,
 }
 
-// Keep references by declaration until aliases have been resolved. Two
-// dependencies with the same basename can refer to different repositories.
+pub(super) const MAX_TRIGGERS: usize = 256;
+
+// Keep omissions distinct from defaults until all roots have contributed.
+// Dependency indices are local to the declaring root, before alias resolution.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Spec {
-    pub node: Node,
-    pub dependencies: Vec<usize>,
+    pub base: String,
+    pub alias: Option<String>,
+    pub source: Source,
+    pub origin: PathBuf,
+    pub top_level: bool,
+    pub bare: bool,
+    pub error: Option<String>,
+    pub inherit: Option<bool>,
+    pub enabled: Option<bool>,
+    pub pin: Option<bool>,
+    pub dev: Option<bool>,
+    pub requested: Option<String>,
+    pub main: Option<String>,
+    pub cmd: Option<Vec<String>>,
+    pub event: Option<Vec<String>>,
+    pub keys: Option<Vec<Key>>,
+    pub opts: Option<serde_json::Value>,
+    pub dependencies: Option<Vec<usize>>,
+}
+
+impl Spec {
+    pub fn name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.base)
+    }
+
+    pub fn new(base: String, source: Source, origin: PathBuf) -> Self {
+        Self {
+            alias: None,
+            base,
+            source,
+            origin,
+            top_level: true,
+            bare: false,
+            error: None,
+            inherit: None,
+            enabled: None,
+            pin: None,
+            dev: None,
+            requested: None,
+            main: None,
+            cmd: None,
+            event: None,
+            keys: None,
+            opts: None,
+            dependencies: None,
+        }
+    }
 }
 
 struct Reader<'a> {
@@ -149,7 +197,10 @@ pub fn read(roots: &Roots) -> Result<Declarations> {
     let mut reader = Reader {
         roots,
         lua: lua::restricted()?,
-        input: Declarations::default(),
+        input: Declarations {
+            root: roots.config.clone(),
+            ..Declarations::default()
+        },
         imports: vec![],
         remaining: 16 * 1024 * 1024,
     };
@@ -181,14 +232,11 @@ impl Reader<'_> {
         }
         for path in self.list(&scripts)? {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let mut node = Node::new(name, Source::Personal(path.clone()), path.clone());
+            let mut node = Spec::new(name, Source::Personal(path.clone()), path.clone());
             if let Err(error) = self.source(&path) {
                 node.error = Some(format!("{}: {error:#}", path.display()));
             }
-            self.input.specs.push(Spec {
-                node,
-                dependencies: vec![],
-            });
+            self.input.specs.push(node);
         }
         Ok(())
     }
@@ -467,11 +515,9 @@ impl Reader<'_> {
             Source::Personal(_) | Source::Bundled => unreachable!(),
         }
         .trim_end_matches(".git");
-        let name = field(&t, "name")?.unwrap_or_else(|| base.to_owned());
-        ensure!(valid_plugin_name(&name), "invalid plugin name");
-        let mut node = Node::new(base.to_owned(), source, origin.to_owned());
-        let mut dependencies = vec![];
-        node.name.clone_from(&name);
+        let mut node = Spec::new(base.to_owned(), source, origin.to_owned());
+        node.alias = field(&t, "name")?;
+        ensure!(valid_plugin_name(node.name()), "invalid plugin name");
         node.top_level = depth == 0;
         let result = (|| {
             let sources = usize::from(dir.is_some())
@@ -488,6 +534,7 @@ impl Reader<'_> {
                     "tag",
                     "commit",
                     "enabled",
+                    "inherit",
                     "pin",
                     "dev",
                     "dependencies",
@@ -499,68 +546,81 @@ impl Reader<'_> {
                 ],
                 1,
             )? == 1;
-            node.enabled = flag(&t, "enabled", true)?;
-            node.pin = flag(&t, "pin", false)?;
-            if !t.raw_get::<Value>("dev")?.is_nil() {
-                ensure!(dir.is_some(), "dev requires a local dir");
-                node.dev = flag(&t, "dev", false)?;
-            }
+            node.inherit = flag(&t, "inherit")?;
+            node.enabled = flag(&t, "enabled")?;
+            node.pin = flag(&t, "pin")?;
+            node.dev = flag(&t, "dev")?;
+            ensure!(
+                node.dev.is_none() || dir.is_some(),
+                "dev requires a local dir"
+            );
             for kind in ["branch", "tag", "commit"] {
                 if let Some(reference) = field(&t, kind)? {
                     ensure!(
-                        dir.is_none() && node.requested == "HEAD",
+                        dir.is_none() && node.requested.is_none(),
                         "choose at most one Git ref"
                     );
-                    node.requested = format!("{kind}:{reference}");
-                    validate_ref(&node.requested)?;
+                    let requested = format!("{kind}:{reference}");
+                    validate_ref(&requested)?;
+                    node.requested = Some(requested);
                 }
             }
             if let Some(main) = field(&t, "main")? {
                 ensure!(main.split('.').all(valid_component), "invalid main module");
-                node.main = main;
+                node.main = Some(main);
             }
             node.cmd = triggers(&t, "cmd", command)?;
             node.event = triggers(&t, "event", event)?;
             let keys = optional_list(&t, "keys")?;
+            let commands = node.cmd.as_deref().unwrap_or_default();
+            let events = node.event.as_deref().unwrap_or_default();
             ensure!(
-                node.cmd.len() + node.event.len() + keys.len() <= 256,
+                commands.len() + events.len() + keys.as_ref().map_or(0, Vec::len) <= MAX_TRIGGERS,
                 "too many plugin triggers"
             );
-            let bytes: usize = node.cmd.iter().chain(&node.event).map(String::len).sum();
+            let bytes: usize = commands.iter().chain(events).map(String::len).sum();
             self.remaining = self
                 .remaining
                 .checked_sub(bytes)
                 .context("oversized triggers")?;
-            for value in keys {
-                let keymap = value.as_table().context("expected key table")?;
-                fields(keymap, &["desc"], 2)?;
-                let lhs = text(&keymap.raw_get(1)?)?;
-                let target = text(&keymap.raw_get(2)?)?;
-                key(&lhs)?;
-                let command = rhs(&target)?.to_owned();
-                let desc = field(keymap, "desc")?;
-                let bytes = lhs.len() + target.len() + desc.as_ref().map_or(0, String::len);
-                self.remaining = self
-                    .remaining
-                    .checked_sub(bytes)
-                    .context("oversized keys")?;
-                node.keys.push(Key { lhs, command, desc });
+            if let Some(keys) = keys {
+                let mut parsed = Vec::with_capacity(keys.len());
+                for value in keys {
+                    let keymap = value.as_table().context("expected key table")?;
+                    fields(keymap, &["desc"], 2)?;
+                    let lhs = text(&keymap.raw_get(1)?)?;
+                    let target = text(&keymap.raw_get(2)?)?;
+                    key(&lhs)?;
+                    let command = rhs(&target)?.to_owned();
+                    let desc = field(keymap, "desc")?;
+                    let bytes = lhs.len() + target.len() + desc.as_ref().map_or(0, String::len);
+                    self.remaining = self
+                        .remaining
+                        .checked_sub(bytes)
+                        .context("oversized keys")?;
+                    parsed.push(Key { lhs, command, desc });
+                }
+                node.keys = Some(parsed);
             }
             let opts = t.raw_get::<Value>("opts")?;
             if !opts.is_nil() {
                 ensure!(opts.is_table(), "opts must be a data table");
                 node.opts = Some(data(opts, 0, &mut self.remaining)?);
             }
-            for dep in optional_list(&t, "dependencies")? {
-                dependencies.push(self.spec(dep, origin, depth + 1)?);
+            if let Some(deps) = optional_list(&t, "dependencies")? {
+                let mut dependencies = vec![];
+                for dep in deps {
+                    dependencies.push(self.spec(dep, origin, depth + 1)?);
+                }
+                node.dependencies = Some(dependencies);
             }
             Ok::<(), anyhow::Error>(())
         })();
         if let Err(error) = result {
-            node.error = Some(format!("{}: {name}: {error:#}", origin.display()));
+            node.error = Some(format!("{}: {}: {error:#}", origin.display(), node.name()));
         }
         let index = self.input.specs.len();
-        self.input.specs.push(Spec { node, dependencies });
+        self.input.specs.push(node);
         Ok(index)
     }
 }
@@ -808,10 +868,10 @@ fn field(t: &Table, name: &str) -> Result<Option<String>> {
     }
 }
 
-fn flag(t: &Table, name: &str, default: bool) -> Result<bool> {
+fn flag(t: &Table, name: &str) -> Result<Option<bool>> {
     match t.raw_get(name)? {
-        Value::Nil => Ok(default),
-        Value::Boolean(flag) => Ok(flag),
+        Value::Nil => Ok(None),
+        Value::Boolean(flag) => Ok(Some(flag)),
         _ => bail!("{name} must be a boolean"),
     }
 }
@@ -846,16 +906,20 @@ fn list(value: Value) -> Result<Vec<Value>> {
     Ok(t.clone().sequence_values().collect::<mlua::Result<_>>()?)
 }
 
-fn optional_list(t: &Table, name: &str) -> Result<Vec<Value>> {
+fn optional_list(t: &Table, name: &str) -> Result<Option<Vec<Value>>> {
     match t.raw_get(name)? {
-        Value::Nil => Ok(vec![]),
-        value => list(value).with_context(|| name.to_owned()),
+        Value::Nil => Ok(None),
+        value => list(value).map(Some).with_context(|| name.to_owned()),
     }
 }
 
-fn triggers(t: &Table, name: &str, validate: fn(&str) -> Result<()>) -> Result<Vec<String>> {
+fn triggers(
+    t: &Table,
+    name: &str,
+    validate: fn(&str) -> Result<()>,
+) -> Result<Option<Vec<String>>> {
     let values = match t.raw_get(name)? {
-        Value::Nil => return Ok(vec![]),
+        Value::Nil => return Ok(None),
         v @ Value::String(_) => vec![v],
         v => list(v)?,
     };
@@ -866,7 +930,8 @@ fn triggers(t: &Table, name: &str, validate: fn(&str) -> Result<()>) -> Result<V
             validate(&s)?;
             Ok(s)
         })
-        .collect()
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 // Bound expansion of shared or recursive tables when copying out of the VM.
@@ -967,7 +1032,7 @@ mod tests {
         assert_eq!(input.placements["worklog.lua"], Placement::Vsplit);
         assert_eq!(input.placements["My résumé.lua"], Placement::Popup);
         assert_eq!(input.specs.len(), 1);
-        assert_eq!(input.specs[0].node.name, "journal");
+        assert_eq!(input.specs[0].name(), "journal");
         fs::write(&init, r#"require("plug").setup({"alice/notes.orbmux"})"#)?;
         assert!(read(&roots)?.placements.is_empty());
         Ok(())
@@ -1079,7 +1144,7 @@ mod tests {
         let names = |d: &Declarations| {
             d.specs
                 .iter()
-                .map(|s| s.node.name.clone())
+                .map(|s| s.name().to_owned())
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&discovered), ["first", "second", "last"]);
@@ -1151,7 +1216,7 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let file = dir.join("board.lua");
         fs::write(&file, "return {}")?;
-        fs::set_permissions(&file, fs::Permissions::from_mode(0))?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
         // A privileged test runner can still read a mode-000 file.
         if fs::File::open(&file).is_err() {
             let error = format!("{:#}", read(&roots).unwrap_err());

@@ -2,7 +2,7 @@
 
 Phase 9 gives a tmux user two ways to start. Copy one Lua file to get a Kanban board, or install someone’s complete Orbmux setup and return to it with the tmux prefix and `a`. Both paths use [Plug](../../plugins.md#manage-versions-and-recover). A board installed independently must still work after its original distribution disappears.
 
-**Status** · ORB-81 supports [installing from a single declaration](../../plugins.md#install-from-one-copied-lua-file). [ORB-82 through ORB-91](../../tasks/community-plugins.md) remain proposals. The [plugin development milestone](../../tasks/plugin-development.md) still has a separate acceptance exercise open under ORB-80.
+**Status** · ORB-81 supports [installing from a single declaration](../../plugins.md#install-from-one-copied-lua-file). ORB-82 adds [settings composition](../../plugins.md#how-plug-combines-settings) in the resolver with isolated test roots. [ORB-83 through ORB-91](../../tasks/community-plugins.md) remain proposals. The [plugin development milestone](../../tasks/plugin-development.md) still has a separate acceptance exercise open under ORB-80.
 
 ## What users control
 

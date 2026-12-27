@@ -58,6 +58,56 @@ fn plugin<'a>(instances: &'a Instances, name: &str) -> &'a Plugin {
 }
 
 #[test]
+fn personal_disable_skips_inherited_triggers_and_blocked_consumers() -> Result<()> {
+    let (home, roots, _, _) = fixture()?;
+    let distribution = |name: &str, specs: &str| {
+        let paths = Roots {
+            config: home.path().join(name),
+            ..roots.clone()
+        };
+        fs::create_dir(&paths.config)?;
+        fs::write(
+            paths.config.join("init.lua"),
+            format!("require('plug').setup({specs})"),
+        )?;
+        config::read(&paths)
+    };
+    let alice = distribution(
+        "alice",
+        "{{'team/cards',cmd='Cards',keys={{'<prefix>C','<cmd>Cards<cr>'}}}}",
+    )?;
+    let bob = distribution(
+        "bob",
+        "{{'team/board',cmd='Board',dependencies={'team/cards'}}}",
+    )?;
+    fs::write(
+        roots.config.join("init.lua"),
+        "require('plug').setup({{'team/cards',enabled=false},{dir='counter'}})",
+    )?;
+    let personal = config::read(&roots)?;
+    let mut info = Registry {
+        graph: graph::compose(&personal, &[&alice, &bob]),
+        ..Default::default()
+    };
+    let (live, failed) =
+        Instances::default().prepare(&roots, &mut info, &Leases::default(), &BTreeSet::new());
+    live.bindings(&mut info);
+    // Neither Git repository is installed. Trying to prepare either would
+    // report a missing installation before any command could be registered.
+    assert!(
+        failed.is_empty() && info.diagnostics.is_empty(),
+        "{:?}",
+        info.diagnostics
+    );
+    let blocked = info.graph.get("board").unwrap().error.as_deref().unwrap();
+    assert!(blocked.contains("cards is disabled"), "{blocked}");
+    assert!(info.deferred.is_empty() && info.keys.is_empty());
+    assert_eq!(info.commands.len(), 1);
+    assert_eq!(info.commands["Read"].owner, "counter");
+    Ok(())
+}
+
+#[test]
 fn aliases_include_consumers_of_the_same_approved_directory() -> Result<()> {
     let (_dir, roots, _, _) = fixture()?;
     let alias = roots.config.join("alias");
