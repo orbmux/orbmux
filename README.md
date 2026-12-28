@@ -14,6 +14,8 @@ Run `orbmux` from a terminal to attach to the local orb. The first client starts
 
 The orb stores its own sessions. Press `s` on the dashboard, then `n`, type a name, and press `Enter`. The new session opens with no threads. Press `n` there to start its first thread. Each session keeps its identity across renames and daemon restarts.
 
+Type `/cd ~/projects/my app` once in the new-thread composer or an idle thread. Orbmux remembers the directory for new threads in that session on the same machine. Later `/cd` commands change only the current thread. To edit the default, press `s` on the dashboard, select the session and press `F2`. Press `Enter` to save, `Ctrl+U` then `Enter` to reset, or `Esc` to cancel.
+
 When you quit the dashboard or detach from tmux, Orbmux remembers the last session you opened in the focused pane. The next dashboard for that orb shows only that session’s active threads. Press `Esc` to choose another session or `Esc` twice to see all active sessions. If there’s no saved session or it’s no longer active, the dashboard shows all active sessions.
 
 Press a bracketed digit to open that row immediately. For example, `s` then `2` opens session `[2]`, and pressing `1` there opens its thread `[1]`. In a thread reader, `prefix` then a digit switches threads using the numbers from the thread list. The standalone prefix is `Ctrl+b`. Numbering starts at `0` or at your tmux session’s `base-index`. Use the arrows and `Enter` for rows beyond `9`.
@@ -448,7 +450,9 @@ orbmux -c orb.json --thread "$thread" send
 
 ## Share a feature checkout
 
-The first shared Git thread in a session on an execution host saves its worktree root. Later threads there share the same files, including uncommitted edits. New sessions and tabs start in the execution host’s `$HOME` by default, including when opened from tmux. To change the default, set `"workspace": "$HOME/projects"` in `orb.json` and restart the orb. Relative paths resolve from the config directory. Use `dashboard --directory PATH` or `park --directory PATH` to override the default. Before a session has a shared checkout, each non-Git thread keeps its own starting directory across restarts. The reader shows the execution host in its header. Press `?` for the current branch and full checkout path. Both are also available in `status`.
+Each execution host remembers its own starting directory for a session. New threads use that directory across restarts and renames, including when opened from tmux. Until you choose a directory, the host uses its configured workspace, normally `$HOME`. Set `"workspace": "$HOME/projects"` in `orb.json` and restart the orb to change that fallback. Relative workspace paths resolve from the config directory.
+
+The first shared Git thread saves its worktree root so later threads see uncommitted edits. Choosing a checkout with `dashboard --directory PATH` or `park --directory PATH` establishes that root as the session default. A directory chosen with `/cd` or the session editor keeps the exact subdirectory. A private checkout never becomes the default. Press `?` in a reader for the branch and full path, or use `status`.
 
 To use a separate worktree for one attempt, pass its path to `--private-checkout`. To create that worktree first, select a thread in the source repository and give the new branch a base.
 
@@ -505,7 +509,9 @@ Press `/` in a thread, or type `/commands` in its reply field. Type to filter th
 
 With any provider, type `/cd ~/projects/my app` in an idle thread and press `Enter`. Use `/pwd` or `/cwd` to check the saved directory. The execution host resolves relative paths such as `../api` from the thread’s current directory and expands `~` or `$HOME`. Spaces are fine without quotes. The directory must exist.
 
-The next turn starts in that exact directory, including a subdirectory of a Git checkout. The change survives restarts and leaves other threads and the session’s default checkout alone. You can also enter `/cd <path>` in the new-thread composer to open an empty thread there before writing your first prompt.
+You can also enter `/cd <path>` in the new-thread composer to open an empty thread there before writing your first prompt. The first successful `/cd` sets the session default if you haven’t chosen one. Later uses leave that default alone.
+
+In a reader, use `/session-dir` to see where new threads will start on that execution host. Use `/session-dir .` to save the current thread’s directory, `/session-dir <path>` to choose another, or `/session-dir --reset` to clear the choice. Existing threads keep their directories. The Sessions list edits the default on the session’s owning host, where relative paths in the form start from the configured workspace.
 
 Codex shows its built-in commands as soon as you press `/`. A newly opened reader gets any cached model and effort choices with the thread. On the first lookup those choices fill in as Codex responds. During a refresh the last choices stay visible.
 
