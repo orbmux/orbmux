@@ -509,7 +509,9 @@ Orbmux runs standalone ZCode in `build` mode with its configured login and model
 
 ### Use slash commands in a thread
 
-Press `/` in a thread, or type `/commands` in its reply field. Type to filter the menu and use the arrow keys to select a row. `Tab` completes a name so you can add arguments. `Enter` chooses a setting or runs a command. `Esc` closes the menu. To choose effort before sending a new draft, park it with `F5`, reopen it, set the effort and press `Enter` to send.
+Type `/` or `/commands` in the new-thread composer or a reply. If you have several execution hosts, press `Enter` and choose one to load its commands. Before the first turn, use `F2` to change provider or model. The menu updates to match your selection.
+
+Type to filter the menu and use the arrow keys to select a row. `Tab` completes a name so you can add arguments. `Enter` chooses a setting or runs a command. `Esc` closes the menu. Browsing leaves the thread list unchanged. Running a command opens the new thread. For example, choose `/effort medium` before your first Codex prompt, then type the prompt and press `Enter` to send or `F5` to park it.
 
 With any provider, type `/cd ~/projects/my app` in an idle thread and press `Enter`. Use `/pwd` or `/cwd` to check the saved directory. The execution host resolves relative paths such as `../api` from the thread’s current directory and expands `~` or `$HOME`. Spaces are fine without quotes. The directory must exist.
 
