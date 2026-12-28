@@ -12,13 +12,15 @@ The CLI, daemon, provider adapters, and tmux plugin live here. Thread lifecycle 
 
 Run `orbmux` from a terminal to attach to the local orb. The first client starts the daemon. The daemon owns the threads and keeps running when you close the client or stop tmux. From a checkout, use `target/release/orbmux` after `cargo build --locked --release`.
 
-The orb stores its own sessions. Press `s` on the dashboard, then `n`, type a name, and press `Enter`. The new session opens with no threads. Press `n` there to start its first thread. Each session keeps its identity across renames and daemon restarts.
+Orbmux opens on **Active sessions**. It highlights the last session you opened if it’s still active. Press `Enter` or a session’s bracketed digit to see its threads. Press `Esc` to return to sessions.
 
-Type `/cd ~/projects/my app` once in the new-thread composer or an idle thread. Orbmux remembers the directory for new threads in that session on the same machine. Later `/cd` commands change only the current thread. To edit the default, press `s` on the dashboard, select the session and press `F2`. Press `Enter` to save, `Ctrl+U` then `Enter` to reset, or `Esc` to cancel.
+From **Active sessions**, press `Esc` to see active threads across all sessions, or `Tab` to see archived sessions. From the all-threads list, press `s` to return to sessions.
 
-When you quit the dashboard or detach from tmux, Orbmux remembers the last session you opened in the focused pane. The next dashboard for that orb shows only that session’s active threads. Press `Esc` to choose another session or `Esc` twice to see all active sessions. If there’s no saved session or it’s no longer active, the dashboard shows all active sessions.
+To create a session, press `n` in **Active sessions**, type a name, and press `Enter`. The new session opens with no threads. Press `n` there to start its first thread. Each session keeps its identity across renames and daemon restarts.
 
-Press a bracketed digit to open that row immediately. For example, `s` then `2` opens session `[2]`, and pressing `1` there opens its thread `[1]`. In a thread reader, `prefix` then a digit switches threads using the numbers from the thread list. The standalone prefix is `Ctrl+b`. Numbering starts at `0` or at your tmux session’s `base-index`. Use the arrows and `Enter` for rows beyond `9`.
+Type `/cd ~/projects/my app` once in the new-thread composer or an idle thread. Orbmux remembers the directory for new threads in that session on the same machine. Later `/cd` commands change only the current thread. To edit the default, select the session in **Active sessions** and press `F2`. Press `Enter` to save, `Ctrl+U` then `Enter` to reset, or `Esc` to cancel.
+
+Press a bracketed digit to open that row immediately. For example, `2` opens session `[2]`, and pressing `1` there opens its thread `[1]`. In a thread reader, `prefix` then a digit switches threads using the numbers from the thread list. The standalone prefix is `Ctrl+b`. Numbering starts at `0` or at your tmux session’s `base-index`. Use the arrows and `Enter` for rows beyond `9`.
 
 In a reader, press the prefix by itself to see the current session’s threads with your thread highlighted. Press a displayed digit, or use the arrows and `Enter`, to open a thread. Your unsent reply stays with its thread.
 
@@ -172,7 +174,7 @@ Reload your tmux config and press your prefix, then `I` (capital i).
 The plugin builds the client with Cargo. It requires Rust 1.89+ and tmux with `detach-client -E` support. Set `@orbmux-bin` to use a prebuilt binary or `@orbmux-config` to select another config.
 
 1. In tmux, press **`prefix a`**. The terminal switches to the standalone Orbmux client. Tmux keeps its sessions, windows and panes.
-2. In Orbmux, select a thread and press `Enter` to read it. Press `i` to reply, `prefix c` to compose a new thread, `prefix s` to browse sessions, or `prefix w` to choose a workspace.
+2. In Orbmux, press `Enter` to open a session, then select a thread and press `Enter` to read it. Press `i` to reply, `prefix c` to compose a new thread, `prefix s` to browse sessions, or `prefix w` to choose a workspace.
 3. Use **`prefix a`** to return to the tmux pane you left. By default, switching back to Orbmux restores that terminal’s reader, scroll position and unsent text.
 
 To see the dashboard when an agent needs you, use the [two-file attachment example](docs/plugins.md#choose-what-opens-on-attachment) or run `:help attach`. A notification leaves you in tmux until you press `prefix a`. From the dashboard, `:Tab resume` brings back your suspended draft.
@@ -235,7 +237,7 @@ From the checkout, run this in a terminal. It opens the same dashboard as the tm
 python3 examples/dashboard_demo.py
 ```
 
-1. Select **OAuth callback** and press `Enter`. Read the parked prompt, then press `Enter` to send it.
+1. Open the **oauth** session, select **OAuth callback** and press `Enter`. Read the parked prompt, then press `Enter` to send it.
 2. At **Permission requested**, press `1` to allow the report read. The thread changes to **Ready for review** and shows the four-test result.
 3. Press `Enter` on **[Accept]**. The status changes to **Done**. Press `Esc` to see it on the dashboard.
 4. To try your own draft, press `n`, type a prompt, and press `F5`. Reopen the parked row with `Enter`. Press `q` in the reader or dashboard to quit.
@@ -385,7 +387,7 @@ orbmux -c buildbox.json park 'Check callback retries' --host devbox \
     --session buildbox/s1 --session-name OAuth --name Callback
 ```
 
-Use the returned execution host and thread ID with `--thread devbox/ID` to open, send, approve or accept from buildbox. For a retryable creation, pass the same UUID with `--request-id` on each attempt. In the dashboard, `Tab` switches between session and host panels. Both show the same thread. An offline host retains its last contact and reported status, also available through `hosts --all`. Reconnecting refreshes the existing row.
+Use the returned execution host and thread ID with `--thread devbox/ID` to open, send, approve or accept from buildbox. For a retryable creation, pass the same UUID with `--request-id` on each attempt. From **Active sessions**, press `Esc` to see all active threads. There, `Tab` switches between session and host panels. Both show the same thread. An offline host retains its last contact and reported status, also available through `hosts --all`. Reconnecting refreshes the existing row.
 
 ## Archive and restore a thread
 
@@ -404,7 +406,7 @@ orbmux -c orb.json --thread buildbox/t1 restore-thread
 
 ## Archive and restore a session
 
-Press `s` in the dashboard to open **Sessions**. Select a session by name and owning orb, then press `prefix d` or plain `a` to archive it. Plain `d` opens the deletion prompt. Press `Tab` to switch between **Active** and **Archived**. In either list, `Enter` opens the member threads and their current statuses. Press `r` in Archived to restore the session. The Active list opens with that session selected.
+Orbmux starts on **Active sessions**. Press `s` from the all-threads list to return there. Select a session by name and owning orb, then press `prefix d` or plain `a` to archive it. Plain `d` opens the deletion prompt. Press `Tab` to switch between **Active** and **Archived**. In either list, `Enter` opens the member threads and their current statuses. Press `r` in Archived to restore the session. The Active list opens with that session selected.
 
 The session owner saves the change. Parent dashboards pick it up on refresh, and execution-host panels keep showing their running threads. The same tmux windows and providers stay open throughout. From the CLI, use the stable session address for either action.
 
