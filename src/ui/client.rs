@@ -3064,6 +3064,7 @@ pub async fn run_view(
     let mut shortcuts = Shortcuts::default();
     let mut reader_prefix = ReaderPrefix::Idle;
     let mut deferred = None;
+    let mut queued = std::collections::VecDeque::new();
     let mut terminal = Terminal::open()?;
     let mut first_frame = true;
     let mut last_focus = None;
@@ -3182,8 +3183,18 @@ pub async fn run_view(
                 continue;
             }
             event
+        } else if let Some(event) = queued.pop_front() {
+            event
         } else if event::poll(poll_for)? {
-            event::read()?
+            let event = event::read()?;
+            if app.files.is_some()
+                && event
+                    .as_key_press_event()
+                    .is_some_and(|k| k.code == Key::Esc)
+            {
+                queued = terminal::after_escape()?;
+            }
+            event
         } else {
             continue;
         };
