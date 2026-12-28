@@ -817,6 +817,7 @@ fn slash_menu_sets_codex_effort_without_starting_a_turn() {
     tm.shows(&pane, "/effort high · current");
     tm.keys(&pane, &["Up", "Enter"]);
     tm.shows(&pane, "Next Codex turn · effort medium");
+    tm.shows(&pane, "medium effort");
     let state = orb.run(&["status"]);
     assert_eq!(state["turns"], json!([]));
     assert_eq!(state["inbox"], json!([]));
@@ -835,6 +836,11 @@ fn slash_menu_sets_codex_effort_without_starting_a_turn() {
     );
     let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
     tm.shows(&pane, "Turn finished");
+    tm.shows(&pane, "model-A | medium effort");
+    tm.type_text(&pane, "/effort high");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "model-A | high effort");
+    assert_eq!(orb.run(&["status"])["summary"]["effort"], "medium");
     tm.type_text(&pane, "/model model-B");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "Next Codex turn · model model-B");
@@ -845,6 +851,7 @@ fn slash_menu_sets_codex_effort_without_starting_a_turn() {
     tm.type_text(&pane, "/effort low");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "Next Codex turn · effort low");
+    tm.shows(&pane, "model-B | low effort");
     orb.run(&["say", "Report effort"]);
     tm.shows(&pane, "Running with low effort");
     let state = wait_status(&orb, "devbox/default", "turn_finished");
