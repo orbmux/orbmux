@@ -132,7 +132,7 @@ fn filtering_keeps_typing_and_paste_local_and_restores_the_original_reader() {
 #[test]
 fn splits_keep_separate_filters_across_resize_and_refresh() {
     let (orb, tm) = setup("split");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "48"]);
     tm.command(&pane, "Filtered");
@@ -164,7 +164,7 @@ fn splits_keep_separate_filters_across_resize_and_refresh() {
 #[test]
 fn failed_filter_keeps_the_query_out_of_diagnostics_and_can_be_cleared() {
     let (orb, tm) = setup("current");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Filtered");
     tm.shows(&pane, "> Alpha");

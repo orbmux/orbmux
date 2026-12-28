@@ -776,7 +776,7 @@ fn the_dashboard_keeps_the_picker_open_on_disconnect_and_shows_both_panels() {
         "40",
         "/bin/sh",
     ]);
-    let pane = tm.dashboard(&build, &[]);
+    let pane = tm.all_threads(&build, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.run(&["send-keys", "-t", &pane, "-l", "Read remote callback"]);

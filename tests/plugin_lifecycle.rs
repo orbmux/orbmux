@@ -38,7 +38,7 @@ fn setup(name: &str, body: &str, options: &str) -> (Orb, Tmux, String, PathBuf) 
         "EDITOR",
         r#"sh -c 'sed -i "s/^private-66.*/& edited/" "$1"' editor"#,
     ]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.command(&pane, "Plug reload");
     tm.shows(&pane, "Confirm");

@@ -137,7 +137,7 @@ fn disappearing_or_offline_remote_never_opens_the_local_thread_with_the_same_id(
     laptop.start();
     dev.run(&["say", "Permission scope"]);
     let tm = client(&laptop, "current");
-    let pane = tm.dashboard(&laptop, &[]);
+    let pane = tm.all_threads(&laptop, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Live");
     tm.shows(&pane, "> 1 laptop main");
@@ -209,7 +209,7 @@ async fn focus_changes_and_disconnects_while_the_reader_is_loading_cancel_the_op
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let tm = client(&orb, "split");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Live");
     tm.shows(&pane, "▶ Pane 2");
@@ -300,7 +300,7 @@ fn a_slow_zoom_chord_in_the_reader_preserves_the_original_sessions_tab() {
     let mut orb = Orb::new();
     orb.start();
     let tm = client(&orb, "current");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["C-b", "\"", "s"]);
     tm.shows(&pane, "Active sessions");
@@ -355,7 +355,7 @@ fn reload_in_the_reader_retires_the_suspended_view_but_keeps_its_document_and_cl
     let mut orb = Orb::new();
     orb.start();
     let tm = client(&orb, "split");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Live");
     tm.shows(&pane, "▶ Pane 2");

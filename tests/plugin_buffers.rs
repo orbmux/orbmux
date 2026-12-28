@@ -32,7 +32,7 @@ fn canvas_worklog_reflows_and_updates_counts_without_touching_the_editor() {
     let (orb, tm) = setup();
     fs::write(plug::config(&orb.dir).join("plugin/worklog.lua"), WORKLOG).unwrap();
     tm.run(&["set", "-g", "prefix", "C-a"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "24"]);
     tm.command(&pane, "Worklog");
@@ -93,7 +93,7 @@ fn canvas_clips_control_text_and_tracks_the_cursor_inside_an_inset() {
     "#,
     )
     .unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Inset");
     tm.shows(&pane, "Safe [2J title");
@@ -136,7 +136,7 @@ fn canvas_timeout_and_reload_preserve_text_and_retire_old_callbacks() {
         ),
     )
     .unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Worklog");
     tm.shows(&pane, "Agents");
@@ -171,7 +171,7 @@ fn canvas_timeout_and_reload_preserve_text_and_retire_old_callbacks() {
 #[test]
 fn scratch_help_ships_the_example_in_a_clean_client() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "help scratch");
     tm.shows(&pane, "orb.buf.get_or_create(name, options)");
@@ -237,7 +237,7 @@ fn scratch_local_keys_history_and_paste_never_reach_the_parked_reply() {
 fn scratch_shares_text_across_panes_but_keeps_selections_and_private_drafts_local() {
     let (orb, tm) = setup();
     tm.run(&["set", "-g", "prefix", "C-a"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     open(&tm, &pane);
     tm.keys(&pane, &["i", "alpha", "Enter", "bravo", "Escape"]);
@@ -284,7 +284,7 @@ fn scratch_names_are_private_to_one_plugin_and_one_client() {
     "#,
     )
     .unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     open(&tm, &pane);
     tm.keys(&pane, &["i", "client one", "Escape"]);
@@ -298,7 +298,7 @@ fn scratch_names_are_private_to_one_plugin_and_one_client() {
     tm.keys(&pane, &["t", "A", "!", "Escape"]);
     tm.shows(&pane, "other seed!");
     assert!(!tm.capture(&pane).contains("[ ]"));
-    let other = tm.dashboard(&orb, &[]);
+    let other = tm.all_threads(&orb, &[]);
     tm.shows(&other, "n new thread");
     open(&tm, &other);
     assert!(!tm.capture(&other).contains("client one"));
@@ -311,7 +311,7 @@ fn scratch_names_are_private_to_one_plugin_and_one_client() {
 fn scratch_survives_a_broken_reload_and_rebinds_after_repair() {
     let (orb, tm) = setup();
     let script = plug::config(&orb.dir).join("plugin/scratch.lua");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     open(&tm, &pane);
     tm.keys(&pane, &["i", "unsaved", "Escape"]);
@@ -360,7 +360,7 @@ fn read_only_notes_reject_editing_and_callback_errors_do_not_modify_the_document
     "#,
     )
     .unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Reference");
     tm.shows(&pane, "look only");
@@ -385,7 +385,7 @@ fn read_only_notes_reject_editing_and_callback_errors_do_not_modify_the_document
 fn scratch_reload_detaches_stale_mappings_and_orphaned_notes_are_recoverable() {
     let (orb, tm) = setup();
     let script = plug::config(&orb.dir).join("plugin/scratch.lua");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     open(&tm, &pane);
     tm.keys(&pane, &["i", "keep me", "Escape"]);

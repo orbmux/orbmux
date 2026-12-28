@@ -172,7 +172,7 @@ fn new_prompt_stays_local_until_f5_even_after_external_edit_and_provider_choice(
     let mut orb = hosts::orb("devbox", &[]);
     orb.start();
     let tm = profile(&orb, &[Composer]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.shows(&pane, "Custom new");
@@ -356,7 +356,7 @@ fn custom_rows_yield_to_the_destination_and_editor_caret_in_small_windows() {
         end)"#,
     )
     .unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n", "First line"]);
     tm.shows(&pane, "› First line");

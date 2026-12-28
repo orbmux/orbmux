@@ -294,7 +294,7 @@ fn team_preview_tracks_the_selected_host_without_substituting_a_local_agent() {
         .replace("-- provider =", "provider =");
     fs::write(plug::config(&orb.dir).join("plugin/team.lua"), script).unwrap();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "buildbox / main");
     tm.command(&pane, "Team");
     tm.shows(&pane, "Team preview");
@@ -340,7 +340,7 @@ fn team_preview_from_a_mapping_never_borrows_a_host_default_or_a_hidden_session(
     )
     .unwrap();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] main");
     tm.keys(&pane, &["C-b", "T"]);
     tm.shows(&pane, "Host · missing (unavailable)");
@@ -398,6 +398,8 @@ fn thread_new_opens_the_same_empty_composer_as_the_prefix_in_clean_mode() {
     tm.shows(&pane, "New thread / default");
     unchanged();
     tm.keys(&pane, &["park this", "F5"]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "park this");
     tm.shows(&pane, "n new thread");
     assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 2);
@@ -410,7 +412,7 @@ fn plugin_title_unchanged_rename_form_cannot_republish_a_stale_draft() {
     orb.start();
     fs::write(plug::config(&orb.dir).join("plugin/finder.lua"), FINDER).unwrap();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.command(&pane, "ThreadNew");
     tm.shows(&pane, "New thread / default");
@@ -459,7 +461,7 @@ fn plugin_title_stays_private_across_reload_and_send_until_renamed() {
         "#,
     );
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.command(&pane, "ThreadNew");
     tm.shows(&pane, "New thread / default");
@@ -506,7 +508,7 @@ fn plugin_title_stays_private_across_reload_and_send_until_renamed() {
     saved["threads"][&key]["draft"] = serde_json::json!("Open command session");
     fs::write(path, saved.to_string()).unwrap();
     orb.start();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows_row(&pane, "SYNTHETIC_38 Parked");
     tm.command(&pane, "Seen");
     tm.shows(&pane, "None · 1");
@@ -534,7 +536,7 @@ fn f3_leaves_the_prompt_in_the_composer_and_ctrl_g_edits_without_sending() {
         "EDITOR",
         r#"sh -c 'echo Checklist >> "$1"' editor"#,
     ]);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["?"]);
     tm.shows(&pane, "Ctrl+G edit prompt");
@@ -572,7 +574,7 @@ fn prompt_pastes_literally_and_parks_on_the_chosen_host_without_sending() {
     let threads = orb.run(&["list"]);
     let tm = plug::client(&orb, &orb.dir);
     tm.run(&["set-environment", "-gu", "NO_COLOR"]);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "ThreadNew");
     tm.shows(&pane, "New thread / main");
@@ -647,7 +649,7 @@ fn prompt_keeps_the_caret_in_the_last_row_when_a_notice_is_pending() {
     let mut orb = Orb::new();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n", "draft"]);
     tm.shows(&pane, "› draft");
@@ -742,7 +744,7 @@ fn plugin_help_bundles_the_read_only_board_in_clean_mode() {
     let mut orb = Orb::new();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "50", "-y", "18"]);
     tm.command(&pane, "help AgentBoard");
@@ -807,7 +809,7 @@ fn plugin_help_event_example_works_after_reload() {
     let mut orb = Orb::new();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.command(&pane, "help ThreadEnter");
     tm.shows(&pane, "examples/recent.orbmux/plugin/recent.lua");
@@ -1160,7 +1162,7 @@ fn enter_queued_behind_a_plugin_jump_does_not_accept_the_destination_result() {
     let key = format!("devbox/{}", row["thread_id"].as_str().unwrap());
     orb.run(&["--thread", &key, "send"]);
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows_row(&pane, "[0] Alpha Ready for review");
     tm.keys(&pane, &["1"]);
     tm.shows(&pane, "Write a prompt");
@@ -1289,7 +1291,7 @@ fn waiting_in_a_split() {
         "laptop/main",
     ]);
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "* Waiting for you");
     tm.keys(&pane, &["C-b", "%"]);
     tm.shows(&pane, "Pane 2");
@@ -1604,7 +1606,7 @@ fn picker_requires_a_new_selection_after_the_selected_thread_disappears() {
     let key = format!("devbox/{}", other["thread_id"].as_str().unwrap());
     personal(&orb, FINDER);
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Find");
     tm.shows(&pane, "1 / 2");

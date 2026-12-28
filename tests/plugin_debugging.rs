@@ -297,7 +297,7 @@ fn the_exposure_example_ships_in_offline_help() {
     let mut orb = Orb::new();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "help orb.dev.expose");
     tm.shows(&pane, ":Lua debug");

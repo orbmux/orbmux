@@ -18,7 +18,7 @@ fn script(root: &Path, plugin: &str, body: &str) {
 
 fn approve(orb: &Orb) -> (Tmux, String) {
     let tm = plug::client(orb, &orb.dir);
-    let pane = tm.dashboard(orb, &[]);
+    let pane = tm.all_threads(orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.command(&pane, "Plug reload");
     tm.shows(&pane, "Confirm");
@@ -275,6 +275,8 @@ fn dashboard_panels_survive_a_failed_canvas_draw_until_repaired() {
     tm.shows(&pane, "Confirm");
     tm.keys(&pane, &["y"]);
     tm.shows(&pane, "[0] default");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Tab host");
     tm.keys(&pane, &["Tab"]);
     tm.shows(&pane, "Host devbox");
 

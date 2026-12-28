@@ -112,6 +112,8 @@ fn save_by_rename_and_repair_preserve_both_tabs_only_in_the_opted_in_client() {
 #[test]
 fn a_module_saved_by_rename_refreshes_once_and_keeps_the_selected_thread() {
     let (orb, tm, pane, script) = setup(false);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter open");
     for name in ["Alpha", "Beta"] {
         orb.run(&[
             "park",

@@ -265,6 +265,7 @@ fn slow_tab_chord_restores_the_original_reader_and_updates_hidden_prefixes() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["Enter", "i"]);
     client.text("in progress");
@@ -317,7 +318,7 @@ fn parallax_matches_the_standalone_preview_and_yields_even_to_whitespace() {
         orb.config.to_str().unwrap(),
     ]);
     tm.run(&["resize-window", "-t", &pane, "-x", "80", "-y", "24"]);
-    tm.shows(&pane, "n new thread");
+    tm.shows(&pane, "Active sessions");
     tm.keys(&pane, &[":ThreadNew", "Enter"]);
     tm.shows(&pane, "New thread / default");
     let capture = || tm.run(&["capture-pane", "-p", "-t", &pane]);
@@ -377,6 +378,7 @@ fn parallax_stays_with_its_pane_across_resize_zoom_and_handoff() {
     let dots = |line: &str| line.contains(|c| ('⠁'..='⣿').contains(&c));
     resize("120");
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["Enter"]);
     client.shows("Write a prompt");
@@ -424,7 +426,7 @@ fn parallax_stays_with_its_pane_across_resize_zoom_and_handoff() {
 }
 
 #[test]
-fn reattaching_after_tmux_detach_opens_only_the_last_orbmux_session() {
+fn reattaching_after_tmux_detach_highlights_the_last_orbmux_session() {
     let mut orb = Orb::new();
     orb.start();
     orb.run(&["create-session", "devbox/project", "Project"]);
@@ -437,6 +439,7 @@ fn reattaching_after_tmux_detach_opens_only_the_last_orbmux_session() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("[2] Beta");
     client.keys(&["2"]);
     client.shows("[Project]  Beta*");
@@ -451,6 +454,17 @@ fn reattaching_after_tmux_detach_opens_only_the_last_orbmux_session() {
     orb.run(&["rename-session", "devbox/project", "Renamed"]);
     let next = rig.attach("plain");
     next.keys(&["C-b", "a"]);
+    let frame = next.orbmux_frame();
+    assert!(
+        frame.contains("Active sessions") && frame.contains("Renamed"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains("Alpha") && !frame.contains("Beta"),
+        "{frame}"
+    );
+    next.keys(&["Enter"]);
+    next.shows("devbox / Renamed");
     let frame = next.orbmux_frame();
     assert!(frame.contains("devbox / Renamed"), "{frame}");
     assert!(!frame.contains("devbox / default"), "{frame}");
@@ -485,6 +499,7 @@ fn prefix_alone_focuses_the_current_threads_session_and_selects_its_row() {
     rig.install();
     let client = rig.attach("plain");
     client.keys(&["C-g", "a"]);
+    client.show_all_threads();
     client.shows("[2] Beta");
     client.keys(&["2"]);
     client.shows("Second task");
@@ -534,6 +549,7 @@ fn prefix_d_archives_in_orbmux_and_prefix_a_still_switches_views() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["Enter", "?"]);
     client.shows("Ctrl+b d archive thread");
@@ -602,6 +618,7 @@ fn numbers_open_sessions_and_threads_with_the_viewing_sessions_base_index() {
     rig.install();
     let client = rig.attach("plain");
     client.keys(&["C-g", "a"]);
+    client.show_all_threads();
     client.shows("[3] default");
     client.keys(&["3", "i", "4"]);
     client.shows("› 4");
@@ -651,6 +668,7 @@ fn only_the_switch_shortcut_returns_the_dashboard_to_tmux() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
 
     for key in ["Escape", "q", "C-c"] {
@@ -693,6 +711,7 @@ fn switching_views_gives_the_terminal_to_orbmux_and_resumes_each_client() {
     let before = panes();
     rig.install();
     a.keys(&["C-a", "F2"]);
+    a.show_all_threads();
     a.shows("Enter open");
     assert_eq!(panes(), before);
     assert!(a.where_am_i().is_empty(), "tmux still owns the terminal");
@@ -708,6 +727,7 @@ fn switching_views_gives_the_terminal_to_orbmux_and_resumes_each_client() {
     a.keys(&["C-a", "F2"]);
     a.at(&editor);
     b.keys(&["C-a", "F2"]);
+    b.show_all_threads();
     b.shows("Enter open");
     a.keys(&["C-a", "F2"]);
     a.shows("› unsent reply");
@@ -745,6 +765,7 @@ fn cold_start_survives_tmux_shutdown_and_standalone_clients_reuse_the_daemon() {
     }
     let _daemon = Daemon(pid);
     assert_eq!(unsafe { libc::getsid(pid) }, pid);
+    client.show_all_threads();
     client.shows("Enter open");
     assert_eq!(rig.windows("plain"), 1);
     assert_eq!(
@@ -776,7 +797,7 @@ fn cold_start_survives_tmux_shutdown_and_standalone_clients_reuse_the_daemon() {
         &format!("XDG_CONFIG_HOME={}", config_home.display()),
         env!("CARGO_BIN_EXE_orbmux"),
     ]);
-    rig.terminals.shows(&standalone, "Enter open");
+    rig.terminals.shows(&standalone, "Active sessions");
     let plan = orb.run(&["delete-session", "devbox/default"]);
     orb.run(&[
         "delete-session",
@@ -784,7 +805,7 @@ fn cold_start_survives_tmux_shutdown_and_standalone_clients_reuse_the_daemon() {
         "--confirm",
         plan["confirmation"].as_str().unwrap(),
     ]);
-    rig.terminals.shows(&standalone, "n new session");
+    rig.terminals.shows(&standalone, "No active sessions");
     rig.terminals.keys(&standalone, &["n"]);
     rig.terminals.shows(&standalone, "Session name");
     rig.terminals.keys(&standalone, &["Standalone", "Enter"]);
@@ -842,6 +863,7 @@ fn tmux_keeps_native_bindings_and_orbmux_uses_them_in_its_own_sessions() {
     };
     let panes = layout();
     client.keys(&["C-g", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["C-g", "F7"]);
     client.shows("New workspace…");
@@ -921,6 +943,7 @@ fn legacy_tmux_hooks_and_tags_cannot_select_or_modify_an_orb_session() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.select_row(&orb, "default");
     client.keys(&["C-b", "a"]);
     client.at(&source);
@@ -994,6 +1017,8 @@ fn a_direct_orbmux_client_can_visit_tmux_and_resume_its_reader() {
         "-c",
         orb.config.to_str().unwrap(),
     ]);
+    rig.terminals.shows(&p, "Active sessions");
+    rig.terminals.keys(&p, &["Enter"]);
     rig.terminals.shows(&p, "Enter open");
     rig.terminals.keys(&p, &["Enter", "i", "hello"]);
     rig.terminals.shows(&p, "› hello");
@@ -1024,6 +1049,7 @@ fn prompt_uses_tmux_editor_when_attaching_client_has_none() {
     rig.install();
     let client = rig.attach("plain");
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     rig.server.run(&[
         "set-environment",
@@ -1051,6 +1077,7 @@ fn ctrl_g_reply_survives_split_resize_zoom_and_tmux_handoff() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-a", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["Enter", "i"]);
     client.text("keep this");
@@ -1109,6 +1136,7 @@ fn nested_splits_route_input_and_keep_drafts_across_zoom_and_handoff() {
             .run(&["capture-pane", "-p", "-t", &client.pane])
     };
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["Enter", "i"]);
     client.text("left");

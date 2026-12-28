@@ -278,7 +278,7 @@ fn native_tab_requires_a_new_selection_if_the_hidden_thread_disappears() {
     // Load the plugin's ThreadEnter listener without selecting its dashboard.
     // The native list has its own selection and Enter handling.
     fs::write(plug::config(&orb.dir).join("plugin/review.lua"), VIEWS).unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.command(&pane, "Tab new review");
     tm.shows(&pane, "Tab 2 · review");
@@ -354,8 +354,8 @@ fn hidden_parked_reply_blocks_layout_removal_and_tab_close() {
 #[test]
 fn named_tabs_cycle_and_close_only_inside_the_invoking_client() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
-    let other = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
+    let other = tm.all_threads(&orb, &[]);
     let original = geometry(&tm);
     tm.shows(&pane, "n new thread");
     tm.shows(&other, "n new thread");

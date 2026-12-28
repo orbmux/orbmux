@@ -220,6 +220,8 @@ fn panel_remaps_never_capture_private_typing_paste_or_editor_input() {
     tm.run(&["set-environment", "-g", "EDITOR", "false"]);
     let pane = tm.dashboard(&orb, &[]);
     tm.shows(&pane, "My dashboard");
+    tm.shows(&pane, "b new session");
+    tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "b new thread");
     tm.keys(&pane, &["b", "bb"]);
     tm.shows(&pane, "New thread / default");
@@ -371,6 +373,8 @@ fn shipped_style_example_changes_the_bundled_mapping_and_help() {
     let tm = plug::client(&orb, &orb.dir);
     let pane = tm.dashboard(&orb, &[]);
     tm.shows(&pane, "Waiting 0");
+    tm.shows(&pane, "b new session");
+    tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "b new thread");
     tm.command(&pane, "help bindings");
     tm.shows(&pane, "b new · plug.style from n");

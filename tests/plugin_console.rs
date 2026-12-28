@@ -70,6 +70,8 @@ fn both_spellings_take_priority_and_complete_to_different_commands() {
 #[test]
 fn vim_evaluates_only_the_edited_line_or_visual_range_and_restores_the_composer() {
     let (orb, tm, pane) = dashboard();
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter open");
     tm.keys(&pane, &["Enter", "i", "private unsent prompt"]);
     tm.shows(&pane, "› private unsent prompt");
     tm.keys(&pane, &["C-o", "lua print(orb.draft.current())", "Enter"]);
@@ -227,7 +229,7 @@ fn help_and_the_shipped_scratch_example_work_in_a_clean_profile() {
     let mut orb = Orb::new();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "lua =orb.api_version");
     tm.shows(&pane, "Lua result");

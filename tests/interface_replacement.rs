@@ -21,7 +21,7 @@ const GUIDE: &str = "examples/interfaces";
 fn install(orb: &Orb) {
     let dir = plug::config(&orb.dir);
     let tm = plug::client(orb, &orb.dir);
-    let pane = tm.dashboard(orb, &[]);
+    let pane = tm.all_threads(orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "help interfaces");
     tm.shows(&pane, "interface-policy");
