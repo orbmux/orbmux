@@ -38,7 +38,8 @@ impl ListMode {
                     "Tab archived"
                 },
                 "n new session",
-                "Esc dashboard",
+                "Esc all threads",
+                "@switch",
             ];
             if archived {
                 (Some("Archived sessions"), "No archived sessions")

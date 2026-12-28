@@ -12,7 +12,7 @@ local function panels(mode, archived)
       keys = keys,
       hints = {
         "@archive", "@delete", "@open",
-        archived and "Tab active" or "Tab archived", "@new", "Esc dashboard",
+        archived and "Tab active" or "Tab archived", "@new", "Esc all threads", "@switch",
       },
     }
   end
