@@ -2,6 +2,7 @@ mod actions;
 mod command_line;
 mod decisions;
 mod drafts;
+mod files;
 mod native;
 mod panels;
 mod panes;
@@ -894,6 +895,7 @@ struct ClientWindow {
     dashboard_review: Option<Box<actions::Review>>,
     drafts: drafts::Book,
     recovery: Option<drafts::Recovery>,
+    files: Option<files::Picker>,
     reader_views: HashMap<String, SavedReader>,
     starting_directory: PathBuf,
     list: Option<PanelRows>,
@@ -938,6 +940,7 @@ impl ClientWindow {
             dashboard_review: None,
             drafts: drafts::Book::new(config),
             recovery: None,
+            files: None,
             reader_views: HashMap::new(),
             starting_directory: directory
                 .map(|path| config.workspace.join(path))
@@ -1469,6 +1472,7 @@ impl ClientWindow {
         if w == 0 || h == 0 {
             return (vec![], None);
         }
+        self.sync_files(config);
         if let Some(recovery) = &self.recovery {
             return recovery.frame(w, h, theme);
         }
@@ -1606,6 +1610,16 @@ impl ClientWindow {
             || matches!(&self.screen, Screen::Thread(r) if r.view.draft.is_some() && !r.view.reply_parked);
         let message = (!message.is_empty() && (h > 1 || !composing)).then(|| clip(message, w));
         let h = h.saturating_sub(usize::from(message.is_some()));
+        let size = (w, h);
+        let mut files = if let Some(picker) = &mut self.files {
+            let inset = if reader { layout::gutter(w) } else { 0 };
+            let mut rows = picker.rows(w - 2 * inset, h, theme);
+            layout::inset(&mut rows, inset);
+            rows
+        } else {
+            Vec::new()
+        };
+        let h = h - files.len();
         let unavailable = |error: &str| {
             let mut lines = layout::wrap(error, w);
             lines.push(clip(
@@ -1724,7 +1738,7 @@ impl ClientWindow {
                         compose_frame(
                             (name, directory),
                             draft,
-                            &layout,
+                            self.files.is_none().then_some(&layout),
                             config,
                             (w, h),
                             theme,
@@ -1741,7 +1755,7 @@ impl ClientWindow {
                         reader.data.autopilot.frame(scroll, w, h, now(), theme)
                     }
                     PilotPanel::Edit(form) => form.frame(w, h, theme),
-                    PilotPanel::Closed => match self.plug.reader_layout(plugins, reader, (w, h)) {
+                    PilotPanel::Closed => match self.plug.reader_layout(plugins, reader, size) {
                         Ok(layout) => {
                             reader.unavailable = false;
                             match editor {
@@ -1755,6 +1769,7 @@ impl ClientWindow {
                                     reader.view.mode =
                                         reader.composer.as_ref().and_then(drafts::View::vim_mode);
                                     reader.view.composer = composer;
+                                    reader.view.selecting_file = self.files.is_some();
                                     reader.frame(w, h, theme, switch.as_deref(), parallax, layout)
                                 }
                                 Err(error) => {
@@ -1775,6 +1790,11 @@ impl ClientWindow {
             }
         };
         lines.resize(h, String::new());
+        if cursor.is_some() {
+            lines.append(&mut files);
+        } else {
+            lines.resize(size.1, String::new());
+        }
         if let Some(message) = message {
             lines.push(message);
         }
@@ -1794,6 +1814,7 @@ impl ClientWindow {
             format!("{} workspaces", b.sequence(&b.workspace)),
             format!("{} compose a reply", b.reply),
             "Ctrl+G edit prompt in $EDITOR".into(),
+            "@ search files in a prompt".into(),
             "↑/↓ select or scroll".into(),
         ];
         if let Some(chord) = terminal::new_thread_hint(b) {
@@ -2392,6 +2413,9 @@ impl ClientWindow {
             }
             return Ok(false);
         }
+        if self.file_key(key).await? {
+            return Ok(false);
+        }
         // Enter on a local draft is a reader action even when the editor
         // was in Insert or Visual mode before F5.
         let parked = matches!(&self.screen, Screen::Thread(r) if r.view.reply_parked);
@@ -2520,6 +2544,15 @@ impl ClientWindow {
                 _ => {
                     if let Some(view) = self.composer() {
                         view.key(key);
+                        if key.code == Key::Char('@')
+                            && !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        {
+                            self.start_files(config)?;
+                        } else {
+                            self.sync_files(config);
+                        }
                     } else if let Some(text) = self.editor() {
                         edit_text(text, key);
                     }
@@ -2760,7 +2793,7 @@ impl ClientWindow {
 fn compose_frame(
     (session, workspace): (&str, &Path),
     draft: &drafts::View,
-    composer: &ComposerLayout,
+    composer: Option<&ComposerLayout>,
     config: &Config,
     (w, h): (usize, usize),
     theme: Theme,
@@ -2810,7 +2843,9 @@ fn compose_frame(
         .iter()
         .map(|line| layout::muted(line))
         .collect();
-    let (above, below) = composer.surround(&footer, mode, w, h.saturating_sub(5), true);
+    let (above, below) = composer
+        .map(|c| c.surround(&footer, mode, w, h.saturating_sub(5), true))
+        .unwrap_or_default();
     lines.truncate(h.saturating_sub(above.len() + below.len() + 1));
     let room = h - lines.len() - above.len() - below.len();
     let (prompt, cursor) =
@@ -3040,6 +3075,9 @@ pub async fn run_view(
         let mut poll_for = next
             .saturating_duration_since(Instant::now())
             .min(plug_poll);
+        if app.files.as_ref().is_some_and(files::Picker::loading) {
+            poll_for = poll_for.min(Duration::from_millis(12));
+        }
         if refreshing
             || matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
         {
@@ -3323,6 +3361,7 @@ pub async fn run_view(
                 let app = tabs.panes().active();
                 let mut edited = String::new();
                 if prompt_editor::shortcut(key) {
+                    app.files = None;
                     plugins.end_draft_access(app);
                     if let Screen::Thread(reader) = &mut app.screen
                         && reader.view.draft.is_none()

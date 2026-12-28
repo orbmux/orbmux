@@ -1,0 +1,403 @@
+//! Native @ completion stays with the pane. Lua layouts see neither the
+//! prompt fragment nor any local filenames.
+mod search;
+
+use super::{ClientWindow, Config, Key, KeyEvent, KeyModifiers, Screen, Theme, drafts, layout};
+use search::{Matches, Search};
+use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+use uuid::Uuid;
+
+pub(super) struct Picker {
+    draft: Uuid,
+    root: PathBuf,
+    start: usize,
+    search: Search,
+    shown: Matches,
+    selected: usize,
+    manual: bool,
+    visible: bool,
+}
+
+fn boundary(prefix: &str) -> bool {
+    prefix
+        .chars()
+        .next_back()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'))
+}
+
+fn reference(path: &str, suffix: &str) -> String {
+    let mut text = if path.contains(char::is_whitespace) || path.contains(['"', '\\']) {
+        format!("@\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!("@{path}")
+    };
+    if suffix.is_empty() || suffix.starts_with(char::is_alphanumeric) {
+        text.push(' ');
+    }
+    text
+}
+
+impl ClientWindow {
+    fn file_context(&self, config: &Config) -> Option<(&drafts::View, &Path)> {
+        let view = self.composer()?;
+        if !view.live()
+            || !matches!(view.vim_mode(), None | Some("INSERT"))
+            || !view.selection().is_empty()
+        {
+            return None;
+        }
+        let root = match &self.screen {
+            Screen::New { directory, .. }
+                if view
+                    .placement()
+                    .2
+                    .as_deref()
+                    .is_none_or(|host| host == config.host())
+                    && !view
+                        .text()
+                        .strip_prefix("/cd")
+                        .is_some_and(|s| s.starts_with(char::is_whitespace)) =>
+            {
+                directory.as_path()
+            }
+            Screen::Thread(reader)
+                if !reader.view.selecting_command
+                    && reader.data.summary.execution_host == config.host() =>
+            {
+                reader.data.working_directory.as_deref()?
+            }
+            _ => return None,
+        };
+        Some((view, root))
+    }
+
+    // Only a typed @ opens the picker. Restoring a draft, pasting a log or
+    // undoing a completion must never capture the next Enter.
+    pub(super) fn start_files(&mut self, config: &Config) -> std::io::Result<()> {
+        let Some((view, root)) = self.file_context(config) else {
+            return Ok(());
+        };
+        let text = view.text();
+        let Some(prefix) = text[..view.caret()]
+            .strip_suffix('@')
+            .filter(|s| boundary(s))
+        else {
+            return Ok(());
+        };
+        self.files = Some(Picker {
+            draft: view.id(),
+            root: root.into(),
+            start: prefix.len(),
+            search: Search::start(root.into())?,
+            shown: Matches {
+                scanning: true,
+                ..Default::default()
+            },
+            selected: 0,
+            manual: false,
+            visible: false,
+        });
+        Ok(())
+    }
+
+    pub(super) fn sync_files(&mut self, config: &Config) {
+        let Some(mut picker) = self.files.take() else {
+            return;
+        };
+        if self.help
+            || self.recovery.is_some()
+            || self.plug.overlay()
+            || self.plug.composer_blocked()
+        {
+            return;
+        }
+        let Some((view, root)) = self.file_context(config) else {
+            return;
+        };
+        if view.id() != picker.draft || root != picker.root {
+            return;
+        }
+        let text = view.text();
+        let Some(query) = text
+            .get(picker.start..view.caret())
+            .and_then(|s| s.strip_prefix('@'))
+        else {
+            return;
+        };
+        if query.contains(char::is_whitespace)
+            || query.len() > 1024
+            || !boundary(&text[..picker.start])
+        {
+            return;
+        }
+        picker.update(query);
+        self.files = Some(picker);
+    }
+
+    pub(super) async fn file_key(&mut self, key: KeyEvent) -> anyhow::Result<bool> {
+        let Some(picker) = &mut self.files else {
+            return Ok(false);
+        };
+        if !key.modifiers.is_empty() && !matches!(key.code, Key::Char(_)) {
+            self.files = None;
+            return Ok(false);
+        }
+        // A fast keystroke can arrive before the first result for the new
+        // query. Never use a previous query's top matches as a substitute.
+        if matches!(key.code, Key::Tab | Key::Enter | Key::Up | Key::Down)
+            && picker.shown.scanning
+            && picker.shown.paths.is_empty()
+        {
+            let pending = picker.search.output.wait_for(|page| {
+                page.query == picker.shown.query && (!page.scanning || !page.paths.is_empty())
+            });
+            match tokio::time::timeout(std::time::Duration::from_millis(250), pending).await {
+                Ok(Ok(page)) => picker.shown = page.clone(),
+                _ => {
+                    self.notice = "File search still pending · retry or press Esc".into();
+                    return Ok(true);
+                }
+            }
+        }
+        match key.code {
+            Key::Esc => self.files = None,
+            Key::Up | Key::Down => {
+                let delta = if key.code == Key::Up { -1 } else { 1 };
+                picker.selected = picker
+                    .selected
+                    .saturating_add_signed(delta)
+                    .min(picker.shown.paths.len().saturating_sub(1));
+                picker.manual = !picker.shown.paths.is_empty();
+            }
+            Key::Tab | Key::Enter => {
+                if picker.visible
+                    && let Some(path) = picker.shown.paths.get(picker.selected)
+                {
+                    let start = picker.start;
+                    let path = path.clone();
+                    self.files = None;
+                    if let Some(view) = self.composer() {
+                        let end = view.caret();
+                        let replacement = reference(&path, &view.text()[end..]);
+                        view.complete(start..end, replacement)?;
+                    }
+                }
+            }
+            Key::Char(_) | Key::Backspace
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                return Ok(false);
+            }
+            _ => {
+                self.files = None;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl Picker {
+    pub fn loading(&self) -> bool {
+        self.shown.scanning
+    }
+
+    fn update(&mut self, query: &str) {
+        if query != self.shown.query {
+            self.selected = 0;
+            self.manual = false;
+            let _ = self.search.input.send(query.into());
+            self.shown = Matches {
+                query: query.into(),
+                scanning: true,
+                ..Default::default()
+            };
+        }
+        match self.search.output.has_changed() {
+            Ok(true) => {
+                let mut latest = self.search.output.borrow_and_update().clone();
+                if latest.query == query {
+                    if self.manual {
+                        self.selected =
+                            keep_selected(&self.shown.paths, self.selected, &mut latest.paths);
+                    }
+                    self.shown = latest;
+                }
+            }
+            Ok(false) => {}
+            Err(_) => {
+                self.shown.scanning = false;
+                self.shown.unavailable = true;
+            }
+        }
+    }
+
+    pub fn rows(&mut self, width: usize, height: usize, theme: Theme) -> Vec<String> {
+        let room = (height / 2).min(7);
+        self.visible = room > 0 && width > 2;
+        if !self.visible {
+            return Vec::new();
+        }
+        let count = room.saturating_sub(1).max(1);
+        let paths = &self.shown.paths;
+        let first = (self.selected + 1).saturating_sub(count);
+        let mut rows = Vec::new();
+        for (i, path) in paths.iter().enumerate().skip(first).take(count) {
+            let label = path_label(path, width - 2, paths);
+            rows.push(layout::choice(
+                &label,
+                i == self.selected,
+                width,
+                theme.on_surface(theme.prompt),
+            ));
+        }
+        if paths.is_empty() {
+            let message = if self.shown.unavailable {
+                "File search unavailable"
+            } else if self.shown.scanning {
+                "Searching files…"
+            } else {
+                "No matching files"
+            };
+            rows.push(layout::muted(&layout::clip(message, width)));
+        }
+        // Keep the draft and cursor still while results stream in.
+        rows.resize(count, String::new());
+        if room > 1 {
+            let hint = if paths.is_empty() {
+                "Esc keep text"
+            } else if width < 45 {
+                "Tab insert · Esc close"
+            } else {
+                "↑/↓ choose · Tab/Enter insert · Esc close"
+            };
+            let status = if self.shown.limited {
+                "Partial results · ".into()
+            } else if paths.len() > count && width >= 62 {
+                format!("Files {}/{} · ", self.selected + 1, paths.len())
+            } else {
+                String::new()
+            };
+            rows.push(layout::muted(&layout::clip(
+                &format!("{status}{hint}"),
+                width,
+            )));
+        }
+        rows
+    }
+}
+
+// New files may push a manually selected match out of the top results.
+// It still matches this query. Keep it selectable until the query changes.
+fn keep_selected(shown: &[String], selected: usize, latest: &mut Vec<String>) -> usize {
+    let path = &shown[selected];
+    if let Some(at) = latest.iter().position(|p| p == path) {
+        return at;
+    }
+    let at = selected.min(latest.len());
+    latest.insert(at, path.clone());
+    latest.truncate(search::MAX_RESULTS);
+    at
+}
+
+// Keep the filename visible in narrow splits, without splitting a grapheme.
+fn path_label(path: &str, width: usize, candidates: &[String]) -> String {
+    if path.width() <= width {
+        return path.into();
+    }
+    let head = if width >= 12 { width / 3 } else { 0 };
+    let mut remaining = width.saturating_sub(1 + head);
+    let mut start = path.len();
+    for (i, g) in path.grapheme_indices(true).rev() {
+        let Some(next) = remaining.checked_sub(g.width()) else {
+            break;
+        };
+        remaining = next;
+        start = i;
+    }
+    let suffix = &path[start..];
+    if head == 0 {
+        return format!("…{suffix}");
+    }
+
+    // When the clipped ends coincide, spend the prefix on the first
+    // differing part, e.g. services/dev/config vs services/prod/config.
+    let prefix = layout::clip(path, head + 1);
+    let visible = prefix.trim_end_matches('…');
+    let common = candidates
+        .iter()
+        .filter(|p| *p != path && p.starts_with(visible) && p.ends_with(suffix))
+        .map(|p| {
+            path.graphemes(true)
+                .zip(p.graphemes(true))
+                .take_while(|(a, b)| a == b)
+                .map(|(g, _)| g.len())
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(0);
+    if common == 0 || common >= start {
+        return format!("{prefix}{suffix}");
+    }
+    let middle = layout::clip(&path[common..start], head);
+    format!("…{middle}{suffix}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn references_quote_special_names_and_respect_text_after_the_caret() {
+        assert_eq!(reference("a.rs", ""), "@a.rs ");
+        assert_eq!(reference("a.rs", " now"), "@a.rs");
+        assert_eq!(reference("a.rs", ")"), "@a.rs");
+        assert_eq!(reference("a.rs", "now"), "@a.rs ");
+        assert_eq!(
+            reference(r#"dir/a "b"\c.md"#, ""),
+            r#"@"dir/a \"b\"\\c.md" "#
+        );
+        for prefix in ["", "look ", "a\n", "("] {
+            assert!(boundary(prefix));
+        }
+        for prefix in ["name", "git", "https://", "@"] {
+            assert!(!boundary(prefix));
+        }
+    }
+
+    #[test]
+    fn explicit_choices_survive_reordering_and_eviction() {
+        let visible = ["one".into(), "two".into()];
+        let mut reordered = vec!["two".into(), "one".into()];
+        assert_eq!(keep_selected(&visible, 1, &mut reordered), 0);
+        let mut replaced = vec!["other".into(); search::MAX_RESULTS];
+        let index = keep_selected(&reordered, 0, &mut replaced);
+        assert_eq!(replaced[index], "two");
+        assert_eq!(replaced.len(), search::MAX_RESULTS);
+    }
+
+    #[test]
+    fn long_paths_show_the_filename_without_splitting_graphemes() {
+        assert_ne!(
+            path_label("dev/config/mysettings.toml", 16, &[]),
+            path_label("prod/config/mysettings.toml", 16, &[])
+        );
+        let paths = ["dev", "prod"].map(|env| format!("services/{env}/config/mysettings.toml"));
+        for (path, env) in paths.iter().zip(["dev", "prod"]) {
+            let label = path_label(path, 18, &paths);
+            assert!(label.contains(env) && label.ends_with(".toml"), "{label}");
+            assert!(label.width() <= 18);
+        }
+        let paths = ["a", "b"].map(|env| format!("services/{env}/config.toml"));
+        assert_eq!(path_label(&paths[0], 18, &paths), "…a/config.toml");
+        let path = "source/another folder/💻é.rs";
+        assert_eq!(path_label(path, 7, &[]), "…💻é.rs");
+        for width in 1..40 {
+            assert!(path_label(path, width, &[]).width() <= width);
+        }
+    }
+}
