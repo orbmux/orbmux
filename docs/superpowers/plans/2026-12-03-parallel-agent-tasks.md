@@ -57,6 +57,8 @@ The assignment queue continues with [interactive plugin views](../../tasks/progr
 
 For ORB-81 through ORB-91, see [community plugins and distributions](../../tasks/community-plugins.md). Start with a portable Lua declaration in ORB-81. The independent author trial can continue separately.
 
+For ORB-92 through ORB-98, see the [daily Lua workspace](../../tasks/daily-workspace.md). The proposed v0.0.1 release covers Phase 10 only. Start with the standalone installation in ORB-92.
+
 **Copy into an agent session**, substituting any ready brief ID for ORB-01a.
 
 > Implement ORB-01a from `docs/superpowers/plans/2026-12-03-parallel-agent-tasks.md`. Read the shared contracts and your brief. Use its assigned files and start with its failing test. Coordinate shared wiring with the integration owner. Return the changed paths, exact test command and result, and the interface the next agent can use.
