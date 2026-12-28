@@ -2642,17 +2642,8 @@ impl ClientWindow {
                     }
                 }
                 _ => {
-                    if let Some(view) = self.composer() {
-                        view.key(key);
-                        if key.code == Key::Char('@')
-                            && !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        {
-                            self.start_files(config)?;
-                        } else {
-                            self.sync_files(config);
-                        }
+                    if self.composer().is_some() {
+                        self.edit_composer(config, key)?;
                     } else if let Some(text) = self.editor() {
                         edit_text(text, key);
                     }

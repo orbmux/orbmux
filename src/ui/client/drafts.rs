@@ -424,7 +424,14 @@ impl View {
     }
     pub fn complete(&self, range: std::ops::Range<usize>, text: String) -> Result<()> {
         let mut result = Ok(());
-        self.edit(|doc, id| result = doc.batch(id, &[(range, text)]));
+        self.edit(|doc, id| {
+            result = if doc.text().get(range.clone()) == Some(&text) {
+                // Reselecting the same file still advances past its name.
+                doc.set_selection(id, range.end..range.end)
+            } else {
+                doc.batch(id, &[(range, text)])
+            };
+        });
         result
     }
 
