@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
@@ -125,6 +125,9 @@ pub struct Session {
     /// Execution host to default worktree root, independent of either display name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checkouts: BTreeMap<String, PathBuf>,
+    /// Exact starting paths, including plain directories and Git subdirectories.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub directories: BTreeMap<String, PathBuf>,
 }
 
 impl Session {
@@ -136,11 +139,32 @@ impl Session {
             archived: false,
             deletion_pending: None,
             checkouts: BTreeMap::new(),
+            directories: BTreeMap::new(),
         }
     }
 
     pub fn key(&self) -> String {
         format!("{}/{}", self.session_host, self.session_id)
+    }
+
+    pub fn starting_directory(&self, host: &str) -> Option<&PathBuf> {
+        self.directories
+            .get(host)
+            .or_else(|| self.checkouts.get(host))
+    }
+
+    // The first deliberate choice wins over an automatically discovered
+    // workspace root. Later /cd commands belong to the individual thread.
+    fn remember_directory(&mut self, host: &str, path: &Path, tree: Option<&ThreadCheckout>) {
+        if self.directories.contains_key(host) || tree.is_some_and(|t| t.private) {
+            return;
+        }
+        self.directories.insert(host.into(), path.to_owned());
+        if let Some(tree) = tree {
+            self.checkouts.insert(host.into(), tree.root.clone());
+        } else {
+            self.checkouts.remove(host);
+        }
     }
 }
 
@@ -168,7 +192,7 @@ pub struct ParkDraft {
     /// Thread title.
     #[arg(long)]
     pub name: String,
-    /// Starting directory on the execution orb (defaults to its configured workspace).
+    /// Starting directory on the execution orb (defaults to the session, then its workspace).
     #[arg(long)]
     pub directory: Option<PathBuf>,
     /// Give only this thread an existing Git checkout on the execution host.
@@ -435,6 +459,7 @@ impl Catalog {
             archived: false,
             deletion_pending: None,
             checkouts: BTreeMap::new(),
+            directories: BTreeMap::new(),
         };
         self.sessions.insert(request.session, session.clone());
         Ok(session)
@@ -460,6 +485,7 @@ impl Catalog {
             if let Some(s) = self.sessions.get_mut(&key)
                 && s.session_host == owner
                 && s.checkouts.is_empty()
+                && s.directories.is_empty()
                 && s.deletion_pending.is_none()
             {
                 s.archived = true;
@@ -547,9 +573,44 @@ impl Catalog {
     }
 
     pub fn change_directory(&mut self, key: &str, directory: ThreadDirectory) -> Result<()> {
+        let session = self.thread(key)?.feature_key();
+        let (host, _) = address_parts(key)?;
+        let private = self
+            .thread_checkouts
+            .get(key)
+            .is_some_and(|tree| tree.private);
         let path = directory.bind(&mut self.thread_checkouts, key)?;
+        if !private {
+            self.sessions
+                .get_mut(&session)
+                .context("unknown session")?
+                .remember_directory(host, &path, self.thread_checkouts.get(key));
+        }
         self.thread_mut(key)?.context.directory = path;
         Ok(())
+    }
+
+    pub fn set_session_directory(
+        &mut self,
+        key: &str,
+        host: &str,
+        directory: Option<ThreadDirectory>,
+    ) -> Result<Session> {
+        self.allow_placement(key)?;
+        let session = self
+            .sessions
+            .get_mut(key)
+            .with_context(|| format!("unknown session {key}"))?;
+        if let Some(directory) = &directory {
+            directory.check_private(&self.thread_checkouts, None)?;
+        }
+        session.checkouts.remove(host);
+        session.directories.remove(host);
+        if let Some(directory) = directory {
+            session.remember_directory(host, &directory.path, directory.checkout.as_ref());
+        }
+        self.pending_tmux_imports.remove(key);
+        Ok(session.clone())
     }
 
     fn park(
@@ -617,8 +678,19 @@ impl Catalog {
             .sessions
             .get_mut(&draft.session)
             .expect("present session");
+        // An explicit --directory that established a shared Git checkout
+        // already chose the session's default. Keep its worktree root.
+        let chose_checkout = matches!(&candidate, Binding::Git(tree) if !tree.private)
+            && draft
+                .directory
+                .as_ref()
+                .is_some_and(|p| p != &config.workspace);
+        let cd = matches!(candidate, Binding::Explicit(_));
         let directory =
             candidate.bind(execution_host, session, &mut self.thread_checkouts, &key)?;
+        if cd || chose_checkout {
+            session.remember_directory(execution_host, &directory, self.thread_checkouts.get(&key));
+        }
         let context = ThreadContext {
             session_host: session.session_host.clone(),
             session_id: session.session_id.clone(),

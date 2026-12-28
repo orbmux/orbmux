@@ -34,6 +34,7 @@ use crate::{
     },
     plugins::runtime::Navigation,
     provider::{Decision, RequestReply, commands as agent_commands},
+    sessions::directory as session_directory,
     tmux::handoff::{Origin, Settings},
     workspaces::{Browser as WorkspaceBrowser, Choice, Projects},
     worktrees::git::Checkout,
@@ -749,6 +750,7 @@ enum Screen {
     DashboardForm(actions::Form),
     Workspaces(WorkspaceBrowser),
     CreateSession(SessionName),
+    SessionDirectory(session_directory::Change),
     RenameThread {
         target: [(&'static str, String); 2],
         original: String,
@@ -1089,6 +1091,7 @@ impl ClientWindow {
             | Screen::Provider { .. }
             | Screen::Workspaces(_)
             | Screen::CreateSession(_)
+            | Screen::SessionDirectory(_)
             | Screen::Delete(_) => {}
         }
         Ok(())
@@ -1629,6 +1632,18 @@ impl ClientWindow {
                     h,
                     theme,
                 ),
+                Screen::SessionDirectory(change) => layout::name_form(
+                    "Session directory",
+                    &format!(
+                        "New threads on {}",
+                        change.session.split('/').next().unwrap_or_default()
+                    ),
+                    &change.directory,
+                    "Enter save | Ctrl+U then Enter reset | Esc cancel",
+                    w,
+                    h,
+                    theme,
+                ),
                 Screen::RenameThread { name, .. } => layout::name_form(
                     "Rename thread",
                     "Thread name",
@@ -1835,6 +1850,7 @@ impl ClientWindow {
                 keys.push("Tab next question".into());
             }
             keys.push("/ commands · /cd <path> change directory".into());
+            keys.push("/session-dir [path | --reset] directory for new threads".into());
             if r.data.can_configure {
                 keys.push("F2 choose provider and model".into());
             }
@@ -1979,6 +1995,7 @@ impl ClientWindow {
             Screen::Provider { form, .. } => form.input(),
             Screen::DashboardForm(form) => form.input(),
             Screen::CreateSession(draft) => Some(&mut draft.name),
+            Screen::SessionDirectory(change) => Some(&mut change.directory),
             Screen::RenameThread { name, .. } => Some(name),
             Screen::Thread(reader)
                 if reader.unavailable
@@ -2149,20 +2166,23 @@ impl ClientWindow {
         host: Option<String>,
         bound_workspace: Option<String>,
     ) -> Result<()> {
-        let directory = if session
+        let record = if session
             .split_once('/')
             .is_some_and(|(owner, _)| owner == config.host())
         {
-            let record: Session =
-                api::json(api.get("/sessions/lookup").query(&[("session", &session)])).await?;
-            record
-                .checkouts
-                .get(config.host())
-                .unwrap_or(&self.starting_directory)
-                .clone()
+            Some(api::json(api.get("/sessions/lookup").query(&[("session", &session)])).await?)
         } else {
-            self.starting_directory.clone()
+            // A session owned elsewhere can already have a local execution directory.
+            api::json::<Vec<Session>>(api.get("/sessions"))
+                .await?
+                .into_iter()
+                .find(|s| s.key() == session)
         };
+        let directory = record
+            .as_ref()
+            .and_then(|s| s.starting_directory(config.host()))
+            .unwrap_or(&self.starting_directory)
+            .clone();
         let return_to = match &self.screen {
             Screen::Thread(reader) => Some(reader.key.clone()),
             Screen::New { return_to, .. } => return_to.clone(),
@@ -2268,6 +2288,27 @@ impl ClientWindow {
             self.help = false;
             return Ok(false);
         }
+        if let Screen::SessionDirectory(change) = &mut self.screen {
+            match key.code {
+                Key::Enter => {
+                    let updated: Session =
+                        api::json(api.post(session_directory::PATH).json(change)).await?;
+                    self.sessions.feedback =
+                        Some(match updated.starting_directory(&updated.session_host) {
+                            Some(path) => format!("Session directory · {}", path.display()),
+                            None => "Session directory reset".into(),
+                        });
+                }
+                Key::Esc => {}
+                _ => {
+                    edit_text(&mut change.directory, key);
+                    return Ok(false);
+                }
+            }
+            self.screen = Screen::Home;
+            self.refresh(api, config).await?;
+            return Ok(false);
+        }
         if let Screen::RenameThread {
             target,
             original,
@@ -2329,7 +2370,24 @@ impl ClientWindow {
             }
         }
         if key.code == Key::F(2) {
-            self.choose_provider(config);
+            if matches!(self.screen, Screen::Home)
+                && self.plug.uses_rows()
+                && self.list_mode == ListMode::Sessions
+                && let Some(s) = self.sessions.current()
+                && s.deletion_pending.is_none()
+            {
+                let previous = s.starting_directory(&s.session_host).cloned();
+                self.screen = Screen::SessionDirectory(session_directory::Change {
+                    session: s.key(),
+                    directory: previous
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    previous,
+                });
+            } else {
+                self.choose_provider(config);
+            }
             return Ok(false);
         }
         // Enter on a local draft is a reader action even when the editor
@@ -2490,6 +2548,7 @@ impl ClientWindow {
             Screen::Workspaces(_)
             | Screen::DashboardForm(_)
             | Screen::CreateSession(_)
+            | Screen::SessionDirectory(_)
             | Screen::RenameThread { .. }
             | Screen::Provider { .. } => {
                 unreachable!("handled before editor keys")

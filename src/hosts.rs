@@ -660,7 +660,7 @@ impl Runtime {
         .await
     }
 
-    async fn forward_session_change(
+    pub(crate) async fn forward_session_change(
         &self,
         owner: &str,
         path: &str,

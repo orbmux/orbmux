@@ -111,6 +111,7 @@ impl ClientWindow {
         let mut keys = vec!["a archive · r restore".to_owned()];
         if self.list_mode == ListMode::Sessions {
             keys.push("d delete session".into());
+            keys.push("F2 edit session directory".into());
         }
         for (lhs, binding) in &page.keys {
             let action = match binding {
@@ -183,6 +184,14 @@ impl ClientWindow {
                     _ => s.clone(),
                 })
             })
+            .chain(
+                (sessions
+                    && self
+                        .sessions
+                        .current()
+                        .is_some_and(|s| s.deletion_pending.is_none()))
+                .then(|| "F2 directory".to_owned()),
+            )
             .collect()
     }
 

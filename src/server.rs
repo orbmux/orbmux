@@ -9,7 +9,7 @@ use crate::{
     model::{Control, State as ThreadState, ThreadSummary},
     provider::{Decision, OperatorReply, RequestReply, commands},
     runtime::{Runtime, storage_error},
-    sessions::{archive, delete},
+    sessions::{archive, delete, directory},
     worktrees::{
         feature::{Binding, CheckoutCommand, saved_checkout},
         git::{self, Checkout},
@@ -325,17 +325,12 @@ async fn park(
     let row = if let Some(row) = existing {
         row
     } else {
-        let shared = host
-            .lock()
-            .store
-            .data
-            .session(&draft.session)
-            .ok()
-            .and_then(|s| s.checkouts.get(host.config.host()).cloned());
+        let session = host.lock().store.data.session(&draft.session).ok().cloned();
         let execution = host.clone();
         blocking(move || {
+            let host = execution.config.host();
             let candidate =
-                Binding::for_draft(&execution.config.workspace, &draft, shared.as_deref())
+                Binding::for_draft(&execution.config.workspace, &draft, host, session.as_ref())
                     .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             execution
                 .lock()
@@ -509,6 +504,7 @@ pub async fn serve(config: Config) -> Result<()> {
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/lookup", get(lookup_session))
         .route(RENAME_SESSION_PATH, post(rename_session))
+        .route(directory::PATH, post(directory::apply))
         .route(archive::PATH, post(archive::apply))
         .route("/sessions/delete", post(delete::endpoint))
         .route(delete::PATH, post(delete::endpoint))

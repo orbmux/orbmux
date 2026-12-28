@@ -43,6 +43,7 @@ mod server;
 mod sessions {
     pub mod archive;
     pub mod delete;
+    pub mod directory;
 }
 mod store;
 mod tmux;

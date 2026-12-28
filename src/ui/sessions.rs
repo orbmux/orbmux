@@ -70,6 +70,9 @@ fn session_rows(
             parts.push(format!("{host} {contact}"));
         }
     }
+    if let Some(path) = session.directories.get(&session.session_host) {
+        parts.push(path.display().to_string());
+    }
     let details = fields(parts, width);
     if let [detail] = details.as_slice()
         && row.width() + 3 + detail.width() <= width

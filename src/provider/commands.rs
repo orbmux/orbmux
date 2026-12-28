@@ -21,7 +21,14 @@ pub const PATH: &str = "/commands";
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
 const DIRECTORY_COMMANDS: &[(&str, &str)] = &[
-    ("cd", "Change this thread’s working directory · /cd <path>"),
+    (
+        "cd",
+        "Change this thread’s directory · first /cd sets a missing session default",
+    ),
+    (
+        "session-dir",
+        "Show or set the directory for new threads · /session-dir [path | --reset]",
+    ),
     ("pwd", "Show the working directory on the execution host"),
     ("cwd", "Show the working directory (alias for /pwd)"),
 ];
@@ -175,13 +182,23 @@ impl Runtime {
             );
             Ok(())
         };
-        let base = {
+        let host = self.config.host();
+        let (base, session) = {
             let threads = self.lock();
-            let state = threads.store.data.thread(key)?;
+            let catalog = &threads.store.data;
+            let state = catalog.thread(key)?;
             validate(state)?;
-            state.context.directory.clone()
+            let session = state.feature_key();
+            if invocation.name == "session-dir" && invocation.arguments.trim().is_empty() {
+                let path = catalog
+                    .session(&session)?
+                    .starting_directory(host)
+                    .unwrap_or(&self.config.workspace);
+                return Ok(format!("Session directory · {}", path.display()));
+            }
+            (state.context.directory.clone(), session)
         };
-        if invocation.name != "cd" {
+        if matches!(invocation.name.as_str(), "pwd" | "cwd") {
             ensure!(
                 invocation.arguments.trim().is_empty(),
                 "/{} takes no arguments",
@@ -189,23 +206,34 @@ impl Runtime {
             );
             return Ok(base.display().to_string());
         }
-        let path = directory_argument(&invocation.arguments)?.to_owned();
-        let start = base.clone();
-        let directory =
-            tokio::task::spawn_blocking(move || ThreadDirectory::resolve(&start, &path))
-                .await?
-                .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        let notice = format!("Working directory · {}", directory.path.display());
+        let reset = invocation.name == "session-dir" && invocation.arguments.trim() == "--reset";
+        let directory = if reset {
+            None
+        } else {
+            let path = directory_argument(&invocation.arguments)?;
+            Some(ThreadDirectory::resolve_async(&base, path).await?)
+        };
         self.lock().store.edit(|catalog| {
             let state = catalog.thread(key)?;
             validate(state)?;
             ensure!(
                 state.context.directory == base,
-                "thread directory changed, retry /cd"
+                "thread directory changed, retry /{}",
+                invocation.name
             );
-            catalog.change_directory(key, directory)
-        })?;
-        Ok(notice)
+            if invocation.name == "session-dir" {
+                let updated = catalog.set_session_directory(&session, host, directory)?;
+                let path = updated
+                    .starting_directory(host)
+                    .unwrap_or(&self.config.workspace);
+                Ok(format!("Session directory · {}", path.display()))
+            } else {
+                let directory = directory.context("enter /cd followed by a directory")?;
+                let notice = format!("Working directory · {}", directory.path.display());
+                catalog.change_directory(key, directory)?;
+                Ok(notice)
+            }
+        })
     }
 
     async fn command_context(&self, key: &str) -> Result<CommandContext> {
