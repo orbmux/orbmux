@@ -150,7 +150,17 @@ def run_turn(request):
         rejected = turn_response(THREAD, turn)
         assert rejected["id"] == "unknown" and rejected["error"]["code"] == -32601
         complete()
-    elif prompt == "Async question":
+    elif prompt == "Pick answers":
+        ask("item/tool/requestUserInput", "target", questions=[
+            {"id": "branch", "question": "Which branch?", "options": [
+                {"label": "main", "description": "Default branch"},
+                {"label": "release  candidate", "description": "Latest build"}]},
+            {"id": "suite", "question": "Which suite?", "options": None}])
+        assert turn_response(THREAD, turn) == {"id": "target", "result": {"answers": {
+            "branch": {"answers": ["release  candidate"]}, "suite": {"answers": ["jk tests"]}}}}
+        delta("Got both answers.")
+        complete()
+    elif prompt == "Async question" or prompt == "Pick async":
         delta("\n" + "\n".join(f"Before question {i:02}" for i in range(60)))
         wait_step("ask", timeout=30)
         question = {"type": "agentMessage", "id": "call_suite", "phase": "final_answer",
@@ -163,7 +173,8 @@ def run_turn(request):
         steer = turn_response(THREAD, turn)
         assert steer["method"] == "turn/steer"
         assert steer["params"]["threadId"] == THREAD and steer["params"]["expectedTurnId"] == turn
-        assert [i["text"] for i in steer["params"]["input"]] == ["Run both"]
+        expected = "Integration" if prompt == "Pick async" else "Run both"
+        assert [i["text"] for i in steer["params"]["input"]] == [expected]
         result(steer, {"turnId": turn})
         notify("item/completed", **scope, item={"type": "agentMessage", "id": "done",
                "text": "Both suites passed.", "questions": None})

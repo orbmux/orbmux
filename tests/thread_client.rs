@@ -1713,6 +1713,57 @@ fn escape_follows_the_stream_before_it_can_interrupt_or_leave_the_thread() {
 }
 
 #[test]
+fn async_choices_allow_keyboard_selection_or_a_custom_answer() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    fs::write(orb.dir.join("work/step-ask"), "").unwrap();
+    orb.run(&["say", "Pick async"]);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "› Unit");
+    tm.shows(&pane, "j/k");
+    tm.keys(&pane, &["j"]);
+    tm.shows(&pane, "› Integration");
+    tm.keys(&pane, &["NPage"; 5]);
+    tm.shows(&pane, "More work 59");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "› Integration");
+    tm.keys(&pane, &["Up"]);
+    tm.shows(&pane, "› Unit");
+    tm.keys(&pane, &["Down"]);
+    tm.shows(&pane, "› Integration");
+    tm.keys(&pane, &["j", "Enter"]);
+    tm.type_text(&pane, "jk custom");
+    tm.shows(&pane, "› jk custom");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "j/k choose");
+    tm.keys(&pane, &["k"]);
+    tm.shows(&pane, "› Integration");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Both suites passed.");
+    tm.shows(&pane, "│ Integration");
+}
+
+#[test]
+fn codex_group_accepts_exact_option_labels_and_typed_answers_in_one_reply() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    orb.run(&["say", "Pick answers"]);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "› main");
+    tm.shows(&pane, "Latest build");
+    tm.keys(&pane, &["j"]);
+    tm.shows(&pane, "› release  candidate");
+    // Let the reader refresh while a non-default answer is selected.
+    sleep(Duration::from_millis(650));
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Which suite?");
+    tm.type_text(&pane, "jk tests");
+    tm.shows(&pane, "› jk tests");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Got both answers.");
+}
+
+#[test]
 fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);

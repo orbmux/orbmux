@@ -528,6 +528,101 @@ fn a_short_reader_keeps_the_question_and_answer_key_above_other_details() {
 }
 
 #[test]
+fn answer_selection_stays_visible_in_short_panes_and_uses_the_configured_reply_key() {
+    let mut summary = callback(Status::WaitingForYou);
+    let request = PendingRequest {
+        kind: RequestKind::Question,
+        turn_id: "turn3".into(),
+        id: RequestId::Text("suite".into()),
+        text: "One more thing.\nWhich suite?\n- Unit\n- Integration".into(),
+        approval_choices: Default::default(),
+    };
+    summary.pending_request = Some(request.clone());
+    let question = questions::Question {
+        id: None,
+        title: "Which suite?".into(),
+        options: ["Unit", "Integration"]
+            .into_iter()
+            .map(|label| questions::Choice {
+                label: label.into(),
+                description: String::new(),
+            })
+            .collect(),
+    };
+    let mut view = ThreadView::default();
+    view.reply_key = Some('e');
+    view.answers
+        .push(answers::Answers::new(request.clone(), vec![question]).unwrap());
+    let mut entries = vec![Entry::Request(request)];
+    entries.extend(filler(20));
+    let render = |view: &ThreadView, h| view.render(&summary, &entries, 38, h, color_theme(), &[]);
+    let full = plain(&render(&view, 20).lines.join("\n"));
+    assert!(
+        full.contains("One more thing.") && full.contains("e answer"),
+        "{full}"
+    );
+    assert_eq!(full.matches("Which suite?").count(), 1);
+    let short = view.render(
+        &summary,
+        &entries,
+        40,
+        10,
+        color_theme(),
+        &[
+            "Esc interrupt".into(),
+            "/ commands".into(),
+            "Backspace dashboard".into(),
+        ],
+    );
+    let short = plain(&short.lines.join("\n"));
+    for label in [
+        "Which suite?",
+        "› Unit",
+        "- Integration",
+        "Write your own…",
+        "j/k choose",
+    ] {
+        assert!(short.contains(label), "{short}");
+    }
+    for label in ["Unit", "Integration", "Write your own…"] {
+        let frame = render(&view, 8);
+        assert!(matches!(frame.anchor, Anchor::Request(_)));
+        let text = plain(&frame.lines.join("\n"));
+        assert!(text.contains(&format!("› {label}")), "{text}");
+        assert!(text.lines().all(|l| l.width() <= 38));
+        view.answers[0].move_by(1);
+    }
+    let frame = render(&view, 8);
+    view.scroll_by(&frame, isize::MAX);
+    assert!(matches!(render(&view, 8).anchor, Anchor::Offscreen));
+}
+
+#[test]
+fn async_groups_send_a_single_readable_answer_and_can_retry_the_final_step() {
+    let request = PendingRequest {
+        kind: RequestKind::Question,
+        turn_id: "turn3".into(),
+        id: RequestId::Text("group".into()),
+        text: "Which branch?\nWhich suite?".into(),
+        approval_choices: Default::default(),
+    };
+    let questions = ["Which branch?", "Which suite?"]
+        .into_iter()
+        .map(|title| questions::Question {
+            id: None,
+            title: title.into(),
+            options: vec![],
+        })
+        .collect();
+    let mut answers = answers::Answers::new(request, questions).unwrap();
+    assert!(answers.answer("main".into()).unwrap().is_none());
+    for text in ["unit", "both"] {
+        let reply = answers.answer(text.into()).unwrap().unwrap();
+        assert_eq!(reply, format!("Which branch? main\nWhich suite? {text}"));
+    }
+}
+
+#[test]
 fn edits_an_inline_answer_without_losing_the_transcript_or_request_id() {
     let mut summary = callback(Status::WaitingForYou);
     summary.pending_request = Some(PendingRequest {
