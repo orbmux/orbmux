@@ -652,6 +652,13 @@ impl ClientWindow {
                     let allowed: HashSet<_> =
                         self.plug.visible.iter().map(Summary::address).collect();
                     rows.retain(|row| allowed.contains(&row.address));
+                    // Query edits clear the old rows. A live refresh must never
+                    // silently transfer Enter to a neighbor at the same index.
+                    if let Some(previous) = panel.rows.get(panel.selected)
+                        && !rows.iter().any(|row| &row.address == previous)
+                    {
+                        panel.awaiting_selection = true;
+                    }
                     let addresses = rows.iter().map(|row| row.address.clone()).collect();
                     picker.rows = rows;
                     panel.update(addresses);
@@ -683,7 +690,7 @@ impl ClientWindow {
                 self.plug.revision += 1;
             }
             Key::Up | Key::Down | Key::Char('j' | 'k') if panel.awaiting_selection => {
-                panel.awaiting_selection = false;
+                panel.awaiting_selection = panel.rows.is_empty();
                 panel.selected = 0;
             }
             Key::Up | Key::Char('k') => panel.selected = panel.selected.saturating_sub(1),

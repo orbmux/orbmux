@@ -2182,6 +2182,8 @@ end)
 
 Type or paste to edit, use Left, Right, Home, End, Backspace or Delete, and clear with Ctrl-U. All printable characters, including `j`, `k`, `q` and `:`, enter the query. Use ↑/↓ or Ctrl-P/Ctrl-N to select, Enter to open and Esc or Ctrl-C to cancel. From reader navigation mode, Backspace returns to the picker with its query intact.
 
+Live refreshes follow the selected thread by host and thread ID. If it disappears, the highlight and preview clear. Select a row or edit the query before pressing Enter again.
+
 For literal substring search, see [`:Find`](../examples/finder.orbmux/plugin/finder.lua). The restricted Lua library omits `string.find` even with the plain flag. The example uses `string.sub` and folds ASCII case. Press Backspace from a match, then Esc from the picker to return to the original draft.
 
 ## Manage versions and recover

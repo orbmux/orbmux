@@ -1590,6 +1590,40 @@ fn panel_reader_returns_to_invoking_draft() {
 }
 
 #[test]
+fn picker_requires_a_new_selection_after_the_selected_thread_disappears() {
+    let mut orb = Orb::new();
+    orb.start();
+    let other = orb.run(&[
+        "park",
+        "second thread body",
+        "--name",
+        "Other",
+        "--session",
+        "devbox/default",
+    ]);
+    let key = format!("devbox/{}", other["thread_id"].as_str().unwrap());
+    personal(&orb, FINDER);
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.command(&pane, "Find");
+    tm.shows(&pane, "1 / 2");
+    if !tm.capture(&pane).contains("› Other") {
+        tm.keys(&pane, &["Down"]);
+    }
+    tm.shows(&pane, "› Other");
+    orb.run(&["--thread", &key, "archive-thread"]);
+    tm.shows(&pane, "– / 1");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Thread no longer visible");
+    assert!(!tm.capture(&pane).contains("devbox/default"));
+    tm.keys(&pane, &["C-n"]);
+    tm.shows(&pane, "devbox/default");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Write a prompt");
+}
+
+#[test]
 fn thread_picker_keeps_typeahead_and_restores_the_invoking_reader() {
     let mut orb = Orb::new();
     orb.start();

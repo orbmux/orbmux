@@ -118,7 +118,10 @@ pub(super) fn frame(
             theme.active_label.bold(),
         ));
     }
-    if h - footer.len() >= 4 {
+    let selected = (!panel.awaiting_selection).then_some(panel.selected);
+    if h - footer.len() >= 4 && selected.is_none() {
+        footer.push(layout::muted(&clip("↑/↓ select a row   Esc cancel", width)));
+    } else if h - footer.len() >= 4 {
         let hints = [
             "↑/↓ or Ctrl-N/P move   Enter open   Esc cancel",
             "↑/↓ move   Enter open   Esc cancel",
@@ -145,6 +148,8 @@ pub(super) fn frame(
             "…".into()
         } else if picker.rows.is_empty() {
             "0".into()
+        } else if panel.awaiting_selection {
+            format!("– / {}", picker.rows.len())
         } else {
             format!("{} / {}", panel.selected + 1, picker.rows.len())
         };
@@ -168,9 +173,8 @@ pub(super) fn frame(
     } else {
         (room / 2).saturating_sub(1)
     };
-    let details = picker
-        .rows
-        .get(panel.selected)
+    let details = selected
+        .and_then(|index| picker.rows.get(index))
         .map(|row| preview(row, right, preview_room))
         .unwrap_or_default();
     let stacked = !split && !details.is_empty();
@@ -179,12 +183,12 @@ pub(super) fn frame(
     } else {
         room
     };
-    let skip = panel
-        .selected
+    let skip = selected
+        .unwrap_or(0)
         .saturating_sub(results / 2)
         .min(picker.rows.len().saturating_sub(results));
     for (i, row) in picker.rows.iter().enumerate().skip(skip).take(results) {
-        lines.push(choice(row, panel.selected == i, left, theme));
+        lines.push(choice(row, selected == Some(i), left, theme));
     }
     if picker.rows.is_empty() && results > 0 {
         let message = if panel.pending {
