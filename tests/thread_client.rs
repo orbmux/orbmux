@@ -816,7 +816,6 @@ fn slash_menu_sets_codex_effort_without_starting_a_turn() {
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "/effort high · current");
     tm.keys(&pane, &["Up", "Enter"]);
-    tm.shows(&pane, "Next Codex turn · effort medium");
     tm.shows(&pane, "medium effort");
     let state = orb.run(&["status"]);
     assert_eq!(state["turns"], json!([]));
@@ -837,9 +836,19 @@ fn slash_menu_sets_codex_effort_without_starting_a_turn() {
     let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
     tm.shows(&pane, "Turn finished");
     tm.shows(&pane, "model-A | medium effort");
+    let before = tm.capture(&pane);
+    let (row, readings) = before
+        .lines()
+        .enumerate()
+        .find(|(_, line)| line.contains("model-A | medium effort"))
+        .unwrap();
     tm.type_text(&pane, "/effort high");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "model-A | high effort");
+    assert_eq!(
+        tm.capture(&pane).lines().nth(row).unwrap(),
+        readings.replace("medium effort", "high effort")
+    );
     assert_eq!(orb.run(&["status"])["summary"]["effort"], "medium");
     tm.type_text(&pane, "/model model-B");
     tm.keys(&pane, &["Enter"]);
@@ -850,7 +859,6 @@ fn slash_menu_sets_codex_effort_without_starting_a_turn() {
     tm.keys(&pane, &["C-u"]);
     tm.type_text(&pane, "/effort low");
     tm.keys(&pane, &["Enter"]);
-    tm.shows(&pane, "Next Codex turn · effort low");
     tm.shows(&pane, "model-B | low effort");
     orb.run(&["say", "Report effort"]);
     tm.shows(&pane, "Running with low effort");
