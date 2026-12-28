@@ -4,7 +4,7 @@ mod codex;
 mod models;
 use super::{codex::Connection, pi};
 use crate::{
-    model::{Provider, State, UserCommand},
+    model::{Provider, Readings, State, UserCommand},
     runtime::Runtime,
     worktrees::feature::{ThreadDirectory, saved_checkout},
 };
@@ -160,6 +160,14 @@ impl CommandContext {
             effort,
             plan_mode: state.codex_plan_mode,
             service_tier: state.codex_service_tier.clone(),
+        }
+    }
+
+    /// Show the next turn's settings alongside the last reported context usage.
+    pub(crate) fn apply_codex_settings(&self, readings: &mut Readings) {
+        if self.provider == Provider::Codex {
+            readings.model.clone_from(&self.model);
+            readings.effort.clone_from(&self.effort);
         }
     }
 }

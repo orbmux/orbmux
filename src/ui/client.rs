@@ -242,6 +242,8 @@ impl Conversation {
             entries: Vec::new(),
             version: reader_revision.unwrap_or_else(Uuid::new_v4),
         };
+        data.command_context
+            .apply_codex_settings(&mut data.summary.readings);
         (data.entries, data.handles) = live::reader(state);
         data.set_location(checkout, checkout_error);
         Ok(ReaderUpdate::Full(Box::new(data), command_menu))
