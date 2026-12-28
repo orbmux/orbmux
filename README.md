@@ -189,6 +189,10 @@ When Codex asks a question, the dashboard shows **Waiting for you** and a previe
 
 Press `Enter` or `i` to start typing, then `Enter` to send. Your draft stays with the selected question even if another arrives. Suggested answers are shown as text. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
 
+**Type `@` to find a file** in a local prompt, reply or answer. Start a word with `@` and type a few letters in order. For example, `@smrs` can match `src/main.rs`. Use ↑/↓ to choose, then press `Tab` or `Enter` to insert `@src/main.rs` and keep writing. Paths with spaces appear as `@"design notes.md"`. Press `Esc` to keep what you typed and close the picker.
+
+Search starts in the thread’s working directory or the directory shown for a new prompt. It skips hidden files, symlinks and ignored paths. Only the path goes into your draft. Search stays local and shows up to 100 matches, with a partial results notice if the index reaches 100,000 files or 16 MiB of paths.
+
 **Press `Ctrl+G` to edit a prompt, reply or answer in `$EDITOR`.** It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux, then press `Enter` to send or `F5` to park it.
 
 Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
