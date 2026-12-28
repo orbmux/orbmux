@@ -181,6 +181,38 @@ fn typing_stays_responsive_while_the_periodic_reader_refresh_is_stalled() {
 }
 
 #[test]
+fn new_thread_commands_configure_the_first_prompt_before_parking() {
+    let orb = scripted_orb();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["n"]);
+    tm.type_text(&pane, "/commands");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Set reasoning effort");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "F5 draft");
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
+    tm.type_text(&pane, "/effort");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "/effort high · current");
+    tm.keys(&pane, &["Up", "Enter"]);
+    tm.shows(&pane, "medium effort");
+    tm.type_text(&pane, "Report effort");
+    tm.keys(&pane, &["F5"]);
+    tm.shows(&pane, "Enter send draft");
+    let key = thread_key(&orb, "New thread");
+    let state = orb.run(&["--thread", &key, "status"]);
+    assert_eq!(state["draft"], "Report effort");
+    assert_eq!(state["codex_effort"], "medium");
+    assert_eq!(state["turns"], json!([]));
+    assert!(orb.run(&["session", "devbox/default"])["directories"]["devbox"].is_null());
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 2);
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Running with medium effort");
+}
+
+#[test]
 fn a_direct_reader_can_jump_to_nine_and_reach_the_next_thread_with_arrows() {
     let mut orb = Orb::new();
     orb.start();
@@ -1191,10 +1223,8 @@ fn slash_menu_runs_a_pi_extension_in_its_session_and_answers_its_dialog() {
     tm.shows(&pane, "Pi reply to Saved prompt");
 }
 
-#[test]
-fn choose_pi_before_sending_a_draft_and_resume_it_after_restart() {
+fn start_with_pi(orb: &mut Orb) {
     use std::{env, os::unix::fs::PermissionsExt};
-    let mut orb = codex_fixture();
     let program = orb.dir.join("pi");
     fs::copy(
         concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pi_json.py"),
@@ -1206,12 +1236,166 @@ fn choose_pi_before_sending_a_draft_and_resume_it_after_restart() {
         std::iter::once(orb.dir.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let start = |orb: &mut Orb| {
-        let mut command = orb.command();
-        command.env("PATH", &path);
-        orb.start_command(command);
-    };
-    start(&mut orb);
+    let mut command = orb.command();
+    command.env("PATH", &path);
+    orb.start_command(command);
+}
+
+#[test]
+fn new_thread_commands_use_the_chosen_hosts_catalog_and_checkout() {
+    let mut parent = hosts::orb("laptop", &[]);
+    let mut child = hosts::orb("devbox", &["laptop"]);
+    hosts::link(&parent, &child);
+    let mut cfg = hosts::config(&child);
+    cfg["provider"] = json!("pi");
+    cfg["worker"] = json!([
+        "python3",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pi_json.py")
+    ]);
+    hosts::save(&child, cfg);
+    child.start();
+    parent.start();
+    let tm = Tmux::for_orb(&parent);
+    let pane = tm.dashboard(&parent, &["--clean"]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["n"]);
+    tm.type_text(&pane, "/commands");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Run this thread on");
+    tm.keys(&pane, &["Down", "Enter"]);
+    tm.shows(&pane, "Check the workspace");
+    tm.shows(&pane, "Provider · Pi");
+    assert!(
+        !tm.capture(&pane)
+            .contains(parent.dir.join("work").to_str().unwrap())
+    );
+    assert_eq!(parent.run(&["list"]).as_array().unwrap().len(), 2);
+    assert!(!parent.dir.join("work/processes").exists());
+    fs::write(child.dir.join("work/pi-extra-command"), "").unwrap();
+    tm.type_text(&pane, "extra");
+    tm.shows(&pane, "No matching commands");
+    tm.keys(&pane, &["C-r"]);
+    tm.shows(&pane, "New workspace extension");
+    tm.keys(&pane, &["C-u"]);
+    tm.type_text(&pane, "/skill:report");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Skill output");
+    let key = thread_key(&child, "New thread");
+    let state = wait_status(&child, &key, "turn_finished");
+    assert_eq!(state["provider_adapter"], "pi");
+    assert_eq!(state["context"]["directory"], json!(child.dir.join("work")));
+}
+
+#[test]
+fn new_thread_commands_follow_the_selected_provider_and_model() {
+    let mut orb = codex_fixture();
+    start_with_pi(&mut orb);
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["n"]);
+    tm.type_text(&pane, "/commands");
+    tm.shows(&pane, "Set reasoning effort");
+    tm.keys(&pane, &["F2", "Down", "Enter"]);
+    tm.shows(&pane, "Check the workspace");
+    assert!(!tm.capture(&pane).contains("Set reasoning effort"));
+    tm.keys(&pane, &["F2", "Tab"]);
+    tm.type_text(&pane, "local/second");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Provider · Pi · local/second");
+    tm.shows(&pane, "Check the workspace");
+    assert_eq!(
+        fs::read_to_string(orb.dir.join("work/pi-lookups")).unwrap(),
+        "default\nlocal/second\n"
+    );
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
+    tm.keys(&pane, &["Enter"]);
+    tm.type_text(&pane, "skill:report");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Skill output");
+    let state = wait_status(&orb, &thread_key(&orb, "New thread"), "turn_finished");
+    assert_eq!(state["provider_settings"]["model"], "local/second");
+    assert_eq!(state["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(state["turns"][0]["input"]["text"], "/skill:report");
+    assert!(state["draft"].is_null());
+}
+
+#[test]
+fn new_thread_commands_can_switch_harness_after_a_setting_before_the_first_turn() {
+    let mut orb = codex_fixture();
+    start_with_pi(&mut orb);
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["n"]);
+    tm.type_text(&pane, "/effort medium");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "medium effort");
+    let key = thread_key(&orb, "New thread");
+    tm.type_text(&pane, "/model ");
+    tm.shows(&pane, "/model model-B");
+    tm.keys(&pane, &["F2", "Down", "Enter"]);
+    tm.shows(&pane, "Check the workspace");
+    assert!(!tm.capture(&pane).contains("/model model-B"));
+    tm.keys(&pane, &["Escape"]);
+    tm.type_text(&pane, "/skill:report");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Skill output");
+    let state = wait_status(&orb, &key, "turn_finished");
+    assert_eq!(state["provider_adapter"], "pi");
+    assert_eq!(state["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn new_thread_commands_keep_arguments_when_switching_providers() {
+    let mut orb = codex_fixture();
+    start_with_pi(&mut orb);
+    fs::write(orb.dir.join("work/report.md"), "private").unwrap();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["n"]);
+    tm.type_text(&pane, "/plan @report");
+    tm.shows(&pane, "› /plan @report");
+    tm.shows(&pane, "Ctrl+R refresh");
+    assert!(!tm.capture(&pane).contains("report.md"));
+    tm.keys(&pane, &["F2", "Down", "Enter"]);
+    tm.shows(&pane, "No matching commands");
+    tm.shows(&pane, "› /plan @report");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "F5 draft");
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn new_thread_commands_drop_a_pending_lookup_and_filter_on_provider_change() {
+    let mut orb = codex_fixture();
+    start_with_pi(&mut orb);
+    let hold = orb.dir.join("work/hold-model-list");
+    fs::write(&hold, "").unwrap();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["n"]);
+    tm.type_text(&pane, "/effort");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Loading effort levels");
+    tm.keys(&pane, &["F2", "Down", "Enter"]);
+    tm.shows(&pane, "Check the workspace");
+    fs::remove_file(hold).unwrap();
+    tm.type_text(&pane, "skill:");
+    tm.shows(&pane, "/skill:report");
+    tm.keys(&pane, &["F2", "Up", "Enter"]);
+    tm.shows(&pane, "Set reasoning effort");
+    assert!(!tm.capture(&pane).contains("Check the workspace"));
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn choose_pi_before_sending_a_draft_and_resume_it_after_restart() {
+    let mut orb = codex_fixture();
+    start_with_pi(&mut orb);
     let tm = Tmux::for_orb(&orb);
     let pane = tm.dashboard(&orb, &[]);
     tm.shows(&pane, "n new thread");
@@ -1243,7 +1427,7 @@ fn choose_pi_before_sending_a_draft_and_resume_it_after_restart() {
     assert!(!calls.exists() && !orb.dir.join("work/processes").exists());
     tm.close(&pane);
     orb.stop();
-    start(&mut orb);
+    start_with_pi(&mut orb);
     let pane = tm.dashboard(&orb, &["--thread", &key]);
     tm.shows(&pane, "Pi · local/second");
     tm.keys(&pane, &["Enter"]);
