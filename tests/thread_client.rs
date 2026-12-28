@@ -30,6 +30,19 @@ impl Tmux {
             "editor",
             "/bin/sh",
         ]);
+        // Exercise the bundled UI without loading personal plugins or drafts.
+        for (name, dir) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_STATE_HOME", "state"),
+        ] {
+            tm.run(&[
+                "set-environment",
+                "-g",
+                name,
+                orb.dir.join(dir).to_str().unwrap(),
+            ]);
+        }
         tm
     }
 
