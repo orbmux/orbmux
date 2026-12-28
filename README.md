@@ -195,6 +195,8 @@ Your draft stays with the selected question even if another arrives. Codex can k
 
 **Type `@` to find a file** in a local prompt, reply or answer. Start a word with `@` and type a few letters in order. For example, `@smrs` can match `src/main.rs`. Use ↑/↓ to choose, then press `Tab` or `Enter` to insert `@src/main.rs` and keep writing. Paths with spaces appear as `@"design notes.md"`. Press `Esc` to keep what you typed and close the picker.
 
+After a space, move the cursor back into the `@` reference to search again. The letters before the cursor filter the list. Choosing a match replaces the whole reference.
+
 Search starts in the thread’s working directory or the directory shown for a new prompt. It skips hidden files, symlinks and ignored paths. Only the path goes into your draft. Search stays local and shows up to 100 matches, with a partial results notice if the index reaches 100,000 files or 16 MiB of paths.
 
 **Press `Ctrl+G` to edit a prompt, reply or answer in `$EDITOR`.** It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux, then press `Enter` to send or `F5` to park it.
