@@ -381,9 +381,10 @@ impl Reader {
                     } else {
                         output?
                     };
+                    // The footer already confirms Codex effort. A notice would move it up a row.
                     if output.contains('\n') {
                         self.command_output = Some(commands::Output::new(&command.name, output));
-                    } else {
+                    } else if command.provider != Provider::Codex || command.name != "effort" {
                         *notice = output;
                     }
                     self.detach_draft();
