@@ -1727,11 +1727,11 @@ fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     fs::write(orb.dir.join("work/step-ask"), "").unwrap();
     tm.shows(&pane, "Which suite?");
     tm.shows(&pane, "- Integration");
-    tm.shows(&pane, "i or Enter to answer");
-    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "j/k choose");
+    tm.keys(&pane, &["i"]);
     tm.shows(&pane, "Enter send");
     tm.keys(&pane, &["Escape"]);
-    tm.shows(&pane, "i or Enter to answer");
+    tm.shows(&pane, "j/k choose");
     tm.shows(&pane, "Esc to bottom");
     tm.keys(&pane, &["Escape"]);
     tm.shows(&pane, "More work 59");

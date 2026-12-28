@@ -1,9 +1,13 @@
 use orbmux_core as model;
 
+#[path = "../src/ui/answers.rs"]
+mod answers;
 #[path = "../src/ui/dashboard.rs"]
 mod dashboard;
 #[path = "../src/ui/layout.rs"]
 mod layout;
+#[path = "../src/questions.rs"]
+mod questions;
 #[path = "../src/ui/thread.rs"]
 mod thread;
 

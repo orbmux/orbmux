@@ -11,6 +11,7 @@ mod refresh;
 mod tabs;
 mod windows;
 use super::{
+    answers::Answers,
     autopilot::{Details as PilotDetails, Panel as PilotPanel},
     commands::{self, Picker as CommandPicker},
     dashboard::{self, Panel},
@@ -29,11 +30,12 @@ use crate::{
     hosts::{HostInfo, HostPanel, Placement},
     model::{
         Control, Provider, ProviderSettings, State, ThreadSummary, check_text,
-        lifecycle::{PendingRequest, RequestKind, Status},
+        lifecycle::{PendingRequest, RequestId, RequestKind, Status},
         now,
     },
     plugins::runtime::Navigation,
     provider::{Decision, RequestReply, commands as agent_commands},
+    questions::Question,
     sessions::directory as session_directory,
     tmux::handoff::{Origin, Settings},
     workspaces::{Browser as WorkspaceBrowser, Choice, Projects},
@@ -111,6 +113,7 @@ struct Conversation {
     handles: Vec<live::Handle>,
     version: Uuid,
     questions: Vec<PendingRequest>,
+    pending_answers: Vec<Answers>,
     saved_draft: bool,
     can_configure: bool,
     provider_settings: ProviderSettings,
@@ -126,6 +129,18 @@ enum ReaderUpdate {
 }
 
 impl Conversation {
+    fn sync_answers(&mut self, view: &mut ThreadView) {
+        // A blocking request or Tab can temporarily hide an async question.
+        // Keep progress per request until the execution orb closes it.
+        view.answers
+            .retain(|a| self.pending_answers.iter().any(|b| b.request == a.request));
+        for incoming in self.pending_answers.drain(..) {
+            if !view.answers.iter().any(|a| a.request == incoming.request) {
+                view.answers.push(incoming);
+            }
+        }
+    }
+
     fn focus_question(&mut self, preferred: Option<&PendingRequest>) {
         if let Some(question) = preferred
             .filter(|r| self.questions.contains(r))
@@ -189,6 +204,8 @@ impl Conversation {
         struct Snapshot {
             reader_revision: Option<Uuid>,
             summary: ThreadSummary,
+            #[serde(default)]
+            pending_questions: Vec<(RequestId, Vec<Question>)>,
             default_provider: Option<Provider>,
             command_menu: Option<agent_commands::Menu>,
             checkout: Option<Checkout>,
@@ -208,6 +225,7 @@ impl Conversation {
         let Snapshot {
             reader_revision,
             summary,
+            pending_questions,
             default_provider,
             command_menu,
             checkout,
@@ -228,6 +246,16 @@ impl Conversation {
             ),
             autopilot: PilotDetails::from_thread(&state, &summary),
             summary,
+            pending_answers: pending_questions
+                .into_iter()
+                .filter_map(|(id, questions)| {
+                    let turn = state.turns.last()?;
+                    let request = turn
+                        .requests()
+                        .find(|r| r.id == id && r.kind == RequestKind::Question)?;
+                    Answers::new(request.clone(), questions)
+                })
+                .collect(),
             questions: crate::catalog::optional_questions(&state)
                 .cloned()
                 .collect(),
@@ -441,6 +469,7 @@ impl Reader {
                     .remap(|i| indices.get(&self.data.handles.get(i)?.id).copied());
                 self.shown = None;
                 self.data = *next;
+                self.data.sync_answers(&mut self.view);
                 self.view.first_prompt &= self.data.needs_first_prompt();
                 (changed, menu)
             }
@@ -626,6 +655,52 @@ impl Reader {
         true
     }
 
+    async fn answer_key(&mut self, api: &Api<'_>, key: KeyEvent) -> Result<bool> {
+        if self.view.draft.is_some()
+            || !matches!(self.pilot_panel, PilotPanel::Closed)
+            || !key.modifiers.is_empty()
+            || !matches!(
+                key.code,
+                Key::Char('j' | 'k') | Key::Up | Key::Down | Key::Enter
+            )
+        {
+            return Ok(false);
+        }
+        let Some(Anchor::Request(request)) = self.shown.as_ref().map(|f| &f.anchor) else {
+            return Ok(false);
+        };
+        let Some(answers) = self.view.answers.iter_mut().find(|a| a.request == *request) else {
+            return Ok(false);
+        };
+        ensure!(
+            self.data.summary.pending_request.as_ref() == Some(request),
+            "Request changed · review the current request"
+        );
+        self.selection = Some(decisions::Selection::Request(request.clone()));
+        match key.code {
+            Key::Char('j') | Key::Down => answers.move_by(1),
+            Key::Char('k') | Key::Up => answers.move_by(-1),
+            Key::Enter => {
+                if let Some(label) = answers.choice() {
+                    ensure!(!self.data.summary.archived, "Thread archived");
+                    if let Some(text) = answers.answer(label.to_owned())? {
+                        self.respond(api, request, Decision::Answer { text })
+                            .await?;
+                        self.selection = None;
+                        self.refresh(api, false).await?;
+                    } else if answers.current().options.is_empty() {
+                        self.begin_reply();
+                    }
+                } else {
+                    self.begin_reply();
+                }
+            }
+            _ => unreachable!(),
+        }
+        self.view.focus_attention();
+        Ok(true)
+    }
+
     async fn autopilot_key(&mut self, api: &Api<'_>, key: KeyEvent, height: usize) -> Result<bool> {
         if self.view.draft.is_some() {
             return Ok(false);
@@ -733,6 +808,24 @@ impl Reader {
         let result = if self.view.first_prompt {
             self.command(api, Control::FirstPrompt { text, send }).await
         } else if let Some(request) = &self.answer_to {
+            let text = if let Some(answers) =
+                self.view.answers.iter_mut().find(|a| a.request == *request)
+            {
+                let Some(reply) = answers.answer(text)? else {
+                    let write = answers.current().options.is_empty();
+                    submission.finish(Ok(()))?;
+                    self.selection = Some(decisions::Selection::Request(request.clone()));
+                    self.detach_draft();
+                    self.view.focus_attention();
+                    if write {
+                        self.begin_reply();
+                    }
+                    return Ok(());
+                };
+                reply
+            } else {
+                text
+            };
             self.respond(api, request, Decision::Answer { text }).await
         } else {
             self.command(api, Control::FollowUp { text }).await
@@ -1341,6 +1434,7 @@ impl ClientWindow {
         if valid {
             data.focus_question(answer_to.as_ref());
         }
+        data.sync_answers(&mut view);
         if data.summary.pending_request.is_some() {
             view.request_arrived();
         }
@@ -1845,6 +1939,9 @@ impl ClientWindow {
             }
             if !r.native {
                 keys.push("Backspace dashboard".into());
+            }
+            if r.view.answers_for(&r.data.summary).is_some() {
+                keys.push("j/k or ↑/↓ choose an answer · Enter confirm".into());
             }
             if r.data.questions.len() > 1 {
                 keys.push("Tab next question".into());
@@ -2415,7 +2512,10 @@ impl ClientWindow {
                     return Ok(false);
                 }
             }
-            if (reply_key && reader.begin_reply()) || reader.autopilot_key(api, key, h).await? {
+            if (reply_key && reader.begin_reply())
+                || reader.autopilot_key(api, key, h).await?
+                || reader.answer_key(api, key).await?
+            {
                 return Ok(false);
             }
         }
