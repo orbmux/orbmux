@@ -27,9 +27,9 @@ struct Dashboards<'a> {
 
 impl<'a> Dashboards<'a> {
     fn open(terminal: &'a Tmux, build: &Orb, dev: &Orb) -> Self {
-        let session = terminal.dashboard(build, &[]);
+        let session = terminal.all_threads(build, &[]);
         let host_panel = |orb| {
-            let pane = terminal.dashboard(orb, &[]);
+            let pane = terminal.all_threads(orb, &[]);
             terminal.shows(&pane, "Tab host");
             terminal.keys(&pane, &["Tab"]);
             terminal.shows(&pane, "Host devbox");
@@ -140,8 +140,8 @@ fn buildbox_editor_follows_one_devbox_thread_from_draft_to_acceptance() {
     let client = rig.attach("plain");
     rig.install_thread_tabs();
     client.keys(&["C-b", "a"]);
-    client.shows("Enter open");
-    client.keys(&["s", "n"]);
+    client.shows("Active sessions");
+    client.keys(&["n"]);
     client.shows("Session name");
     client.text(FEATURE);
     client.keys(&["Enter"]);

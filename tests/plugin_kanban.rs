@@ -115,7 +115,7 @@ fn change_horizontal_movement_and_recover_a_bad_edit_with_lua_alone() {
     for name in ["Note A", "Note B"] {
         park(&orb, name);
     }
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "120"]);
     tm.command(&pane, "Kanban");
@@ -161,7 +161,7 @@ fn change_horizontal_movement_and_recover_a_bad_edit_with_lua_alone() {
 #[test]
 fn clean_help_embeds_the_actual_board() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "help kanban");
     tm.shows(&pane, "plugin/kanban.lua");
@@ -178,7 +178,7 @@ fn matching_local_and_remote_ids_stay_distinct_when_the_waiting_host_goes_offlin
     laptop.start();
     dev.run(&["say", "Permission scope"]);
     let tm = client(&laptop);
-    let pane = tm.dashboard(&laptop, &[]);
+    let pane = tm.all_threads(&laptop, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "50"]);
     tm.command(&pane, "Kanban");
@@ -213,7 +213,7 @@ fn two_boards_keep_distinct_queries_and_scroll_through_a_resize_and_rename() {
     for index in 1..=9 {
         last = park(&orb, &format!("Task {index}"));
     }
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "48"]);
     tm.command(&pane, "Kanban");

@@ -149,7 +149,7 @@ fn another_client_and_a_new_view_of_the_same_document_cannot_reuse_a_grant() {
     .unwrap();
     let tm = plug::client(&orb, &orb.dir);
     tm.run(&["set", "-g", "prefix", "C-a"]);
-    let first = tm.dashboard(&orb, &[]);
+    let first = tm.all_threads(&orb, &[]);
     tm.shows(&first, "Enter open");
     tm.keys(&first, &["Enter", "i", "memo"]);
     command(&tm, &first, "Plug draft note.lua edit");

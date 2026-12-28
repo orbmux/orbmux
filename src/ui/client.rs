@@ -1197,7 +1197,7 @@ impl ClientWindow {
     }
 
     fn restore_last_session(&mut self, config: &Config, list: &refresh::List) {
-        // Check the saved address against the same snapshot used for the first frame.
+        // Highlight the saved session without opening its threads.
         if let Ok(bytes) = std::fs::read(config.directory.join(LAST_SESSION))
             && let Ok(key) = serde_json::from_slice::<String>(&bytes)
             && let Some(session) = list
@@ -1208,7 +1208,6 @@ impl ClientWindow {
             && session.deletion_pending.is_none()
         {
             self.sessions.selected = key;
-            self.list_mode = ListMode::Members;
         }
     }
 

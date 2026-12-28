@@ -387,7 +387,7 @@ fn clean_client_explains_exports_and_shows_the_wiring_script_offline() {
     let mut orb = Orb::new();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "help connections");
     tm.shows(&pane, "ThreadSelected");

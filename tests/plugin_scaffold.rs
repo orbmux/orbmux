@@ -178,7 +178,7 @@ fn setup_loads_after_approval_and_reloads_the_edited_module() {
         "Live thread",
     ]);
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Live thread");
     tm.command(&pane, "Plug reload");
     tm.shows(&pane, "Confirm");

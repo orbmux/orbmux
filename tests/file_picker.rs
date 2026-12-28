@@ -21,7 +21,7 @@ fn new_prompt_selects_relative_paths_without_creating_a_thread() {
     fs::write(root.join(".gitignore"), "src/Alps.rs\n").unwrap();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n", "Check @"]);
     tm.shows(&pane, "› src/Alpha.rs");

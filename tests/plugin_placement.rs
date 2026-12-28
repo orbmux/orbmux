@@ -108,7 +108,7 @@ fn scratch_follows_new_rules_on_reopen_and_keeps_history_and_the_parked_reply() 
 fn worklog_vsplit_preserves_the_original_scratch_mapping_and_focus() {
     let (orb, tm) = setup("['worklog.lua']='vsplit'");
     tm.run(&["set", "-g", "prefix", "C-a"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Scratch");
     tm.shows(&pane, "t Toggle task");
@@ -145,7 +145,7 @@ fn worklog_vsplit_preserves_the_original_scratch_mapping_and_focus() {
 #[test]
 fn popup_input_and_cursor_stay_inside_the_right_hand_pane() {
     let (orb, tm) = setup("['worklog.lua']='popup'");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "24"]);
     tm.command(&pane, "Scratch");
@@ -221,7 +221,7 @@ fn deferred_plugin_uses_its_installed_alias_instead_of_the_script_filename() {
     )
     .unwrap();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Plug reload");
     tm.shows(&pane, "Confirm");
@@ -241,7 +241,7 @@ fn deferred_plugin_uses_its_installed_alias_instead_of_the_script_filename() {
 #[test]
 fn offline_help_shows_the_user_configuration_in_clean_mode() {
     let (orb, tm) = setup("");
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "help placement");
     tm.shows(&pane, "examples/placement/init.lua");
@@ -256,7 +256,7 @@ fn offline_help_shows_the_user_configuration_in_clean_mode() {
 fn split_falls_back_to_current_when_pane_keys_are_disabled() {
     let (orb, tm) = setup("['scratch.lua']='split'");
     tm.run(&["set", "-g", "prefix", "None"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Scratch");
     tm.shows(&pane, "t Toggle task");
@@ -280,7 +280,7 @@ fn split_via_second_prefix_restores_zoom_and_focus_after_reload() {
     .unwrap();
     tm.run(&["set", "-g", "prefix", "None"]);
     tm.run(&["set", "-g", "prefix2", "C-a"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["C-a", "%", "C-a", "z"]);
     tm.shows(&pane, "▶ Pane 2 · zoom");
@@ -308,7 +308,7 @@ fn split_via_second_prefix_restores_zoom_and_focus_after_reload() {
 #[test]
 fn cramped_splits_and_popups_keep_the_editor_usable_through_resize() {
     let (orb, tm) = setup("['scratch.lua']='vsplit', ['worklog.lua']='popup'");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "49", "-y", "14"]);
     tm.command(&pane, "Scratch");

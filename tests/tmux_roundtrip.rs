@@ -120,6 +120,7 @@ fn remapped_keys_native_chooser_and_two_clients_returning_from_the_same_thread()
     );
 
     first.keys(&["C-a", "F2"]);
+    first.show_all_threads();
     first.shows("Ctrl+a F6");
     first.keys(&["?"]);
     first.shows("r compose a reply");
@@ -127,6 +128,7 @@ fn remapped_keys_native_chooser_and_two_clients_returning_from_the_same_thread()
     first.shows("Enter open");
     assert!(first.where_am_i().is_empty());
     second.keys(&["C-a", "F2"]);
+    second.show_all_threads();
     second.shows("Ctrl+a F2");
     first.select_row(&orb, "shared tab");
     first.shows("Proceed?");
@@ -201,6 +203,8 @@ fn concurrent_reopen_distinguishes_a_same_named_shell_and_a_closed_return_pane()
     let address = format!("devbox/{}", row["thread_id"].as_str().unwrap());
     a.keys(&["C-b", "a"]);
     b.keys(&["C-b", "a"]);
+    a.show_all_threads();
+    b.show_all_threads();
     b.shows("devbox / Second project");
     b.shows("No threads");
     a.highlight_row(&orb, title);
@@ -414,6 +418,9 @@ fn thread_tab_uses_the_chosen_orb_session_across_tmux_renames_and_handoffs() {
         rig.server
             .run(&["switch-client", "-c", &client.tty, "-t", &editor]);
         client.keys(&["C-b", "a"]);
+        if !recreate {
+            client.show_all_threads();
+        }
         client.shows("Enter open");
         client.select_row(&orb, "a user's callback");
         client.shows("Enter send draft");

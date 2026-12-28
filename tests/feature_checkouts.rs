@@ -705,6 +705,8 @@ fn two_tmux_composers_race_from_their_panes_and_reopen_on_the_same_branch_and_pa
     };
     let panes = projects.each_ref().map(|dir| open(dir));
     for (index, pane) in panes.iter().enumerate() {
+        tm.shows(pane, "Active sessions");
+        tm.keys(pane, &["Enter"]);
         tm.shows(pane, "n new thread");
         tm.keys(pane, &["n"]);
         tm.shows(pane, projects[index].to_str().unwrap());

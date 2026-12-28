@@ -41,7 +41,7 @@ fn direct_reader_and_clean_mode_bypass_the_selected_dashboard() {
     tm.command(&direct, "Probe");
     tm.shows(&direct, "Skipped");
 
-    let clean = tm.dashboard(&orb, &["--clean"]);
+    let clean = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&clean, "n new thread");
     tm.command(&clean, "Probe");
     tm.shows(&clean, "Clean mode");
@@ -286,11 +286,11 @@ fn thread_new_uses_the_bound_session_and_removing_the_choice_restores_the_list()
 
     fs::write(&init, "").unwrap();
     tm.command(&pane, "Plug reload");
-    tm.shows(&pane, "n new thread");
+    tm.shows(&pane, "Active sessions");
     assert!(!tm.capture(&pane).contains("Inbox"));
     fs::write(&init, CHOICE).unwrap();
     tm.command(&pane, "Plug reload");
     tm.shows(&pane, "Inbox []");
-    assert!(!tm.capture(&pane).contains("n new thread"));
+    assert!(!tm.capture(&pane).contains("Active sessions"));
     assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
 }

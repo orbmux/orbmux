@@ -77,7 +77,7 @@ fn open(tm: &Tmux, pane: &str) {
 #[test]
 fn lua_moves_between_columns_and_keeps_the_same_card_across_reordering_and_scroll() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "24"]);
     open(&tm, &pane);
@@ -107,7 +107,7 @@ fn lua_moves_between_columns_and_keeps_the_same_card_across_reordering_and_scrol
 #[test]
 fn losing_the_selected_card_requires_explicit_reselection() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     open(&tm, &pane);
     tm.keys(&pane, &["jj"]);
@@ -131,7 +131,7 @@ fn split_views_of_one_document_keep_separate_selections_and_scroll_through_focus
     )
     .unwrap();
     tm.run(&["set", "-g", "prefix", "C-a"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "48"]);
     open(&tm, &pane);
@@ -188,7 +188,7 @@ fn overlapping_cards_leave_the_popup_document_and_close_key_available() {
         "#,
     )
     .unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Broken");
     tm.shows(&pane, "┌");

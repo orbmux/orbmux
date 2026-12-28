@@ -48,7 +48,9 @@ plug.{}({{plugin="mine", view="custom"}})
     let pane = tm.dashboard(&orb, &[]);
     tm.run(&["resize-window", "-t", &pane, "-x", width, "-y", "32"]);
     if role != "Dashboard" {
-        tm.shows(&pane, "[0] default");
+        tm.shows(&pane, "Active sessions");
+        tm.keys(&pane, &["Enter"]);
+        tm.shows(&pane, "Enter open");
         tm.keys(&pane, &["Enter"]);
         if role == "Composer" {
             tm.shows(&pane, "Write a prompt");
@@ -265,6 +267,8 @@ orb.on("ThreadSelected", function() end)
     tm.shows(&pane, "Reloaded");
     let approvals = orb.dir.join("state/orbmux/plug/approvals.json");
     let reviewed = fs::read(&approvals).unwrap();
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Enter open");
     tm.keys(&pane, &["Enter", "i", "PRIVATE_DRAFT", "F5"]);
     tm.shows(&pane, "PRIVATE_DRAFT");
     for command in ["checkhealth", "Plug health"] {

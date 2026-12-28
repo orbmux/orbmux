@@ -96,8 +96,6 @@ fn session_menu_shows_the_running_client_version() {
     let tm = Tmux(orb.dir.join("version.sock"));
     tm.run(&["-f", "/dev/null", "new-session", "-d", "/bin/sh"]);
     let board = tm.dashboard(&orb, &[]);
-    tm.shows(&board, "s sessions");
-    tm.keys(&board, &["s"]);
     tm.shows(&board, "Active sessions");
     tm.shows(&board, &label);
     tm.keys(&board, &["Tab"]);
@@ -120,8 +118,8 @@ fn reopening_sessions_from_an_empty_dashboard_shows_active_sessions() {
     tm.run(&["-f", "/dev/null", "new-session", "-d", "/bin/sh"]);
     let board = tm.dashboard(&orb, &[]);
 
-    tm.shows(&board, "s sessions");
-    tm.keys(&board, &["s", "Tab"]);
+    tm.shows(&board, "Active sessions");
+    tm.keys(&board, &["Tab"]);
     tm.shows_row(&board, "default devbox");
     tm.keys(&board, &["Escape"]);
     tm.shows(&board, "s sessions");
@@ -169,9 +167,9 @@ fn archived_members_keep_their_processes_and_live_history_across_dashboard_reope
         ])
     };
     let original = native_identity();
-    let board = tm.dashboard(&owner, &[]);
-    let upstream = tm.dashboard(&parent, &[]);
-    let execution = tm.dashboard(&remote, &[]);
+    let board = tm.all_threads(&owner, &[]);
+    let upstream = tm.all_threads(&parent, &[]);
+    let execution = tm.all_threads(&remote, &[]);
     tm.shows(&board, "Local callback");
     tm.shows(&upstream, "Remote callback");
     tm.shows(&execution, "Remote callback");
@@ -226,7 +224,7 @@ fn archived_members_keep_their_processes_and_live_history_across_dashboard_reope
     tm.keys(&board, &["q"]);
     tm.keys(&upstream, &["q"]);
 
-    let upstream = tm.dashboard(&parent, &[]);
+    let upstream = tm.all_threads(&parent, &[]);
     tm.shows(&upstream, "Separate task");
     assert!(!capture(&tm, &upstream).contains("Local callback"));
     tm.keys(&upstream, &["s", "Tab"]);
@@ -251,7 +249,7 @@ fn archived_members_keep_their_processes_and_live_history_across_dashboard_reope
     tm.keys(&upstream, &["Tab"]);
     tm.shows(&upstream, "No archived sessions");
 
-    let board = tm.dashboard(&owner, &[]);
+    let board = tm.all_threads(&owner, &[]);
     tm.shows(&board, "Remote callback");
     assert_eq!(owner.run(&["session", FEATURE])["archived"], false);
     assert_eq!(
@@ -458,8 +456,8 @@ fn archived_rows_identify_offline_owners_and_cached_member_statuses() {
         "/bin/sh",
     ]);
     let board = tm.dashboard(&parent, &[]);
-    tm.shows(&board, "s sessions");
-    tm.keys(&board, &["s", "Tab"]);
+    tm.shows(&board, "Active sessions");
+    tm.keys(&board, &["Tab"]);
     tm.shows(&board, "Archived sessions");
     tm.shows(&board, "devbox offline · last contact");
     let frame = capture(&tm, &board);
@@ -502,8 +500,6 @@ fn a_pre_archive_catalog_starts_active_and_a_failed_write_can_be_retried() {
     let tm = Tmux(orb.dir.join("legacy.sock"));
     tm.run(&["-f", "/dev/null", "new-session", "-d", "/bin/sh"]);
     let board = tm.dashboard(&orb, &[]);
-    tm.shows(&board, "s sessions");
-    tm.keys(&board, &["s"]);
     tm.shows_row(&board, "Legacy devbox");
     tm.keys(&board, &["Down", "a"]);
     wait_hidden(&tm, &board, "Legacy devbox");
@@ -566,7 +562,7 @@ fn thread_archive_is_independent_of_session_and_persists_on_execution_host() {
     let sibling = park(&owner, "buildbox", FEATURE, "B callback");
     let tm = Tmux(owner.dir.join("archive-thread.sock"));
     tm.run(&["-f", "/dev/null", "new-session", "-d", "/bin/sh"]);
-    let board = tm.dashboard(&owner, &[]);
+    let board = tm.all_threads(&owner, &[]);
     tm.shows(&board, "A callback");
     tm.keys(&board, &["s"]);
     tm.shows_row(&board, "OAuth buildbox");

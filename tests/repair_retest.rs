@@ -789,7 +789,7 @@ async fn stale_reports_during_a_retest_do_not_spend_turns_on_threads_without_aut
     assert_eq!(held["test_attempts"], build["test_attempts"]);
     assert_eq!(held["inbox"], json!([]));
     assert_eq!(state(&p.dev, &p.tester)["active"], testing["active"]);
-    let dashboard = rig.terminals.dashboard(&p.build, &[]);
+    let dashboard = rig.terminals.all_threads(&p.build, &[]);
     rig.terminals
         .shows(&dashboard, "Retesting expired-link callback");
     rig.terminals.shows(&dashboard, FAILURE);

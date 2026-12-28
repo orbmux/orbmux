@@ -65,7 +65,7 @@ fn named_reload_keeps_a_sibling_draft_private_and_editable_with_ctrl_g() {
         "EDITOR",
         &format!("sh '{}'", editor.display()),
     ]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.command(&pane, "Plug reload");
     tm.shows(&pane, "Confirm");
@@ -113,7 +113,7 @@ fn named_reload_keeps_a_sibling_draft_private_and_editable_with_ctrl_g() {
 #[test]
 fn first_prompt_is_one_document_in_two_tabs_with_independent_carets_and_shared_undo() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.keys(&pane, &["Enter", "i", "αβ"]);
     tm.shows(&pane, "› αβ");
@@ -213,7 +213,7 @@ fn failed_autosave_blocks_quit_until_private_storage_is_repaired() {
 fn shared_multiline_reply_survives_escape_and_a_cold_restart_at_the_last_active_caret() {
     let (mut orb, tm) = setup();
     orb.run(&["say", "Open command session"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Turn finished");
     tm.keys(&pane, &["Enter", "i"]);
     tm.shows(&pane, "Enter send");
@@ -248,7 +248,7 @@ fn shared_multiline_reply_survives_escape_and_a_cold_restart_at_the_last_active_
 
     // Abruptly close both processes with the composer still open.
     restart(&mut orb, &tm, &[&pane]);
-    let reopened = tm.dashboard(&orb, &[]);
+    let reopened = tm.all_threads(&orb, &[]);
     tm.shows(&reopened, "Turn finished");
     tm.keys(&reopened, &["Enter", "i", "C-z", "-"]);
     tm.shows(&reopened, "› header");
@@ -267,7 +267,7 @@ fn shared_multiline_reply_survives_escape_and_a_cold_restart_at_the_last_active_
 #[test]
 fn uncreated_prompts_are_independent_and_recover_with_placement_and_provider_before_park() {
     let (mut orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     for name in ["First idea", "Second idea"] {
         tm.command(&pane, "ThreadNew");
@@ -281,7 +281,7 @@ fn uncreated_prompts_are_independent_and_recover_with_placement_and_provider_bef
     }
     assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
     restart(&mut orb, &tm, &[&pane]);
-    let reopened = tm.dashboard(&orb, &[]);
+    let reopened = tm.all_threads(&orb, &[]);
     tm.shows(&reopened, "n new thread");
     assert!(!tm.capture(&reopened).contains("idea"));
     tm.command(&reopened, "Drafts");
@@ -342,7 +342,7 @@ fn uncreated_prompts_are_independent_and_recover_with_placement_and_provider_bef
 #[test]
 fn discard_is_confirmed_and_clears_the_shared_document_and_undo_everywhere() {
     let (mut orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.keys(&pane, &["Enter", "i", "local secret", "C-a", "T"]);
     tm.shows(&pane, "Tab 2 · review");
@@ -375,7 +375,7 @@ fn discard_is_confirmed_and_clears_the_shared_document_and_undo_everywhere() {
     tm.keys(&pane, &["y"]);
     tm.shows(&pane, "Draft discarded");
     restart(&mut orb, &tm, &[&pane]);
-    let reopened = tm.dashboard(&orb, &[]);
+    let reopened = tm.all_threads(&orb, &[]);
     tm.shows(&reopened, "Enter open");
     tm.command(&reopened, "Drafts");
     tm.shows(&reopened, "No private drafts");
@@ -408,7 +408,7 @@ fn a_newer_revision_from_another_client_blocks_a_stale_discard_confirmation() {
     tm.keys(&a, &["y"]);
     tm.shows(&a, "Draft changed");
     restart(&mut orb, &tm, &[&a, &b]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.command(&pane, "Drafts");
     tm.shows(&pane, "base newer");
@@ -425,7 +425,7 @@ fn competing_clients_keep_both_replies_across_restart() {
     tm.keys(&b, &[" two"]);
     tm.shows(&b, "› base two");
     restart(&mut orb, &tm, &[&a, &b]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.command(&pane, "Drafts");
     tm.shows(&pane, "Conflict · Reply · devbox/default");
@@ -468,7 +468,7 @@ fn an_external_editor_cannot_overwrite_a_competing_edit() {
     tm.keys(&a, &["Enter"]);
     tm.shows(&a, "Enter send");
     restart(&mut orb, &tm, &[&a, &b]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.command(&pane, "Drafts");
     tm.shows(&pane, "Conflict");
@@ -491,7 +491,7 @@ fn a_late_external_edit_cannot_resurrect_a_draft_discarded_in_another_client() {
     tm.shows(&a, "i compose");
     assert!(!tm.capture(&a).contains("external edit"));
     restart(&mut orb, &tm, &[&a, &b]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.command(&pane, "Drafts");
     tm.shows(&pane, "No private drafts");
@@ -513,7 +513,7 @@ fn worker(provider: &str, script: &str) -> (Orb, Tmux) {
 #[test]
 fn simultaneous_questions_in_two_tabs_keep_separate_answers_when_a_third_arrives() {
     let (orb, tm) = worker("codex", "codex_stdio.py");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Enter open");
     tm.keys(&pane, &["Enter"]);
     orb.run(&["say", "Overlapping questions"]);
@@ -643,7 +643,7 @@ async fn a_request_received_without_acknowledgement_is_never_replayed_after_a_re
     let _ = server.await;
 
     orb.start();
-    let reopened = tm.dashboard(&orb, &[]);
+    let reopened = tm.all_threads(&orb, &[]);
     tm.shows(&reopened, "Enter open");
     tm.command(&reopened, "Drafts");
     tm.shows(&reopened, "Uncertain");
@@ -663,7 +663,7 @@ async fn a_request_received_without_acknowledgement_is_never_replayed_after_a_re
 #[test]
 fn archived_session_keeps_an_uncreated_prompt_read_only() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n", "still private"]);
     tm.shows(&pane, "› still private");

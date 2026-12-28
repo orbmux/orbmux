@@ -49,6 +49,7 @@ fn two_clients_organize_orb_sessions_independently_while_a_remote_thread_runs() 
     let editor = first.where_am_i();
     for client in [&first, &second] {
         client.keys(&["C-b", "a"]);
+        client.show_all_threads();
         client.shows("Enter open");
         open(client, "C-b", "w");
         client.shows("All sessions (current)");
@@ -136,6 +137,7 @@ fn remapped_workspace_key_groups_an_existing_orb_session_across_restarts() {
         |s| s == "yes",
     );
     client.keys(&["C-a", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     open(&client, "C-a", "F7");
     client.keys(&["Down"]);
@@ -180,6 +182,7 @@ fn reusing_a_session_name_does_not_inherit_the_deleted_sessions_workspace() {
     let client = rig.attach("plain");
     rig.install();
     client.keys(&["C-b", "a"]);
+    client.show_all_threads();
     client.shows("Enter open");
     open(&client, "C-b", "w");
     create_workspace(&client, "Project");

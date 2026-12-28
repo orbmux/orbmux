@@ -329,7 +329,7 @@ fn next_waiting_uses_dashboard_order_and_skips_hidden_or_offline_hosts_in_clean_
     laptop.run(&["--thread", &local, "answer", turn, "-4", "unit"]);
 
     let tm = Tmux::for_orb(&laptop);
-    let pane = tm.dashboard(&laptop, &["--clean"]);
+    let pane = tm.all_threads(&laptop, &["--clean"]);
     tm.shows(&pane, "Grant these permissions");
     tm.keys(&pane, &["C-b", "w"]);
     tm.shows(&pane, "Focus");
@@ -432,7 +432,7 @@ async fn next_waiting_stays_on_the_list_when_the_request_resolves_before_open() 
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     let tm = Tmux::for_orb(&orb);
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "* Waiting for you");
     tm.keys(&pane, &[":NextWaiting", "Enter"]);
     tm.shows(&pane, "No threads waiting for you");
@@ -591,7 +591,7 @@ fn cd_in_the_new_thread_composer_opens_an_empty_thread_before_the_first_prompt()
     orb.start();
     let tm = Tmux::for_orb(&orb);
     tm.run(&["set-environment", "-gu", "NO_COLOR"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.shows(&pane, "/cd <path>");
@@ -650,8 +650,6 @@ fn session_directory_form_edits_and_clears_the_default_without_moving_threads() 
     orb.start();
     let tm = Tmux::for_orb(&orb);
     let pane = tm.dashboard(&orb, &[]);
-    tm.shows(&pane, "devbox / default");
-    tm.keys(&pane, &["s"]);
     tm.shows(&pane, "F2 directory");
     tm.keys(&pane, &["F2"]);
     tm.shows(&pane, "Session directory");
@@ -1213,7 +1211,7 @@ fn choose_pi_before_sending_a_draft_and_resume_it_after_restart() {
     };
     start(&mut orb);
     let tm = Tmux::for_orb(&orb);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.type_text(&pane, "Choose my agent");
@@ -1318,7 +1316,7 @@ fn ctrl_g_edits_the_draft_with_the_previous_agent_message_above_it() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
     set_prompt_editor(&orb, &tm);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.type_text(&pane, "Message");
@@ -1388,7 +1386,7 @@ fn park_reopen_approve_and_accept_the_displayed_result_in_a_real_terminal() {
     orb.start();
     let tm = Tmux::for_orb(&orb);
     let origin = tm.run(&["display-message", "-p", "-t", "editor:", "#{pane_id}"]);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.shows(&pane, "F5 draft");
@@ -1456,7 +1454,7 @@ fn park_reopen_approve_and_accept_the_displayed_result_in_a_real_terminal() {
 fn scrolling_a_live_stream_and_reopening_at_the_request_result_and_latest_update() {
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.type_text(&pane, "Stream and review");
@@ -1802,7 +1800,7 @@ fn async_codex_questions_stay_visible_and_answers_reach_the_running_turn() {
     tm.keys(&pane, &["Escape"]);
     tm.shows(&pane, "More work 59");
     tm.close(&pane);
-    let dashboard = tm.dashboard(&orb, &[]);
+    let dashboard = tm.all_threads(&orb, &[]);
     tm.shows(&dashboard, "Question · Which suite?");
     tm.close(&dashboard);
     let pane = reader();
@@ -1982,7 +1980,7 @@ fn an_answer_in_progress_stays_visible_and_bound_to_its_request_when_another_rea
     let orb = scripted_orb();
     let tm = Tmux::for_orb(&orb);
     set_prompt_editor(&orb, &tm);
-    let first = tm.dashboard(&orb, &[]);
+    let first = tm.all_threads(&orb, &[]);
     tm.shows(&first, "n new thread");
     tm.keys(&first, &["n"]);
     tm.type_text(&first, "Permission scope");
@@ -2042,6 +2040,40 @@ fn an_answer_in_progress_stays_visible_and_bound_to_its_request_when_another_rea
 }
 
 #[test]
+fn dashboard_starts_with_sessions_only_and_highlights_the_last_opened_session() {
+    let mut orb = Orb::new();
+    orb.start();
+    orb.run(&["rename-thread", "Outside project"]);
+    orb.run(&["create-session", "devbox/project", "Project"]);
+    orb.run(&[
+        "park",
+        "Original task",
+        "--session",
+        "devbox/project",
+        "--name",
+        "Inside project",
+    ]);
+    let tm = Tmux::for_orb(&orb);
+    for key in ["1", "Enter"] {
+        let pane = tm.dashboard(&orb, &[]);
+        tm.shows(&pane, "Active sessions");
+        let frame = tm.capture(&pane);
+        assert!(
+            frame.contains("[0] default") && frame.contains("[1] Project"),
+            "{frame}"
+        );
+        assert!(
+            !frame.contains("Inside project") && !frame.contains("Outside project"),
+            "{frame}"
+        );
+        tm.keys(&pane, &[key]);
+        tm.shows(&pane, "[0] Inside project");
+        assert!(!tm.capture(&pane).contains("Outside project"));
+        tm.close(&pane);
+    }
+}
+
+#[test]
 fn parking_from_the_all_sessions_list_remembers_the_drafts_session() {
     let mut orb = Orb::new();
     orb.start();
@@ -2055,7 +2087,7 @@ fn parking_from_the_all_sessions_list_remembers_the_drafts_session() {
         "Alpha",
     ]);
     let tm = Tmux::for_orb(&orb);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[1] Alpha");
     tm.keys(&pane, &["Down", "n"]);
     tm.shows(&pane, "New thread / Project");
@@ -2064,6 +2096,9 @@ fn parking_from_the_all_sessions_list_remembers_the_drafts_session() {
     tm.close(&pane);
 
     let pane = tm.dashboard(&orb, &["--clean"]);
+    tm.shows(&pane, "Active sessions");
+    assert!(!tm.capture(&pane).contains("Beta"));
+    tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "devbox / Project");
     let frame = tm.capture(&pane);
     assert!(
@@ -2073,13 +2108,13 @@ fn parking_from_the_all_sessions_list_remembers_the_drafts_session() {
 }
 
 #[test]
-fn dashboard_reopens_an_empty_session_until_it_is_archived() {
+fn dashboard_highlights_an_empty_session_until_it_is_archived() {
     let mut orb = Orb::new();
     orb.start();
     let tm = Tmux::for_orb(&orb);
     let pane = tm.dashboard(&orb, &[]);
-    tm.shows(&pane, "devbox / default");
-    tm.keys(&pane, &["s", "n", "Project", "Enter"]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["n", "Project", "Enter"]);
     tm.shows(&pane, "devbox / Project");
     tm.close(&pane);
 
@@ -2088,6 +2123,8 @@ fn dashboard_reopens_an_empty_session_until_it_is_archived() {
     tm.close(&reader);
 
     let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "devbox / Project");
     let frame = tm.capture(&pane);
     assert!(
@@ -2105,8 +2142,9 @@ fn dashboard_reopens_an_empty_session_until_it_is_archived() {
     tm.close(&pane);
 
     let pane = tm.dashboard(&orb, &[]);
-    tm.shows(&pane, "devbox / default");
-    assert!(!tm.capture(&pane).contains("devbox / Project"));
+    tm.shows(&pane, "Active sessions");
+    tm.shows(&pane, "[0] default");
+    assert!(!tm.capture(&pane).contains("Project"));
 }
 
 #[test]
@@ -2134,7 +2172,7 @@ fn reopening_the_dashboard_shows_background_states_on_their_session_and_host_row
     let approval = park("Approval", "Permission scope");
     let failure = park("Broken suite", "Follow up");
     let review = park("Report", "Submit");
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "buildbox / OAuth");
     tm.close(&pane);
     orb.run(&["--thread", &failure, "send"]);
@@ -2146,7 +2184,7 @@ fn reopening_the_dashboard_shows_background_states_on_their_session_and_host_row
     let turn = waiting["active"]["id"].as_str().unwrap();
     orb.run(&["--thread", &approval, "answer", turn, "-4", "unit"]);
 
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "Grant these permissions");
     for panel in ["buildbox / OAuth", "Host devbox"] {
         tm.shows(&pane, panel);
