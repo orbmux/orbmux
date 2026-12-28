@@ -1,6 +1,6 @@
 # A daily Lua workspace for one operator
 
-**Proposed v0.0.1 scope · Phase 10 only.** [ORB-92 through ORB-98](../../tasks/daily-workspace.md) cover the workspace distribution. Phases 11 and 12 have no release dependencies, implementation tasks or acceptance checks in this milestone.
+**Verified v0.0.1 candidate · Phase 10 only.** [ORB-92 through ORB-98](../../tasks/daily-workspace.md) cover the workspace distribution. Phases 11 and 12 have no release dependencies, implementation tasks or acceptance checks in this milestone.
 
 ## What makes the release useful
 
@@ -15,9 +15,9 @@ The same installation should work before I have any threads. I can choose a work
 - Start with a project view and keep a global view close at hand. Search by public name, project and agent. Conversation tails require permission. Unsent drafts stay private. Closing a view keeps the draft. Explicit discard erases it across views. Keep Ctrl+G unchanged.
 - Target one person's daily use in v0.0.1. Existing remote agents, client tabs, private drafts and daemon state keep working. None of these requires synchronizing the user interface between clients.
 
-## Proposed defaults and trade-offs
+## Defaults and trade-offs
 
-These are design choices for review. The examples below describe the proposed distribution. Installing the current Orbmux binary alone does not provide it.
+The [Daily kit](../../../examples/daily/README.md) provides the configuration below. The [release report](../../decisions/daily-workspace.md) records the compatible host, verified workflows and limits.
 
 ### Installation and ownership · ORB-92
 

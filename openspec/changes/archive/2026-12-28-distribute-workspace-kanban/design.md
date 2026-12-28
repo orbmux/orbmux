@@ -14,4 +14,4 @@ While agents run, the operator needs to distinguish questions, active turns and 
 
 Run synthetic transitions at both widths with repeated IDs on different hosts. Compare the original status and approval state before and after navigation. Install only the copied declaration with the distribution unreachable.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../docs/tasks/daily-workspace.md)
+[Milestone design](../../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../../docs/tasks/daily-workspace.md)

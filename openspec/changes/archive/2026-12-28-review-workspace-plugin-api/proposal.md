@@ -10,6 +10,8 @@ A distribution can appear usable in the source checkout while relying on privile
 
 Run the workspace from installed tools and document each required behavior, public entry point, observed result and remaining limitation.
 
+Fix a reproduced blocker in the host picker. When a refresh drops the selected address, require a deliberate selection before Enter can open another result. Leave the Lua callback signature and query editing behavior intact.
+
 ## Capabilities
 
 ### New Capabilities
@@ -19,6 +21,7 @@ None.
 ### Modified Capabilities
 
 - `daily-workspace` — Reproduce any remaining limitations and distinguish release blockers from optional improvements.
+- `plugin-thread-summaries` — Preserve identity on live picker refreshes and clear a vanished selection.
 
 ## Impact
 

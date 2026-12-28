@@ -14,4 +14,4 @@ A notification can identify a thread by address while the operator remembers its
 
 Use identical titles and IDs on two hosts, a session with no threads, two projects, Unicode names and a row hidden during selection. Use distinct marker strings for public data, optional excerpts and a parked prompt.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../docs/tasks/daily-workspace.md)
+[Milestone design](../../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../../docs/tasks/daily-workspace.md)

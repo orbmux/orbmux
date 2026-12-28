@@ -14,4 +14,4 @@ A fresh recipient must be able to reproduce the tested setup and recover from an
 
 Run the documented command twice in clean roots and compare the selected revisions and outcomes. Verify the archive and install instructions without source paths, local secrets or a remote publication step.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../docs/tasks/daily-workspace.md)
+[Milestone design](../../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../../docs/tasks/daily-workspace.md)

@@ -14,4 +14,4 @@ The sharing walkthrough proves the manager works with fixtures. A new operator s
 
 Use a clean binary, two temporary profiles and private Git sources. Decline a review, approve the tested revisions, disconnect the remotes and launch again without tmux. Compare the user's files before and after each operation.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../docs/tasks/daily-workspace.md)
+[Milestone design](../../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../../docs/tasks/daily-workspace.md)

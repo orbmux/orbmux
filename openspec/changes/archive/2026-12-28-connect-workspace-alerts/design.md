@@ -14,4 +14,4 @@ An operator writing code wants an alert even when the dashboard is closed. An al
 
 Use a fake notification sink and repeat an event through a reconnect. In a private tmux server with a remapped prefix, return to waiting work and resume a suspended reply. Repeat the terminal flow with the watcher absent.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../docs/tasks/daily-workspace.md)
+[Milestone design](../../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../../docs/tasks/daily-workspace.md)

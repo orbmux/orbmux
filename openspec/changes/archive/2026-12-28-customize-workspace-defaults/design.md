@@ -14,4 +14,4 @@ The workspace should be comfortable immediately while letting a user change only
 
 Compare the baseline with a personal profile at 50 and 120 columns, with and without color. Review an update and rollback. Compare personal files byte for byte and inspect active mappings and their owners.
 
-[Milestone design](../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../docs/tasks/daily-workspace.md)
+[Milestone design](../../../../docs/superpowers/specs/2026-12-28-daily-workspace-design.md) · [Task index](../../../../docs/tasks/daily-workspace.md)
