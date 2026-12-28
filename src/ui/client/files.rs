@@ -494,6 +494,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn returning_uses_the_prefix_for_search_and_the_entire_reference_for_replacement() {
+        let text = "read @one\ncompare (@src/α.rs), then @two";
+        let caret = text.find("α").unwrap();
+        let range = reference_at(text, caret).unwrap();
+        assert_eq!(query_at(&text[range.start..caret]).unwrap(), "src/");
+        assert_eq!(&text[range], "@src/α.rs");
+        for prefix in [
+            "joe@ma",
+            "https://@ma",
+            "@first ",
+            "@first\n",
+            "(@ma)",
+            "@ma,",
+            "",
+        ] {
+            assert!(reference_at(prefix, prefix.len()).is_none(), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_references_round_trip_escapes_and_spaces() {
+        let path = r#"dir/a "b"\c @notes.md"#;
+        let quoted = reference(path, " today");
+        let text = format!("See {quoted} today");
+        let end = 4 + quoted.len();
+        for caret in [5, text.find("notes").unwrap(), end - 1, end] {
+            assert_eq!(reference_at(&text, caret), Some(4..end));
+        }
+        assert_eq!(query_at(&quoted).unwrap(), path);
+        assert_eq!(reference_at(&text, end + 1), None);
+        assert_eq!(query_at(&text[4..end + 1]), None);
+        for path in ["data(1)", "file,@tag", "test!", "abc;@def", "a,b.rs"] {
+            let word = reference(path, " today");
+            let text = format!("{word}, today");
+            assert_eq!(reference_at(&text, word.len()), Some(0..word.len()));
+            assert_eq!(query_at(&word).unwrap(), path);
+        }
+    }
+
+    #[test]
     fn references_quote_special_names_and_respect_text_after_the_caret() {
         assert_eq!(reference("a.rs", ""), "@a.rs ");
         assert_eq!(reference("a.rs", " now"), "@a.rs");
