@@ -224,6 +224,99 @@ fn concurrent_codex_threads_start_and_resume_in_their_bound_checkouts() {
 }
 
 #[tokio::test]
+async fn session_directory_preserves_git_subdirectories_and_private_checkout_boundaries() {
+    let mut orb = orb("devbox", "command");
+    let repo = repository(&orb.dir, "my repo");
+    let nested = repo.join("src");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("code"), "nested").unwrap();
+    let private = repository(&orb.dir, "private");
+    // Discovering the configured workspace as a Git root must not prevent
+    // the first /cd from choosing a more specific directory.
+    git(
+        &orb.dir.join("work"),
+        &["init", "--template=", "-b", "main"],
+    );
+    let config: Value = serde_json::from_slice(&fs::read(&orb.config).unwrap()).unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let command = |key: &str, name: &str, path: &str| {
+        client
+            .post(format!(
+                "http://{}/commands",
+                config["listen"].as_str().unwrap()
+            ))
+            .bearer_auth(config["control_token"].as_str().unwrap())
+            .query(&[("thread", key)])
+            .json(&json!({"provider":"command","name":name,"arguments":path}))
+            .send()
+    };
+    orb.start();
+    let owner = park(
+        &orb,
+        SESSION,
+        "private",
+        &["--private-checkout", private.to_str().unwrap()],
+    );
+    command(&owner, "cd", ".")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        command(&owner, "session-dir", ".").await.unwrap().status(),
+        400
+    );
+    let first = park(&orb, SESSION, "first", &[]);
+    let sibling = park(&orb, SESSION, "sibling", &[]);
+    command(&first, "cd", "../my repo/src")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    command(&first, "cd", "..")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    orb.run(&["rename-session", SESSION, "New title"]);
+    orb.stop();
+    orb.start();
+    let record = orb.run(&["session", SESSION]);
+    assert_eq!(record["directories"]["devbox"], json!(nested));
+    assert_eq!(record["checkouts"]["devbox"], json!(repo));
+    let next = park(&orb, SESSION, "read", &[]);
+    assert_run(&orb, &next, 1, &nested, "nested");
+    let unrelated = park(&orb, "devbox/other", "other", &[]);
+    for key in [&sibling, &unrelated] {
+        assert_eq!(
+            status(&orb, key)["context"]["directory"],
+            json!(orb.dir.join("work"))
+        );
+    }
+    assert_eq!(status(&orb, &first)["context"]["directory"], json!(repo));
+    fs::rename(&nested, repo.join("gone")).unwrap();
+    rejected(
+        &orb,
+        &["park", "read", "--name", "lost", "--session", SESSION],
+    );
+    command(&first, "session-dir", "--reset")
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let fallback = park(&orb, SESSION, "fallback", &[]);
+    assert_eq!(
+        status(&orb, &fallback)["context"]["directory"],
+        json!(orb.dir.join("work"))
+    );
+    assert_eq!(status(&orb, &next)["context"]["directory"], json!(nested));
+}
+
+#[tokio::test]
 async fn cd_moves_only_the_selected_thread_and_resumes_in_the_exact_directory() {
     let mut orb = orb("devbox", "codex");
     let original = repository(&orb.dir, "original");

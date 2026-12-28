@@ -410,6 +410,44 @@ async fn plugin_title_discovery_keeps_remote_draft_names_private_until_renamed()
 }
 
 #[tokio::test]
+async fn session_directory_edits_resolve_on_the_owner_and_stay_on_that_host() {
+    let (laptop, build, dev) = chain();
+    let path = build.dir.join("work/local project");
+    fs::create_dir(&path).unwrap();
+    build.run(&["create-session", SESSION, "OAuth"]);
+    let cfg = config(&laptop);
+    let url = format!(
+        "http://{}/sessions/directory",
+        cfg["listen"].as_str().unwrap()
+    );
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let edit = || {
+        client.post(&url).json(&json!({
+            "session":SESSION, "directory":"local project", "previous":null
+        }))
+    };
+    assert_eq!(edit().send().await.unwrap().status(), 401);
+    let token = cfg["control_token"].as_str().unwrap();
+    edit()
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    // A second editor still displaying the empty default cannot overwrite it.
+    assert_eq!(
+        edit().bearer_auth(token).send().await.unwrap().status(),
+        400
+    );
+    for (host, expected) in [("buildbox", path), ("devbox", dev.dir.join("work"))] {
+        let row = laptop.run(&draft_args(host, "First"));
+        let view = laptop.run(&["--thread", &key(&row), "status"]);
+        assert_eq!(view["context"]["directory"], json!(expected));
+    }
+}
+
+#[tokio::test]
 async fn remote_command_menu_uses_the_execution_host_and_only_changes_the_addressed_thread() {
     let (laptop, _build, dev) = chain();
     let root = config(&laptop);

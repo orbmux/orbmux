@@ -619,6 +619,68 @@ fn cd_in_the_new_thread_composer_opens_an_empty_thread_before_the_first_prompt()
     let launch: Value =
         serde_json::from_slice(&fs::read(orb.dir.join("launches")).unwrap()).unwrap();
     assert_eq!(launch, json!([key, "Open command session", project]));
+    tm.keys(&pane, &["Escape", "BSpace", "n"]);
+    tm.shows(&pane, "New thread / default");
+    tm.shows(&pane, project.to_str().unwrap());
+    tm.type_text(&pane, "Second prompt");
+    tm.keys(&pane, &["F5"]);
+    tm.shows(&pane, "Second prompt");
+    let second = thread_key(&orb, "Second prompt");
+    assert_eq!(
+        orb.run(&["--thread", &second, "status"])["context"]["directory"],
+        json!(project)
+    );
+    tm.keys(&pane, &["n"]);
+    tm.shows(&pane, "New thread / default");
+    tm.type_text(&pane, "/cd ..");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Working directory");
+    assert_eq!(
+        orb.run(&["session", "devbox/default"])["directories"]["devbox"],
+        json!(project)
+    );
+}
+
+#[test]
+fn session_directory_form_edits_and_clears_the_default_without_moving_threads() {
+    let mut orb = Orb::new();
+    let work = orb.dir.join("work");
+    let project = work.join("my project");
+    fs::create_dir(&project).unwrap();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "devbox / default");
+    tm.keys(&pane, &["s"]);
+    tm.shows(&pane, "F2 directory");
+    tm.keys(&pane, &["F2"]);
+    tm.shows(&pane, "Session directory");
+    tm.keys(&pane, &["C-u", "missing", "Enter"]);
+    tm.shows(&pane, "cannot open thread directory");
+    tm.keys(&pane, &["C-u"]);
+    tm.type_text(&pane, "my project");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["F2"]);
+    tm.shows(&pane, "Ctrl+U then Enter reset");
+    tm.shows(&pane, project.to_str().unwrap());
+    tm.keys(&pane, &["C-u", "Escape"]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Esc sessions");
+    tm.keys(&pane, &["n"]);
+    tm.shows(&pane, "New thread / default");
+    tm.shows(&pane, project.to_str().unwrap());
+    assert_eq!(orb.run(&["status"])["context"]["directory"], json!(work));
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Esc sessions");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Active sessions");
+    tm.keys(&pane, &["F2"]);
+    tm.shows(&pane, "Session directory");
+    tm.keys(&pane, &["C-u", "Enter"]);
+    tm.shows(&pane, "Active sessions");
+    assert!(orb.run(&["session", "devbox/default"])["directories"].is_null());
 }
 
 #[test]
@@ -650,6 +712,20 @@ fn directory_commands_work_in_a_reader_without_provider_commands() {
     assert_eq!(state["context"]["directory"], json!(project));
     assert_eq!(state["turns"], json!([]));
     assert_eq!(state["inbox"], json!([]));
+    tm.type_text(&pane, "/cd ..");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Working directory");
+    assert_eq!(
+        orb.run(&["session", "devbox/default"])["directories"]["devbox"],
+        json!(project)
+    );
+    tm.type_text(&pane, "/session-dir .");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Session directory");
+    assert_eq!(
+        orb.run(&["session", "devbox/default"])["directories"]["devbox"],
+        json!(home)
+    );
 }
 
 #[test]
