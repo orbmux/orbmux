@@ -2642,17 +2642,8 @@ impl ClientWindow {
                     }
                 }
                 _ => {
-                    if let Some(view) = self.composer() {
-                        view.key(key);
-                        if key.code == Key::Char('@')
-                            && !key
-                                .modifiers
-                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                        {
-                            self.start_files(config)?;
-                        } else {
-                            self.sync_files(config);
-                        }
+                    if self.composer().is_some() {
+                        self.edit_composer(config, key)?;
                     } else if let Some(text) = self.editor() {
                         edit_text(text, key);
                     }
@@ -3073,6 +3064,7 @@ pub async fn run_view(
     let mut shortcuts = Shortcuts::default();
     let mut reader_prefix = ReaderPrefix::Idle;
     let mut deferred = None;
+    let mut queued = std::collections::VecDeque::new();
     let mut terminal = Terminal::open()?;
     let mut first_frame = true;
     let mut last_focus = None;
@@ -3191,8 +3183,18 @@ pub async fn run_view(
                 continue;
             }
             event
+        } else if let Some(event) = queued.pop_front() {
+            event
         } else if event::poll(poll_for)? {
-            event::read()?
+            let event = event::read()?;
+            if app.files.is_some()
+                && event
+                    .as_key_press_event()
+                    .is_some_and(|k| k.code == Key::Esc)
+            {
+                queued = terminal::after_escape()?;
+            }
+            event
         } else {
             continue;
         };

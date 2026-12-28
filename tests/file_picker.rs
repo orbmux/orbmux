@@ -11,6 +11,118 @@ use serde_json::json;
 use std::fs;
 
 #[test]
+fn returning_after_space_reopens_the_query_and_replaces_the_whole_path() {
+    let mut orb = Orb::new();
+    for file in ["main.rs", "map.rs"] {
+        fs::write(orb.dir.join("work").join(file), "").unwrap();
+    }
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i", "Find @mn"]);
+    tm.shows(&pane, "› main.rs");
+    tm.keys(&pane, &["Space"]);
+    tm.shows(&pane, "Enter send");
+    tm.keys(&pane, &["Left"]);
+    tm.shows(&pane, "› main.rs");
+    tm.keys(&pane, &["Left", "ap"]);
+    tm.shows(&pane, "› map.rs");
+    tm.keys(&pane, &["Tab", "next"]);
+    tm.shows(&pane, "Find @map.rs next");
+    tm.keys(
+        &pane,
+        &["End", "Left", "Left", "Left", "Left", "Left", "Left"],
+    );
+    tm.shows(&pane, "› map.rs");
+    tm.keys(&pane, &["Tab", "!"]);
+    tm.shows(&pane, "Find @map.rs! next");
+    assert_eq!(orb.run(&["status"])["turns"], json!([]));
+}
+
+#[test]
+fn returning_to_a_path_preserves_punctuation_and_adjacent_references() {
+    let mut orb = Orb::new();
+    for file in ["alpha.txt", "beta.txt"] {
+        fs::write(orb.dir.join("work").join(file), "").unwrap();
+    }
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i", "See (@alp)", "Left", "Tab"]);
+    tm.shows(&pane, "See (@alpha.txt)");
+    tm.keys(&pane, &["C-u", "Try @alp,@bet done", "Home"]);
+    tm.keys(&pane, &["Right"; 8]);
+    tm.keys(&pane, &["Tab"]);
+    tm.shows(&pane, "Try @alpha.txt,@bet done");
+    tm.keys(&pane, &["Right"; 5]);
+    tm.keys(&pane, &["Tab"]);
+    tm.shows(&pane, "Try @alpha.txt,@beta.txt done");
+    assert_eq!(orb.run(&["status"])["turns"], json!([]));
+}
+
+#[test]
+fn escape_followed_immediately_by_left_moves_inside_the_path() {
+    let mut orb = Orb::new();
+    fs::write(orb.dir.join("work/alpha.txt"), "").unwrap();
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i", "Open @alp"]);
+    tm.shows(&pane, "› alpha.txt");
+    tm.keys(&pane, &["Escape", "Left", "Tab"]);
+    tm.shows(&pane, "Open @alpha.txt");
+    assert_eq!(orb.run(&["status"])["turns"], json!([]));
+}
+
+#[test]
+fn reentering_a_completed_reference_preserves_neighbors_and_undo() {
+    let mut orb = Orb::new();
+    for file in ["old.rs", "new.rs"] {
+        fs::write(orb.dir.join("work").join(file), "").unwrap();
+    }
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i", "@old", "Tab", "and @old", "Tab", "today"]);
+    tm.shows(&pane, "@old.rs and @old.rs today");
+    tm.keys(&pane, &["Home", "Right", "nw"]);
+    tm.shows(&pane, "› new.rs");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "@new.rs and @old.rs today");
+    tm.keys(&pane, &["C-z"]);
+    tm.shows(&pane, "@nwold.rs and @old.rs today");
+    tm.shows(&pane, "Enter send");
+    tm.keys(&pane, &["C-y", "!"]);
+    tm.shows(&pane, "@new.rs! and @old.rs today");
+    assert_eq!(orb.run(&["status"])["turns"], json!([]));
+}
+
+#[test]
+fn backspacing_the_separator_reopens_a_quoted_path_and_escape_stays_closed() {
+    let mut orb = Orb::new();
+    fs::write(orb.dir.join("work/Зима notes.md"), "").unwrap();
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i", "Read @зnt", "Tab"]);
+    tm.shows(&pane, "Read @\"Зима notes.md\"");
+    tm.shows(&pane, "Enter send");
+    tm.keys(&pane, &["BSpace"]);
+    tm.shows(&pane, "› Зима notes.md");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Enter send");
+    tm.keys(&pane, &["!"]);
+    tm.shows(&pane, "Read @\"Зима notes.md\"!");
+    tm.shows(&pane, "Enter send");
+    assert_eq!(orb.run(&["status"])["turns"], json!([]));
+}
+
+#[test]
 fn new_prompt_selects_relative_paths_without_creating_a_thread() {
     let mut orb = Orb::new();
     let root = orb.dir.join("work");
@@ -134,6 +246,10 @@ fn vim_insert_completes_in_the_current_directory_and_sends_only_the_path() {
     tm.shows(&pane, "Explain @inside.txt please");
     tm.shows(&pane, "INSERT");
     tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "NORMAL");
+    tm.keys(&pane, &["0", "w", "a"]);
+    tm.shows(&pane, "› inside.txt");
+    tm.keys(&pane, &["Tab", "Escape"]);
     tm.shows(&pane, "NORMAL");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "Waiting for you");

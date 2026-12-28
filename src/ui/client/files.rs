@@ -4,7 +4,11 @@ mod search;
 
 use super::{ClientWindow, Config, Key, KeyEvent, KeyModifiers, Screen, Theme, drafts, layout};
 use search::{Matches, Search};
-use std::path::{Path, PathBuf};
+use std::{
+    borrow::Cow,
+    ops::Range,
+    path::{Path, PathBuf},
+};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
@@ -13,6 +17,9 @@ pub(super) struct Picker {
     draft: Uuid,
     root: PathBuf,
     start: usize,
+    // Only the remaining part of this reference may be replaced to the
+    // right of the caret. Another pane can edit the same draft.
+    remainder: String,
     search: Search,
     shown: Matches,
     selected: usize,
@@ -21,14 +28,86 @@ pub(super) struct Picker {
 }
 
 fn boundary(prefix: &str) -> bool {
-    prefix
-        .chars()
-        .next_back()
-        .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'))
+    prefix.chars().next_back().is_none_or(|c| {
+        c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`' | ',' | ';')
+    })
+}
+
+// Match the quoting and escaping used by reference(). A quoted filename
+// can contain spaces, punctuation and even another word starting with @.
+fn quote_end(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some(i),
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+const TRAILING_PUNCTUATION: &[char] =
+    &[')', ']', '}', '"', '\'', '`', ',', ';', ':', '!', '?', '.'];
+
+fn unquoted_path(path: &str) -> &str {
+    // Keep commas in filenames, but split lists like @one,@two.
+    for (i, c) in path.char_indices() {
+        if c.is_whitespace() || (matches!(c, ',' | ';') && path[i + 1..].starts_with('@')) {
+            return &path[..i];
+        }
+    }
+    path
+}
+
+fn reference_at(text: &str, caret: usize) -> Option<Range<usize>> {
+    let line = text[..caret].rfind('\n').map_or(0, |i| i + 1);
+    for (offset, _) in text[line..caret].match_indices('@') {
+        let start = line + offset;
+        if !boundary(&text[..start]) {
+            continue;
+        }
+        let path = &text[start + 1..];
+        let end = if let Some(quoted) = path.strip_prefix('"')
+            && let Some(i) = quote_end(quoted.split('\n').next().unwrap())
+        {
+            start + 3 + i
+        } else {
+            let raw = unquoted_path(path).trim_end_matches(TRAILING_PUNCTUATION);
+            start + 1 + raw.len()
+        };
+        if caret <= end {
+            return Some(start..end);
+        }
+    }
+    None
+}
+
+fn query_at(prefix: &str) -> Option<Cow<'_, str>> {
+    let raw = prefix.strip_prefix('@')?;
+    if raw.len() > 1024 || raw.contains('\n') {
+        return None;
+    }
+    let Some(quoted) = raw.strip_prefix('"') else {
+        return (unquoted_path(raw) == raw).then_some(Cow::Borrowed(raw));
+    };
+    let inner = match quote_end(quoted) {
+        Some(i) if i + 1 == quoted.len() => &quoted[..i],
+        Some(_) => return None,
+        None => quoted,
+    };
+    Some(Cow::Owned(
+        inner.replace("\\\"", "\"").replace("\\\\", "\\"),
+    ))
 }
 
 fn reference(path: &str, suffix: &str) -> String {
-    let mut text = if path.contains(char::is_whitespace) || path.contains(['"', '\\']) {
+    let mut text = if unquoted_path(path) != path
+        || path.ends_with(TRAILING_PUNCTUATION)
+        || path.contains(['"', '\\'])
+    {
         format!("@\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
         format!("@{path}")
@@ -73,23 +152,74 @@ impl ClientWindow {
         Some((view, root))
     }
 
-    // Only a typed @ opens the picker. Restoring a draft, pasting a log or
-    // undoing a completion must never capture the next Enter.
-    pub(super) fn start_files(&mut self, config: &Config) -> std::io::Result<()> {
+    // Open on explicit input only. Redraws, pastes, undo and draft recovery
+    // must never capture Enter or reopen a dismissed picker.
+    pub(super) fn edit_composer(&mut self, config: &Config, key: KeyEvent) -> std::io::Result<()> {
+        let mut active = self.files.take();
+        let view = self.composer().expect("active composer");
+        let before = view.caret();
+        let separator = key.code == Key::Backspace
+            && active.is_none()
+            && view.text()[..before].ends_with(char::is_whitespace);
+        let normal = view.vim_mode() == Some("NORMAL");
+        view.key(key);
+        let caret = view.caret();
+        let moved = before != caret
+            && matches!(
+                key.code,
+                Key::Left | Key::Right | Key::Up | Key::Down | Key::Home | Key::End
+            );
+        let entered = normal && view.vim_mode() == Some("INSERT");
+        let typed = key.code == Key::Char('@')
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let erased = key.code == Key::Backspace && caret < before;
+
+        if let Some(p) = &mut active {
+            if moved {
+                let end = before + p.remainder.len();
+                let text = view.text();
+                if caret <= end
+                    && let Some(range) = reference_at(&text, caret)
+                    && range.start == p.start
+                {
+                    p.remainder = text[caret..range.end.min(end)].into();
+                } else {
+                    active = None;
+                }
+            } else if key.code == Key::Delete
+                && let Some(g) = p.remainder.graphemes(true).next()
+            {
+                p.remainder.drain(..g.len());
+            }
+        }
+        self.files = active;
+        self.sync_files(config);
+        if self.files.is_some() || !(typed || moved || entered || erased) {
+            return Ok(());
+        }
         let Some((view, root)) = self.file_context(config) else {
             return Ok(());
         };
         let text = view.text();
-        let Some(prefix) = text[..view.caret()]
-            .strip_suffix('@')
-            .filter(|s| boundary(s))
-        else {
+        // A newly typed @ or a removed space may be immediately before prose.
+        let input = if typed || separator {
+            &text[..caret]
+        } else {
+            &text
+        };
+        let Some(range) = reference_at(input, caret) else {
             return Ok(());
         };
-        self.files = Some(Picker {
+        let Some(query) = query_at(&text[range.start..caret]) else {
+            return Ok(());
+        };
+        let mut picker = Picker {
             draft: view.id(),
             root: root.into(),
-            start: prefix.len(),
+            start: range.start,
+            remainder: text[caret..range.end].into(),
             search: Search::start(root.into())?,
             shown: Matches {
                 scanning: true,
@@ -98,7 +228,9 @@ impl ClientWindow {
             selected: 0,
             manual: false,
             visible: false,
-        });
+        };
+        picker.update(&query);
+        self.files = Some(picker);
         Ok(())
     }
 
@@ -120,19 +252,14 @@ impl ClientWindow {
             return;
         }
         let text = view.text();
-        let Some(query) = text
-            .get(picker.start..view.caret())
-            .and_then(|s| s.strip_prefix('@'))
-        else {
+        let caret = view.caret();
+        let Some(query) = text.get(picker.start..caret).and_then(query_at) else {
             return;
         };
-        if query.contains(char::is_whitespace)
-            || query.len() > 1024
-            || !boundary(&text[..picker.start])
-        {
+        if !text[caret..].starts_with(&picker.remainder) || !boundary(&text[..picker.start]) {
             return;
         }
-        picker.update(query);
+        picker.update(&query);
         self.files = Some(picker);
     }
 
@@ -176,16 +303,31 @@ impl ClientWindow {
                     && let Some(path) = picker.shown.paths.get(picker.selected)
                 {
                     let start = picker.start;
+                    let remainder = std::mem::take(&mut picker.remainder);
                     let path = path.clone();
                     self.files = None;
                     if let Some(view) = self.composer() {
-                        let end = view.caret();
-                        let replacement = reference(&path, &view.text()[end..]);
+                        let text = view.text();
+                        let Some(suffix) = text[view.caret()..].strip_prefix(&remainder) else {
+                            return Ok(true);
+                        };
+                        let mut end = text.len() - suffix.len();
+                        // Keep typing after the separator at the end of the draft.
+                        if suffix == " " {
+                            end += 1;
+                        }
+                        let replacement = reference(&path, &text[end..]);
                         view.complete(start..end, replacement)?;
                     }
                 }
             }
-            Key::Char(_) | Key::Backspace
+            Key::Char(_)
+            | Key::Backspace
+            | Key::Delete
+            | Key::Left
+            | Key::Right
+            | Key::Home
+            | Key::End
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -350,6 +492,46 @@ fn path_label(path: &str, width: usize, candidates: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn returning_uses_the_prefix_for_search_and_the_entire_reference_for_replacement() {
+        let text = "read @one\ncompare (@src/α.rs), then @two";
+        let caret = text.find("α").unwrap();
+        let range = reference_at(text, caret).unwrap();
+        assert_eq!(query_at(&text[range.start..caret]).unwrap(), "src/");
+        assert_eq!(&text[range], "@src/α.rs");
+        for prefix in [
+            "joe@ma",
+            "https://@ma",
+            "@first ",
+            "@first\n",
+            "(@ma)",
+            "@ma,",
+            "",
+        ] {
+            assert!(reference_at(prefix, prefix.len()).is_none(), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_references_round_trip_escapes_and_spaces() {
+        let path = r#"dir/a "b"\c @notes.md"#;
+        let quoted = reference(path, " today");
+        let text = format!("See {quoted} today");
+        let end = 4 + quoted.len();
+        for caret in [5, text.find("notes").unwrap(), end - 1, end] {
+            assert_eq!(reference_at(&text, caret), Some(4..end));
+        }
+        assert_eq!(query_at(&quoted).unwrap(), path);
+        assert_eq!(reference_at(&text, end + 1), None);
+        assert_eq!(query_at(&text[4..end + 1]), None);
+        for path in ["data(1)", "file,@tag", "test!", "abc;@def", "a,b.rs"] {
+            let word = reference(path, " today");
+            let text = format!("{word}, today");
+            assert_eq!(reference_at(&text, word.len()), Some(0..word.len()));
+            assert_eq!(query_at(&word).unwrap(), path);
+        }
+    }
 
     #[test]
     fn references_quote_special_names_and_respect_text_after_the_caret() {
