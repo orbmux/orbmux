@@ -223,6 +223,7 @@ pub struct ThreadView {
     pub draft_selection: std::ops::Range<usize>,
     pub reply_parked: bool,
     pub selecting_command: bool,
+    pub selecting_file: bool,
     pub first_prompt: bool,
     pub reply_key: Option<char>,
     pub question_position: Option<(usize, usize)>,
@@ -734,6 +735,18 @@ impl ThreadView {
         keys: &[String],
     ) -> (Vec<String>, Option<(usize, usize)>) {
         let writing = self.draft.is_some() && !self.reply_parked;
+        if self.selecting_file
+            && let (Some(text), Some(caret)) = (&self.draft, self.draft_caret)
+        {
+            return super::layout::prompt_band_selected(
+                text,
+                caret,
+                self.draft_selection.clone(),
+                width,
+                height.saturating_sub(4).max(1),
+                theme,
+            );
+        }
         let (prompt, hint): (Cow<'_, str>, _) = match (self.draft.as_deref(), &body.anchor) {
             (Some(text), _) if self.selecting_command => (
                 text.into(),

@@ -422,6 +422,12 @@ impl View {
     pub fn insert(&self, text: &str) {
         self.edit(|doc, id| doc.insert(id, text));
     }
+    pub fn complete(&self, range: std::ops::Range<usize>, text: String) -> Result<()> {
+        let mut result = Ok(());
+        self.edit(|doc, id| result = doc.batch(id, &[(range, text)]));
+        result
+    }
+
     pub fn replace(&self, text: &str) {
         self.edit(|doc, id| doc.replace(id, text));
     }
