@@ -187,7 +187,9 @@ When the reader shows **Turn finished**, press `i` or `Enter` to reply, type you
 
 When Codex asks a question, the dashboard shows **Waiting for you** and a preview. Open the thread to see the question and its suggested answers. The arrow marks the question your reply will answer. If several asynchronous questions are open, the reader selects the newest one. Press `Tab` to switch questions before typing.
 
-Press `Enter` or `i` to start typing, then `Enter` to send. Your draft stays with the selected question even if another arrives. Suggested answers are shown as text. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
+Use `j`/`k` or `↓`/`↑` to highlight a suggested answer and press `Enter` to confirm. To type a reply, press `i` or choose **Write your own…**, then press `Enter`. While typing, `Esc` keeps your draft and returns to the choices. If there are no suggestions, `Enter` opens the editor. When Codex groups several questions in one request, Orbmux sends the answers together after you confirm the last one.
+
+Your draft stays with the selected question even if another arrives. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
 
 **Press `Ctrl+G` to edit a prompt, reply or answer in `$EDITOR`.** It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux, then press `Enter` to send or `F5` to park it.
 
