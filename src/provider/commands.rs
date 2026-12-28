@@ -18,6 +18,7 @@ use std::{
 };
 
 pub const PATH: &str = "/commands";
+pub const PREVIEW_PATH: &str = "/commands/preview";
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
 const DIRECTORY_COMMANDS: &[(&str, &str)] = &[
@@ -111,7 +112,7 @@ pub struct Invocation {
 }
 
 impl Invocation {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         if self.arguments.is_empty() {
             format!("/{}", self.name)
         } else {
@@ -137,6 +138,17 @@ pub(crate) struct CommandContext {
 }
 
 impl CommandContext {
+    pub(crate) fn draft(provider: Provider, directory: PathBuf, model: Option<String>) -> Self {
+        Self {
+            provider,
+            directory,
+            model,
+            effort: None,
+            plan_mode: None,
+            service_tier: None,
+        }
+    }
+
     pub(crate) fn new(state: &State, default: Provider) -> Self {
         let provider = state.provider_settings.provider.unwrap_or(default);
         let same_provider = state.provider_adapter == Some(provider)
@@ -260,7 +272,11 @@ impl Runtime {
         Ok(context)
     }
 
-    async fn command_menu(&self, context: &CommandContext, refresh: bool) -> Result<Menu> {
+    pub(crate) async fn command_menu(
+        &self,
+        context: &CommandContext,
+        refresh: bool,
+    ) -> Result<Menu> {
         let argv = self.config.worker_for(context.provider)?;
         tokio::time::timeout(TIMEOUT, self.command_cache.menu(context, &argv, refresh))
             .await

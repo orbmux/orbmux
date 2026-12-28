@@ -285,6 +285,8 @@ impl ClientWindow {
                     directory: directory.clone(),
                     return_to,
                     picker: None,
+                    confirmed_host: None,
+                    commands: None,
                     draft: self.drafts.attach(record.clone(), true),
                 };
             }

@@ -115,6 +115,7 @@ impl Binding {
         draft: &ParkDraft,
         host: &str,
         session: Option<&Session>,
+        explicit_directory: bool,
     ) -> Result<Self> {
         if let Some(private) = &draft.private_checkout {
             return Ok(Self::Git(ThreadCheckout {
@@ -124,9 +125,7 @@ impl Binding {
         }
         let start = session.and_then(|s| s.starting_directory(host));
         // An explicit /cd can recover even when the saved path is gone.
-        if draft.text.is_empty()
-            && let Some(path) = &draft.directory
-        {
+        if explicit_directory && let Some(path) = &draft.directory {
             return Ok(Self::Explicit(ThreadDirectory::resolve(
                 start.map_or(workspace, PathBuf::as_path),
                 path,

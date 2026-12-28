@@ -11,6 +11,9 @@ use std::{borrow::Cow, collections::HashSet};
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
+pub(super) const COMMAND_HINT: &str =
+    "↑/↓ choose | Tab complete | Enter select | Ctrl+R refresh | Esc cancel";
+
 /// Rows above and below the mandatory, expanding host transcript.
 #[derive(Clone, Default)]
 pub struct ReaderLayout {
@@ -748,10 +751,7 @@ impl ThreadView {
             );
         }
         let (prompt, hint): (Cow<'_, str>, _) = match (self.draft.as_deref(), &body.anchor) {
-            (Some(text), _) if self.selecting_command => (
-                text.into(),
-                "↑/↓ choose | Tab complete | Enter select | Ctrl+R refresh | Esc cancel",
-            ),
+            (Some(text), _) if self.selecting_command => (text.into(), COMMAND_HINT),
             (Some(text), _) if self.reply_parked => {
                 (text.into(), "i edit | Local draft | Enter send")
             }

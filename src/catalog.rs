@@ -572,6 +572,19 @@ impl Catalog {
         self.thread_checkouts.get(key).map(|t| &t.root)
     }
 
+    pub fn preview_directory(&self, binding: Binding) -> Result<PathBuf> {
+        let directory = match binding {
+            Binding::Directory(path) => return Ok(path),
+            Binding::Git(tree) => ThreadDirectory {
+                path: tree.root.clone(),
+                checkout: Some(tree),
+            },
+            Binding::Saved(directory) | Binding::Explicit(directory) => directory,
+        };
+        directory.check_private(&self.thread_checkouts, None)?;
+        Ok(directory.path)
+    }
+
     pub fn change_directory(&mut self, key: &str, directory: ThreadDirectory) -> Result<()> {
         let session = self.thread(key)?.feature_key();
         let (host, _) = address_parts(key)?;

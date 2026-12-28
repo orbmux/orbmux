@@ -3,6 +3,7 @@ mod command_line;
 mod decisions;
 mod drafts;
 mod files;
+mod first_commands;
 mod native;
 mod panels;
 mod panes;
@@ -271,6 +272,9 @@ struct Reader {
     answer_to: Option<PendingRequest>,
     selection: Option<decisions::Selection>,
     native: bool,
+    // A reader opened to write the first prompt resumes it after a setting.
+    // An existing reader opened for navigation keeps its normal key bindings.
+    compose_first: bool,
 }
 
 impl Reader {
@@ -344,68 +348,74 @@ impl Reader {
         if !self.view.selecting_command {
             return Ok(false);
         }
-        if key.code == Key::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.load_commands(api, true);
-            return Ok(true);
-        }
         let Some(text) = &mut self.view.draft else {
             return Ok(false);
         };
-        let menu = &mut self.commands;
-        match key.code {
-            Key::Up => menu.move_by(text, -1),
-            Key::Down => menu.move_by(text, 1),
-            Key::Enter | Key::Tab => match menu.choose(text, key.code == Key::Tab).await? {
-                commands::Choice::Edit(next) => {
-                    if let Some(view) = &self.composer {
-                        view.replace(&next);
-                    }
-                    *text = next;
-                }
-                commands::Choice::Run(command) => {
-                    self.validate_draft(api).await?;
-                    let submission = self
-                        .composer
-                        .as_ref()
-                        .map(drafts::View::begin)
-                        .transpose()?;
-                    let output: Result<String> = api::json(
-                        api.post(agent_commands::PATH)
-                            .query(&self.target())
-                            .json(&command)
-                            .timeout(agent_commands::TIMEOUT + Duration::from_secs(5)),
-                    )
-                    .await;
-                    let output = if let Some(ticket) = submission {
-                        ticket.finish(output)?
-                    } else {
-                        output?
-                    };
-                    // The footer already confirms Codex effort. A notice would move it up a row.
-                    if output.contains('\n') {
-                        self.command_output = Some(commands::Output::new(&command.name, output));
-                    } else if command.provider != Provider::Codex || command.name != "effort" {
-                        *notice = output;
-                    }
-                    self.detach_draft();
-                    self.refresh(api, true).await?;
-                    if self.native
-                        && self.view.first_prompt
-                        && self.data.can_configure
-                        && (command.provider == Provider::Codex
-                            || agent_commands::directory_command(&command.name))
-                    {
-                        self.begin_reply();
-                    }
-                }
-            },
-            Key::F(4 | 5) => {}
-            _ => {
-                menu.reset();
-                return Ok(false);
+        if key.code == Key::Esc
+            && self.view.first_prompt
+            && let Some(view) = &self.composer
+        {
+            if !view.vim_escape() {
+                view.replace("");
             }
+            return Ok(true);
+        }
+        match self.commands.key(text, key).await? {
+            commands::Choice::Ignore => return Ok(false),
+            commands::Choice::Handled => {}
+            commands::Choice::Refresh => self.load_commands(api, true),
+            commands::Choice::Edit(next) => {
+                if let Some(view) = &self.composer {
+                    view.replace(&next);
+                }
+                *text = next;
+            }
+            commands::Choice::Run(command) => self.run_command(api, command, notice).await?,
         }
         Ok(true)
+    }
+
+    async fn run_command(
+        &mut self,
+        api: &Api<'_>,
+        command: agent_commands::Invocation,
+        notice: &mut String,
+    ) -> Result<()> {
+        self.validate_draft(api).await?;
+        let submission = self
+            .composer
+            .as_ref()
+            .map(drafts::View::begin)
+            .transpose()?;
+        let output: Result<String> = api::json(
+            api.post(agent_commands::PATH)
+                .query(&self.target())
+                .json(&command)
+                .timeout(agent_commands::TIMEOUT + Duration::from_secs(5)),
+        )
+        .await;
+        let output = if let Some(ticket) = submission {
+            ticket.finish(output)?
+        } else {
+            output?
+        };
+        // The footer already confirms Codex effort. A notice would move it up a row.
+        if output.contains('\n') {
+            self.command_output = Some(commands::Output::new(&command.name, output));
+        } else if command.provider != Provider::Codex || command.name != "effort" {
+            *notice = output;
+        }
+        self.detach_draft();
+        self.refresh(api, true).await?;
+        if self.compose_first
+            && self.view.first_prompt
+            && self.data.can_configure
+            && (command.provider == Provider::Codex
+                || agent_commands::directory_command(&command.name))
+        {
+            self.begin_reply();
+        }
+        Ok(())
     }
 
     async fn refresh(&mut self, api: &Api<'_>, with_menu: bool) -> Result<()> {
@@ -775,13 +785,20 @@ enum Screen {
         draft: drafts::View,
         directory: PathBuf,
         picker: Option<HostChoice>,
+        confirmed_host: Option<String>,
+        commands: Option<Box<first_commands::NewCommands>>,
     },
     Thread(Box<Reader>),
 }
 
 struct HostChoice {
     host: String,
-    send: bool,
+    action: HostAction,
+}
+
+enum HostAction {
+    Park { send: bool },
+    Commands,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1370,6 +1387,7 @@ impl ClientWindow {
             answer_to,
             selection: None,
             native: self.native_reader.is_some(),
+            compose_first: self.native_reader.is_some(),
         };
         if valid {
             reader.sync_draft();
@@ -1732,13 +1750,14 @@ impl ClientWindow {
                     name,
                     directory,
                     draft,
+                    commands,
                     ..
                 } => match editor {
                     Ok(layout) => {
                         draft.set_vim(layout.vim);
                         compose_frame(
                             (name, directory),
-                            draft,
+                            (draft, commands.as_deref()),
                             self.files.is_none().then_some(&layout),
                             config,
                             (w, h),
@@ -2037,7 +2056,13 @@ impl ClientWindow {
         }
     }
 
-    async fn park(&mut self, api: &Api<'_>, config: &Config, send: bool) -> Result<()> {
+    async fn park(
+        &mut self,
+        api: &Api<'_>,
+        config: &Config,
+        send: bool,
+        command: Option<agent_commands::Invocation>,
+    ) -> Result<()> {
         let Screen::New {
             session,
             name,
@@ -2083,7 +2108,8 @@ impl ClientWindow {
             Some(path) => Some(path.to_owned()),
             None => local.then(|| directory.clone()),
         };
-        let empty = cd.is_some();
+        let command = command.filter(|_| cd.is_none());
+        let empty = cd.is_some() || command.is_some();
         let title = if empty {
             "New thread".into()
         } else {
@@ -2104,6 +2130,7 @@ impl ClientWindow {
             host: Some(host.into()),
             request_id: (!empty).then_some(request_id),
             empty_thread_id: empty.then_some(request_id),
+            for_command: command.is_some(),
             public_name: empty, // Only the fixed "New thread" title is independent of the draft.
         };
         let result =
@@ -2111,7 +2138,9 @@ impl ClientWindow {
                 .await
                 .and_then(|saved| {
                     ensure!(
-                        saved.execution_host == host && session_key(&saved) == *session,
+                        saved.execution_host == host
+                            && session_key(&saved) == *session
+                            && (!empty || saved.thread_id == request_id.to_string()),
                         "Unconfirmed placement · check :Drafts"
                     );
                     Ok(saved)
@@ -2126,7 +2155,23 @@ impl ClientWindow {
         if send || empty {
             self.open(api, address(&saved)).await?;
             if let Screen::Thread(reader) = &mut self.screen {
-                if empty {
+                reader.compose_first |= empty;
+                if let Some(command) = command {
+                    ensure!(
+                        reader.view.first_prompt
+                            && reader.data.can_configure
+                            && reader.begin_reply(),
+                        "Thread already has a prompt"
+                    );
+                    let view = reader.composer.as_ref().context("No active composer")?;
+                    ensure!(
+                        !view.has_text(),
+                        "Review the existing draft before running a command"
+                    );
+                    view.replace(&command.text());
+                    reader.sync_draft();
+                    reader.run_command(api, command, &mut self.notice).await?;
+                } else if empty {
                     self.notice = format!("Working directory · {}", reader.data.location);
                     reader.begin_reply();
                 } else {
@@ -2230,21 +2275,25 @@ impl ClientWindow {
             draft,
             directory,
             picker: None,
+            confirmed_host: None,
+            commands: None,
         };
         Ok(())
     }
 
     fn choose_provider(&mut self, config: &Config) {
         let (settings, default) = match &self.screen {
-            Screen::New { draft, picker, .. } => {
-                let default = match picker {
-                    Some(choice) => self
-                        .hosts
-                        .iter()
-                        .find(|h| h.host == choice.host)
-                        .and_then(|h| h.default_provider),
-                    None => config.children.is_empty().then_some(config.provider),
-                };
+            Screen::New {
+                draft,
+                picker,
+                confirmed_host,
+                ..
+            } => {
+                let host = picker
+                    .as_ref()
+                    .map(|p| p.host.as_str())
+                    .or(confirmed_host.as_deref());
+                let default = first_commands::host_default(config, &self.hosts, host);
                 (draft.placement().1, default)
             }
             Screen::Thread(reader)
@@ -2366,11 +2415,34 @@ impl ClientWindow {
                 super::provider::Action::Stay => return Ok(false),
                 super::provider::Action::Cancel => {}
                 super::provider::Action::Save(settings) => match previous.as_mut() {
-                    Screen::New { draft, .. } => draft.set_placement(&settings, None),
+                    Screen::New {
+                        draft, commands, ..
+                    } => {
+                        if let Some(menu) = commands
+                            && menu.host.is_some()
+                            && menu.picker.stale_filter(
+                                &draft.text(),
+                                settings.provider.or(menu.default_provider),
+                            )
+                        {
+                            draft.replace("/");
+                        }
+                        draft.set_placement(&settings, None);
+                    }
                     Screen::Thread(reader) => {
+                        let provider = settings.provider.or(reader.data.default_provider);
                         reader
                             .command(api, Control::ConfigureProvider { settings })
-                            .await?
+                            .await?;
+                        if reader.view.selecting_command
+                            && let Some(text) = &mut reader.view.draft
+                            && reader.commands.stale_filter(text, provider)
+                        {
+                            *text = "/".into();
+                            if let Some(view) = &reader.composer {
+                                view.replace(text);
+                            }
+                        }
                     }
                     _ => unreachable!("provider settings belong to a draft"),
                 },
@@ -2448,6 +2520,8 @@ impl ClientWindow {
         }
         if let Screen::New {
             picker: Some(choice),
+            draft,
+            confirmed_host,
             ..
         } = &mut self.screen
         {
@@ -2471,10 +2545,19 @@ impl ClientWindow {
                         choice.host.clone_from(&host.host);
                     }
                 }
-                Key::Enter => {
-                    let send = choice.send;
-                    self.park(api, config, send).await?;
-                }
+                Key::Enter => match choice.action {
+                    HostAction::Park { send } => self.park(api, config, send, None).await?,
+                    HostAction::Commands => {
+                        draft.set_placement(&draft.placement().1, Some(&choice.host));
+                        *confirmed_host = Some(choice.host.clone());
+                        if draft.text() == "/commands" {
+                            draft.replace("/");
+                        }
+                        if let Screen::New { picker, .. } = &mut self.screen {
+                            *picker = None;
+                        }
+                    }
+                },
                 Key::Esc => {
                     if let Screen::New { picker, .. } = &mut self.screen {
                         *picker = None;
@@ -2482,6 +2565,9 @@ impl ClientWindow {
                 }
                 _ => {}
             }
+            return Ok(false);
+        }
+        if self.new_command_key(api, config, key).await? {
             return Ok(false);
         }
         if self.composer().is_some() || self.editor().is_some() {
@@ -2534,11 +2620,11 @@ impl ClientWindow {
                             check_text(&draft.text())?;
                             *picker = Some(HostChoice {
                                 host: draft.placement().2.unwrap_or_else(|| config.host().into()),
-                                send,
+                                action: HostAction::Park { send },
                             });
                             self.refresh(api, config).await?;
                         } else {
-                            self.park(api, config, send).await?;
+                            self.park(api, config, send, None).await?;
                         }
                     }
                 }
@@ -2793,7 +2879,7 @@ impl ClientWindow {
 
 fn compose_frame(
     (session, workspace): (&str, &Path),
-    draft: &drafts::View,
+    (draft, menu): (&drafts::View, Option<&first_commands::NewCommands>),
     composer: Option<&ComposerLayout>,
     config: &Config,
     (w, h): (usize, usize),
@@ -2806,7 +2892,11 @@ fn compose_frame(
     let text = draft.text();
     let (_, settings, chosen) = draft.placement();
     let local = config.children.is_empty();
-    let provider = super::provider::description(&settings, local.then_some(config.provider));
+    let provider = super::provider::description(
+        &settings,
+        menu.and_then(|m| m.default_provider)
+            .or(local.then_some(config.provider)),
+    );
     let host = chosen.as_deref().unwrap_or(if local {
         config.host()
     } else {
@@ -2819,27 +2909,41 @@ fn compose_frame(
         ),
         clip(&format!("Provider · {provider}"), w),
         clip(&format!("Host · {host}"), w),
-        layout::muted(&clip(&workspace.display().to_string(), w)),
     ];
+    if chosen.as_deref().is_none_or(|name| name == config.host()) {
+        lines.push(layout::muted(&clip(&workspace.display().to_string(), w)));
+    }
     if h < 4 {
         let (session, gap, host) = layout::edges(session, host, w);
         lines[0] = layout::paint(&format!("{session}{gap}{host}"), theme.active_label.bold());
     }
     let mode = draft.vim_mode();
-    let hints = [
-        "Enter send",
-        "F5 draft",
-        "/cd <path> directory",
-        "F2 provider",
-        "Ctrl+G editor",
-        "Esc keep",
-        "Ctrl+O commands",
-    ]
-    .into_iter()
-    .filter(|hint| {
-        !matches!(mode, Some("INSERT" | "VISUAL")) || !matches!(*hint, "Enter send" | "Esc keep")
-    })
-    .map(String::from);
+    let hints: &[&str] = match menu {
+        Some(menu) if menu.host.is_none() => &[
+            "Enter choose host for commands",
+            "F2 provider",
+            "Esc cancel",
+        ],
+        Some(_) => &[super::thread::COMMAND_HINT, "F2 provider"],
+        None => &[
+            "Enter send",
+            "F5 draft",
+            "/ commands",
+            "/cd <path> directory",
+            "F2 provider",
+            "Ctrl+G editor",
+            "Esc keep",
+            "Ctrl+O commands",
+        ],
+    };
+    let hints = hints
+        .iter()
+        .copied()
+        .filter(|hint| {
+            !matches!(mode, Some("INSERT" | "VISUAL"))
+                || !matches!(*hint, "Enter send" | "Esc keep")
+        })
+        .map(String::from);
     let footer: Vec<_> = fields(hints, w)
         .iter()
         .map(|line| layout::muted(line))
@@ -2847,6 +2951,14 @@ fn compose_frame(
     let (above, below) = composer
         .map(|c| c.surround(&footer, mode, w, h.saturating_sub(5), true))
         .unwrap_or_default();
+    let suggestions = menu
+        .filter(|m| m.host.is_some())
+        .map(|m| {
+            let room = h.saturating_sub(above.len() + below.len() + 1).min(5);
+            m.picker.rows(&text, w, room, theme)
+        })
+        .unwrap_or_default();
+    let h = h - suggestions.len();
     lines.truncate(h.saturating_sub(above.len() + below.len() + 1));
     let room = h - lines.len() - above.len() - below.len();
     let (prompt, cursor) =
@@ -2861,6 +2973,7 @@ fn compose_frame(
     }
     lines.extend(above);
     lines.extend(prompt);
+    lines.extend(suggestions);
     lines.extend(below);
     (lines, cursor.map(|(row, col)| (start + row, col)))
 }
@@ -3042,9 +3155,7 @@ pub async fn run_view(
             view.focus();
         }
 
-        if let Screen::Thread(reader) = &mut panes.active().screen {
-            reader.sync_commands(api).await;
-        }
+        let loading_commands = panes.active().sync_commands(api, config).await;
         for pane in &mut panes.items {
             pane.app.parallax.set_window(window.as_ref());
         }
@@ -3079,9 +3190,7 @@ pub async fn run_view(
         if app.files.as_ref().is_some_and(files::Picker::loading) {
             poll_for = poll_for.min(Duration::from_millis(12));
         }
-        if refreshing
-            || matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
-        {
+        if refreshing || loading_commands {
             poll_for = poll_for.min(Duration::from_millis(40));
         }
         let input = if let Some((event, original)) = deferred.take() {
