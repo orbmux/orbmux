@@ -1,8 +1,10 @@
 //! The execution orb owns each provider from the durable claim through cleanup.
 use crate::{
     config::Config,
+    model::lifecycle::RequestId,
     model::{Control, ProviderEvent, Report, State, TeammateReport, now},
     provider::{OperatorReply, Provider, Request},
+    questions::Question,
     store::Store,
 };
 use anyhow::{Context, Result, ensure};
@@ -38,6 +40,9 @@ pub struct Threads {
 
 struct ActiveTurn {
     id: String,
+    // The durable request keeps its readable transcript. Choices only apply
+    // while this provider can still receive a reply.
+    questions: HashMap<RequestId, Vec<Question>>,
     stop: watch::Sender<bool>,
     replies: Option<mpsc::Sender<OperatorReply>>,
     status: broadcast::Sender<TeammateReport>,
@@ -127,6 +132,15 @@ impl Threads {
             .and_then(|turn| turn.replies.clone())
     }
 
+    pub fn questions(&self, key: &str) -> Vec<(RequestId, Vec<Question>)> {
+        self.active
+            .get(key)
+            .into_iter()
+            .flat_map(|turn| &turn.questions)
+            .map(|(id, questions)| (id.clone(), questions.clone()))
+            .collect()
+    }
+
     pub fn control(&mut self, key: &str, action: Control) -> Result<Option<watch::Sender<bool>>> {
         match &action {
             Control::RenameThread { name } => {
@@ -173,6 +187,7 @@ impl Threads {
             key.to_owned(),
             ActiveTurn {
                 id: request.turn_id.clone(),
+                questions: HashMap::new(),
                 stop,
                 replies: (!matches!(provider, Provider::Command | Provider::Pi)
                     || request.input.pi_command)
@@ -188,13 +203,17 @@ impl Threads {
         }))
     }
 
-    fn observe(&mut self, request: &Request, event: ProviderEvent) -> Result<Option<Uuid>> {
-        ensure!(
-            self.active
-                .get(&request.thread)
-                .is_some_and(|t| t.id == request.turn_id && !*t.stop.borrow()),
-            "this provider turn is no longer active"
-        );
+    fn observe(
+        &mut self,
+        request: &Request,
+        event: ProviderEvent,
+        questions: &[Question],
+    ) -> Result<Option<Uuid>> {
+        let turn = self
+            .active
+            .get_mut(&request.thread)
+            .filter(|t| t.id == request.turn_id && !*t.stop.borrow())
+            .context("this provider turn is no longer active")?;
         if let ProviderEvent::PeerMessage { message, .. } = &event {
             crate::a2a::test_requests::check_target(&self.store.data, &request.thread, message)?;
         }
@@ -223,8 +242,23 @@ impl Threads {
             }
             return Ok(None);
         }
-        self.store
-            .edit_thread(&request.thread, |s| s.apply(&request.turn_id, event))
+        let request_id = match &event {
+            ProviderEvent::Request { id, .. }
+            | ProviderEvent::AsyncQuestion { id, .. }
+            | ProviderEvent::RequestResolved { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        let result = self
+            .store
+            .edit_thread(&request.thread, |s| s.apply(&request.turn_id, event))?;
+        if let Some(id) = request_id {
+            if questions.is_empty() {
+                turn.questions.remove(&id);
+            } else {
+                turn.questions.insert(id, questions.to_vec());
+            }
+        }
+        Ok(result)
     }
 
     fn finish(&mut self, request: &Request, result: &Result<Option<Report>>) -> Result<()> {
@@ -404,9 +438,14 @@ impl Runtime {
         Ok(())
     }
 
-    async fn save_event(&self, request: &Request, event: ProviderEvent) -> Result<Option<Uuid>> {
+    async fn save_event(
+        &self,
+        request: &Request,
+        event: ProviderEvent,
+        questions: Vec<Question>,
+    ) -> Result<Option<Uuid>> {
         loop {
-            match self.lock().observe(request, event.clone()) {
+            match self.lock().observe(request, event.clone(), &questions) {
                 Err(e) if storage_error(&e) => eprintln!("saving provider event: {e:#}"),
                 result => return result,
             }
@@ -437,8 +476,8 @@ impl Runtime {
             catch_up: Vec::new().into_iter(),
         };
         let command = self.config.worker_for(request.provider)?;
-        crate::provider::run(&command, request, replies, status, |event| {
-            self.save_event(request, event)
+        crate::provider::run(&command, request, replies, status, |event, questions| {
+            self.save_event(request, event, questions)
         })
         .await
     }
@@ -543,7 +582,7 @@ mod tests {
             },
             serde_json::from_str(r#"{"event":"readings","context_used":123}"#)?,
         ] {
-            threads.observe(&launch.request, event)?;
+            threads.observe(&launch.request, event, &[])?;
         }
         let thread = threads.store.data.thread(key)?;
         let history = serde_json::to_value(&thread.history)?;
@@ -808,7 +847,8 @@ mod tests {
                         ProviderEvent::Submitted {
                             key: "late".into(),
                             text: "late result".into()
-                        }
+                        },
+                        &[],
                     )
                     .is_err()
             );

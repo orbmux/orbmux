@@ -6,8 +6,9 @@ use crate::{
     catalog::{ParkDraft, Session, SessionName},
     config::{Config, address_parts},
     hosts::{self, Placement},
-    model::{Control, State as ThreadState, ThreadSummary},
+    model::{Control, State as ThreadState, ThreadSummary, lifecycle::RequestId},
     provider::{Decision, OperatorReply, RequestReply, commands},
+    questions::Question,
     runtime::{Runtime, storage_error},
     sessions::{archive, delete, directory},
     worktrees::{
@@ -78,6 +79,8 @@ struct ThreadView {
     reader_revision: Option<uuid::Uuid>,
     peers: Vec<String>,
     summary: ThreadSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_questions: Vec<(RequestId, Vec<Question>)>,
     default_provider: crate::model::Provider,
     #[serde(skip_serializing_if = "Option::is_none")]
     command_menu: Option<commands::Menu>,
@@ -125,7 +128,7 @@ async fn status(
     Query(selection): Query<hosts::ThreadTarget>,
 ) -> std::result::Result<Json<ThreadView>, HttpError> {
     let key = selection.thread.as_ref().unwrap_or(&host.config.thread);
-    let (mut thread, reader_revision, summary, peers, directory, root) = {
+    let (mut thread, reader_revision, summary, peers, directory, root, pending_questions) = {
         let mut threads = host.lock();
         let store = &mut threads.store;
         let revision = selection
@@ -142,6 +145,11 @@ async fn status(
             current.peers(),
             current.context.directory.clone(),
             store.data.checkout_root(key).cloned(),
+            if changed && selection.reader {
+                threads.questions(key)
+            } else {
+                Vec::new()
+            },
         )
     };
     if let Some(thread) = &mut thread {
@@ -184,6 +192,7 @@ async fn status(
         reader_revision,
         peers,
         summary,
+        pending_questions,
         default_provider: host.config.provider,
         command_menu,
         status_label,

@@ -1,4 +1,5 @@
 //! A viewing client's thread reader and inline composer.
+use super::answers::Answers;
 use super::layout::{
     Theme, clip, edges, fields, gutter, inline, inset, muted, padded, paint, prompt_band, wrap,
 };
@@ -215,6 +216,7 @@ struct ToolExpansion {
 /// Keep one view per thread and viewing client. New snapshots can reuse its draft and scroll.
 #[derive(Default)]
 pub struct ThreadView {
+    pub answers: Vec<Answers>,
     pub composer: ComposerLayout,
     pub can_configure: bool,
     pub mode: Option<&'static str>,
@@ -232,6 +234,16 @@ pub struct ThreadView {
 }
 
 impl ThreadView {
+    pub fn answers_for(&self, summary: &ThreadSummary) -> Option<&Answers> {
+        let request = summary.pending_request.as_ref()?;
+        self.answers.iter().find(|a| a.request == *request)
+    }
+
+    fn answer_position(&self, summary: &ThreadSummary) -> Option<(usize, usize)> {
+        self.answers_for(summary)
+            .map(|a| a.position(self.draft.is_some()))
+    }
+
     /// Deliberate scroll positions stay on their entry across stream edits.
     pub fn scroll_anchor(&self) -> Option<(usize, usize)> {
         match self.position {
@@ -352,6 +364,7 @@ impl ThreadView {
             && body.theme == theme
             && body.expansion == self.expansion
             && body.question_position == self.question_position
+            && body.answer_position == self.answer_position(summary)
         {
             return self.viewport(summary, Some(body), (width, height), theme, keys, layout);
         }
@@ -500,7 +513,12 @@ impl ThreadView {
         frame.page_rows = available;
         frame.max_top = transcript.lines.len().saturating_sub(available);
         frame.top = match self.position {
-            Position::Open => transcript.anchor_row.unwrap_or(frame.max_top),
+            Position::Open => {
+                let top = transcript.anchor_row.unwrap_or(frame.max_top);
+                transcript.selection.as_ref().map_or(top, |rows| {
+                    rows.end.saturating_sub(available).clamp(top, rows.start)
+                })
+            }
             Position::At { entry, line } => transcript.row_of(entry, line),
             Position::Bottom => frame.max_top,
         }
@@ -556,6 +574,8 @@ impl ThreadView {
             theme,
             expansion: self.expansion.clone(),
             question_position: self.question_position,
+            answer_position: self.answer_position(s),
+            selection: None,
             lines: Vec::new(),
             blocks: Vec::new(),
             anchor: Anchor::Latest,
@@ -638,19 +658,12 @@ impl ThreadView {
                         r.turn_id == request.turn_id && r.id == request.id && r.kind == request.kind
                     });
                     if let Some(r) = current {
-                        body.focus(Anchor::Request(r.clone()));
+                        self.pending(&mut body, s, r);
+                    } else {
+                        let (rows, _) =
+                            request_lines(request, false, None, &s.execution_host, width);
+                        body.lines.extend(rows);
                     }
-                    let (rows, heading) = request_lines(
-                        current.unwrap_or(request),
-                        current.is_some(),
-                        self.question_position,
-                        &s.execution_host,
-                        width,
-                    );
-                    if current.is_some() {
-                        body.heading_rows = heading;
-                    }
-                    body.lines.extend(rows);
                 }
                 Entry::Result { id, text, findings } => {
                     let review = s.pending_request.is_none()
@@ -703,16 +716,7 @@ impl ThreadView {
             && body.anchor_row.is_none()
         {
             body.begin_entry(entries.len());
-            body.focus(Anchor::Request(pending.clone()));
-            let (rows, heading) = request_lines(
-                pending,
-                true,
-                self.question_position,
-                &s.execution_host,
-                width,
-            );
-            body.heading_rows = heading;
-            body.lines.extend(rows);
+            self.pending(&mut body, s, pending);
         } else if ((entries.is_empty() && s.status != Status::Working)
             || (s.status == Status::Failed && !matches!(entries.last(), Some(Entry::Failed(_))))
             || (s.status == Status::Interrupted
@@ -723,6 +727,30 @@ impl ThreadView {
             body.lines.extend(wrap(activity, width));
         }
         body
+    }
+
+    fn pending(&self, body: &mut Transcript, summary: &ThreadSummary, request: &PendingRequest) {
+        body.focus(Anchor::Request(request.clone()));
+        if let Some(answers) = self.answers_for(summary) {
+            body.selection = Some(answers.render(
+                &mut body.lines,
+                &summary.execution_host,
+                self.question_position,
+                body.width,
+                body.theme,
+                self.draft.is_some(),
+            ));
+        } else {
+            let (rows, heading) = request_lines(
+                request,
+                true,
+                self.question_position,
+                &summary.execution_host,
+                body.width,
+            );
+            body.heading_rows = heading;
+            body.lines.extend(rows);
+        }
     }
 
     fn footer(
@@ -757,6 +785,9 @@ impl ThreadView {
             }
             (Some(text), _) if matches!(self.mode, Some("INSERT" | "VISUAL")) => {
                 (text.into(), "F5 draft")
+            }
+            (Some(text), _) if self.answers_for(s).is_some_and(|a| !a.last()) => {
+                (text.into(), "Enter next | F5 draft | Esc keep")
             }
             (Some(text), _) => (text.into(), "Enter send | F5 draft | Esc keep"),
             (_, Anchor::Request(r)) if r.kind == RequestKind::Approval => {
@@ -795,6 +826,28 @@ impl ThreadView {
             _ => hint.into(),
         };
         let mut hints = vec![hint];
+        if self.draft.is_none()
+            && let Some(answers) = self.answers_for(s)
+        {
+            let action = if answers.choice().is_none() {
+                "write"
+            } else if answers.last() {
+                "send"
+            } else {
+                "next"
+            };
+            let reply = self.reply_key.unwrap_or('i');
+            let movement = if matches!(reply, 'j' | 'k') {
+                "↑/↓"
+            } else {
+                "j/k"
+            };
+            hints = vec![
+                format!("{movement} choose"),
+                format!("Enter {action}"),
+                format!("{reply} answer"),
+            ];
+        }
         if writing {
             hints.push("Ctrl+G editor".into());
             hints.push("Ctrl+O commands".into());
@@ -817,8 +870,17 @@ impl ThreadView {
         };
         let mut hints = fields(hints, width);
         let request = matches!(body.anchor, Anchor::Request(_));
-        // Reserve room for the request heading, question, two choices and status.
-        let reserve = if request { 5 } else { 4 };
+        // Give answer rows (including free text) priority over secondary hints.
+        let reserve = if body.selection.is_some()
+            && !writing
+            && let Some(rows) = body.anchor_rows()
+        {
+            rows.len() + 1
+        } else if request {
+            5
+        } else {
+            4
+        };
         if request {
             let key_rows = height.saturating_sub(reserve + 1).max(1);
             if tail.len() + hints.len() > key_rows {
@@ -872,6 +934,8 @@ struct Transcript {
     theme: Theme,
     expansion: ToolExpansion,
     question_position: Option<(usize, usize)>,
+    answer_position: Option<(usize, usize)>,
+    selection: Option<std::ops::Range<usize>>,
     lines: Vec<String>,
     blocks: Vec<Block>,
     anchor: Anchor,
@@ -903,13 +967,20 @@ impl Transcript {
         (block.row + line).min(end.saturating_sub(1))
     }
 
-    fn anchor_visible(&self, top: usize, available: usize) -> bool {
-        let Some(start) = self.anchor_row else {
-            return true;
-        };
+    fn anchor_rows(&self) -> Option<std::ops::Range<usize>> {
+        let start = self.anchor_row?;
         let next = self.blocks.partition_point(|b| b.row <= start);
         let end = self.blocks.get(next).map_or(self.lines.len(), |b| b.row);
-        available > 0 && start + self.heading_rows < top + available && top < end
+        Some(start..end)
+    }
+
+    fn anchor_visible(&self, top: usize, available: usize) -> bool {
+        if let Some(rows) = &self.selection {
+            return (top..top + available).contains(&rows.start);
+        }
+        self.anchor_rows().is_none_or(|rows| {
+            available > 0 && rows.start + self.heading_rows < top + available && top < rows.end
+        })
     }
 
     fn focus(&mut self, anchor: Anchor) {
