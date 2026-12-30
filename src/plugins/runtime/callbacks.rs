@@ -4,6 +4,7 @@ use super::{
     Action, CallbackErrors, PickerRow, Plugin, Request, StatusCounts, Summary, View,
     api::{Callback, Pending},
     config, dashboard,
+    pickers::Candidates,
 };
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -50,9 +51,25 @@ impl Callbacks<'_> {
         callback: &Callback,
         snapshot: Option<Arc<dashboard::Snapshot>>,
     ) -> Result<Outcome> {
+        self.invoke_with(label, callback, snapshot, ())
+    }
+
+    pub(super) fn select(&self, callback: &Callback, id: &str) -> Result<Option<Request>> {
+        let (request, _) = self.invoke_with("picker.on_select", callback, None, id)?;
+        Ok(request)
+    }
+
+    fn invoke_with(
+        &self,
+        label: &str,
+        callback: &Callback,
+        snapshot: Option<Arc<dashboard::Snapshot>>,
+        args: impl mlua::IntoLuaMulti,
+    ) -> Result<Outcome> {
         let p = self.plugin;
-        let (pending, action) = dashboard::run(&p.lua, snapshot, true, || p.invoke(callback))
-            .map_err(|error| self.errors.capture(p, label, callback, error, None))?;
+        let (pending, action) =
+            dashboard::run(&p.lua, snapshot, true, || p.invoke_with(callback, args))
+                .map_err(|error| self.errors.capture(p, label, callback, error, None))?;
         let request = match pending {
             None => None,
             Some(Pending::Ready(request)) => Some(request),
@@ -70,11 +87,11 @@ impl Callbacks<'_> {
         })
     }
 
-    pub fn pick(&self, items: &Callback, rows: &[Summary], query: &str) -> Result<Vec<PickerRow>> {
+    pub fn pick(&self, items: &Callback, rows: Candidates, query: &str) -> Result<Vec<PickerRow>> {
         self.plugin.pick(items, rows, query).map_err(|error| {
             self.errors.capture(
                 self.plugin,
-                "thread_picker.items",
+                &format!("{}.items", rows.kind().api()),
                 items,
                 error,
                 Some(query),

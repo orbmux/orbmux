@@ -143,7 +143,15 @@ impl Worker {
                     }
                 }
                 View::Threads { filter, .. } => out.local.push(self.entry(owner, "filter", filter)),
-                View::Picker { items, .. } => out.local.push(self.entry(owner, "picker", items)),
+                View::Picker {
+                    items, on_select, ..
+                } => {
+                    out.local.push(self.entry(owner, "picker", items));
+                    if let Some(select) = on_select {
+                        out.local
+                            .push(self.entry(owner, "picker.on_select", select));
+                    }
+                }
             }
         }
         for (lhs, binding) in &self.info.keys {

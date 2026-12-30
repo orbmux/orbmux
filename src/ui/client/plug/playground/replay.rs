@@ -77,6 +77,9 @@ impl Playground {
         let target = if self.state.reading {
             Some(self.state.thread.address().to_owned())
         } else if let Some(panel) = &self.state.panel {
+            if panel.kind() != PickerKind::Thread || panel.pending || panel.awaiting_selection {
+                return Err(anyhow::anyhow!("Select a synthetic thread first"));
+            }
             panel.rows.get(panel.selected).cloned()
         } else {
             // Offline cards remain valid destinations for host reconnect.

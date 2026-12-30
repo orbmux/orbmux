@@ -20,6 +20,7 @@ mod instances;
 mod lifecycle;
 mod location;
 mod payload;
+mod pickers;
 pub(crate) mod playground;
 mod previews;
 pub(crate) mod reader;
@@ -50,6 +51,8 @@ pub use diagnostics::Message;
 use instances::Instances;
 pub use instances::validate;
 pub use location::Location;
+use pickers::Candidates;
+pub use pickers::{PickerKind, PickerTab};
 pub use previews::Access;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -210,6 +213,8 @@ pub enum Job {
     Events(u64, Vec<Event>),
     Filter(Route, u64, Vec<Summary>),
     Pick(Route, u64, Vec<Summary>, String),
+    PickTabs(Route, u64, Vec<PickerTab>, String),
+    PickSelect(Route, u64, String),
     BufferKey(Route, u64, BufferKey),
     MoveBuffer(Route, u64, u64),
     Canvas(Route, u64, canvas::Input),
@@ -261,7 +266,7 @@ pub enum Reply {
     Navigate(Route, Navigation),
     Open(Route, u64, String, String),
     Filtered(Route, u64, Vec<String>),
-    PickerOpen(Route, u64, String, String, String, String),
+    PickerOpen(Route, u64, String, String, String, String, PickerKind),
     PickerRows(Route, u64, Vec<PickerRow>),
     BufferOpen(Route, u64, Box<BufferSpec>),
     BufferEdit(Route, u64, u64, Option<String>),
@@ -485,6 +490,8 @@ struct Panel {
     pane: u64,
     owner: String,
     view: View,
+    // A custom selection belongs to one accepted query in one pane.
+    choices: Option<(Route, BTreeSet<String>)>,
     // None is an overlay, "" is the standalone root. Named attachment
     // windows keep their layout prefix so identical local names stay apart.
     dashboard: Option<String>,
@@ -559,6 +566,8 @@ impl Worker {
             | Job::Key(r, _)
             | Job::Filter(r, ..)
             | Job::Pick(r, ..)
+            | Job::PickTabs(r, ..)
+            | Job::PickSelect(r, ..)
             | Job::BufferKey(r, ..)
             | Job::MoveBuffer(r, ..)
             | Job::Canvas(r, ..)
@@ -646,8 +655,14 @@ impl Worker {
                 }
                 Ok(())
             }
-            Job::Filter(route, id, rows) => self.refresh(route, id, &rows, None),
-            Job::Pick(route, id, rows, query) => self.refresh(route, id, &rows, Some(&query)),
+            Job::Filter(route, id, rows) => self.filter(route, id, &rows),
+            Job::Pick(route, id, rows, query) => {
+                self.pick(route, id, Candidates::Threads(&rows), &query)
+            }
+            Job::PickTabs(route, id, tabs, query) => {
+                self.pick(route, id, Candidates::Tabs(&tabs), &query)
+            }
+            Job::PickSelect(route, id, key) => self.pick_select(route, id, key),
             Job::BufferKey(route, id, input) => self.buffer_key(route, id, input, None),
             Job::MoveBuffer(route, id, destination) => {
                 // Only the client can allocate a sibling. This job precedes
@@ -1241,6 +1256,7 @@ impl Worker {
                 title,
                 prompt,
                 query,
+                kind,
                 ..
             } => Reply::PickerOpen(
                 route,
@@ -1249,6 +1265,7 @@ impl Worker {
                 prompt.clone(),
                 query.clone(),
                 owner.clone(),
+                *kind,
             ),
         };
         // A pane owns one dashboard independently of any overlay. Ordinary
@@ -1264,6 +1281,7 @@ impl Worker {
                 pane: route.pane,
                 owner,
                 view,
+                choices: None,
                 dashboard,
             },
         );
@@ -1313,22 +1331,15 @@ impl Worker {
         Ok(())
     }
 
-    fn refresh(&self, route: Route, id: u64, rows: &[Summary], query: Option<&str>) -> Result<()> {
+    fn filter(&self, route: Route, id: u64, rows: &[Summary]) -> Result<()> {
         let panel = self.panels.get(&id).context("panel closed")?;
         ensure!(panel.pane == route.pane, "wrong panel");
         let callbacks = self.callbacks(&panel.owner)?;
-        let reply = match (&panel.view, query) {
-            (View::Threads { filter, .. }, None) => {
-                let matches = callbacks.filter(filter, rows)?;
-                Reply::Filtered(route, id, matches)
-            }
-            (View::Picker { items, .. }, Some(query)) => {
-                let matches = callbacks.pick(items, rows, query)?;
-                Reply::PickerRows(route, id, matches)
-            }
-            _ => anyhow::bail!("wrong panel type"),
+        let View::Threads { filter, .. } = &panel.view else {
+            anyhow::bail!("wrong panel type");
         };
-        let _ = self.tx.send(reply);
+        let matches = callbacks.filter(filter, rows)?;
+        let _ = self.tx.send(Reply::Filtered(route, id, matches));
         Ok(())
     }
 

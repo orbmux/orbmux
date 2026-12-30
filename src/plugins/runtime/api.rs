@@ -1,7 +1,7 @@
 //! All callback handles stay beside their owning VM on the worker.
 use super::{
-    MAX_TEXT, Navigation, Node, PickerRow, StatusCounts, Summary, Team, TeamMember, buffers,
-    config, lua, plain, source,
+    MAX_TEXT, Navigation, Node, PickerKind, PickerRow, StatusCounts, Summary, Team, TeamMember,
+    buffers, config, lua, pickers::Candidates, plain, source,
 };
 use anyhow::{Context, Result, ensure};
 use mlua::{FromLua, Function, Lua, LuaSerdeExt, SerializeOptions, Table, Value};
@@ -60,6 +60,8 @@ pub(super) enum View {
         prompt: String,
         query: String,
         items: Callback,
+        kind: PickerKind,
+        on_select: Option<Callback>,
     },
 }
 
@@ -158,7 +160,7 @@ pub(super) fn text(value: &Value) -> Result<mlua::BorrowedStr<'_>> {
     Ok(s.to_str()?)
 }
 
-fn picker(options: &Table) -> Result<View> {
+fn picker(options: &Table, kind: PickerKind) -> Result<View> {
     let field = |name: &str, default: Option<&str>| -> Result<String> {
         let value = options.raw_get::<Value>(name)?;
         if value.is_nil()
@@ -169,6 +171,16 @@ fn picker(options: &Table) -> Result<View> {
         Ok(plain(&text(&value).with_context(|| name.to_owned())?))
     };
     Ok(View::Picker {
+        kind,
+        on_select: if kind == PickerKind::Custom {
+            Some(
+                options
+                    .raw_get("on_select")
+                    .context("on_select must be a function")?,
+            )
+        } else {
+            None
+        },
         title: field("title", None)?,
         prompt: field("prompt", Some("> "))?,
         query: field("query", Some(""))?,
@@ -410,20 +422,23 @@ fn install_api(lua: &Lua) -> Result<()> {
             request(lua, Request::Open(View::Threads { title, filter }))
         })?,
     )?;
-    ui.set(
-        "thread_picker",
-        lua.create_function(|lua, options: Table| {
-            let view = picker(&options)
-                .map_err(|e| mlua::Error::runtime(format!("thread_picker: {e:#}")))?;
-            request(lua, Request::Open(view))
-        })?,
-    )?;
+    for kind in [PickerKind::Thread, PickerKind::Tab, PickerKind::Custom] {
+        let name = kind.api();
+        ui.set(
+            name,
+            lua.create_function(move |lua, options: Table| {
+                let view = picker(&options, kind)
+                    .map_err(|e| mlua::Error::runtime(format!("{name}: {e:#}")))?;
+                request(lua, Request::Open(view))
+            })?,
+        )?;
+    }
     orb.set("ui", ui)?;
     lua.globals().set("orb", orb)?;
     Ok(())
 }
 
-fn position(value: &Value) -> Option<usize> {
+pub(super) fn position(value: &Value) -> Option<usize> {
     value
         .as_integer()
         .and_then(|i| usize::try_from(i).ok())
@@ -460,9 +475,9 @@ pub(super) fn thread_at<'a>(rows: &'a [Summary], value: &Value) -> Result<(usize
     Ok((index, row))
 }
 
-fn picker_row(item: &Value, rows: &[Summary]) -> Result<PickerRow> {
+fn picker_row(item: &Value, rows: Candidates) -> Result<PickerRow> {
     let item = item.as_table().context("expected a table")?;
-    let (_, row) = thread_at(rows, &item.raw_get("index")?)?;
+    let address = rows.identity(item)?;
     let raw = item.raw_get("label")?;
     let raw = text(&raw).context("label")?;
     let length = raw.chars().count();
@@ -492,7 +507,7 @@ fn picker_row(item: &Value, rows: &[Summary]) -> Result<PickerRow> {
         preview.push(plain(&text(&line).context("preview")?));
     }
     Ok(PickerRow {
-        address: row.address(),
+        address,
         label,
         highlights,
         preview,
@@ -587,11 +602,20 @@ impl Plugin {
         })
     }
 
+    #[cfg(test)]
     pub fn invoke(&self, callback: &Callback) -> Result<Option<Pending>> {
+        self.invoke_with(callback, ())
+    }
+
+    pub(super) fn invoke_with(
+        &self,
+        callback: &Callback,
+        args: impl mlua::IntoLuaMulti,
+    ) -> Result<Option<Pending>> {
         lua::reset_budget(&self.lua)?;
         self.lua.set_app_data(None::<Pending>);
         self.lua.set_app_data(buffers::Declarations::default());
-        let result = super::storage::run(&self.lua, None, || callback.function.call::<()>(()));
+        let result = super::storage::run(&self.lua, None, || callback.function.call::<()>(args));
         self.lua.remove_app_data::<buffers::Declarations>();
         let request = self.lua.remove_app_data::<Option<Pending>>().flatten();
         result?;
@@ -666,15 +690,20 @@ impl Plugin {
         Ok(threads)
     }
 
-    pub fn pick(&self, items: &Callback, rows: &[Summary], query: &str) -> Result<Vec<PickerRow>> {
+    pub fn pick(&self, items: &Callback, rows: Candidates, query: &str) -> Result<Vec<PickerRow>> {
         lua::reset_budget(&self.lua)?;
         if !query.is_empty() {
             super::diagnostics::mark_input(&self.lua);
         }
-        let threads = self.pane_threads(rows)?;
-        let result = items.function.call::<Value>((threads, plain(query)))?;
+        let input = match rows {
+            Candidates::Tabs(tabs) => self.lua.to_value(tabs)?,
+            Candidates::Threads(rows) | Candidates::Custom(rows) => {
+                Value::Table(self.pane_threads(rows)?)
+            }
+        };
+        let result = items.function.call::<Value>((input, plain(query)))?;
         lua::check_budget(&self.lua)?;
-        let entries = array(result, rows.len())?;
+        let entries = array(result, rows.limit())?;
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
         // A Lua table can repeat references to the same strings and tables.
@@ -684,8 +713,9 @@ impl Plugin {
             let row = picker_row(item, rows).with_context(|| format!("item {}", i + 1))?;
             ensure!(
                 seen.insert(row.address.clone()),
-                "item {}: duplicate thread",
-                i + 1
+                "item {}: duplicate {}",
+                i + 1,
+                rows.identity_kind()
             );
             let bytes = size_of::<PickerRow>()
                 + row.address.len()

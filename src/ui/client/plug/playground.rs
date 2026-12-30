@@ -209,14 +209,15 @@ impl Playground {
                     self.state.panel = Some(Panel::new(id, owner, title, None));
                     self.filter()?;
                 }
-                Reply::PickerOpen(_, id, title, prompt, query, owner) => {
+                Reply::PickerOpen(_, id, title, prompt, query, owner, kind) => {
                     let mut picker = Picker {
+                        kind,
                         prompt,
                         ..Default::default()
                     };
                     picker
                         .query
-                        .insert(self.session.query.as_deref().unwrap_or(&query));
+                        .insert(&self.session.query.take().unwrap_or(query));
                     self.state.panel = Some(Panel::new(id, owner, title, Some(picker)));
                     self.filter()?;
                 }
@@ -259,16 +260,19 @@ impl Playground {
         let route = self.session.route();
         let rows = self.session.dashboard.threads.clone();
         let job = match &panel.picker {
+            Some(picker) if picker.kind == PickerKind::Tab => Job::PickTabs(
+                route,
+                panel.id,
+                self.session.tabs.clone(),
+                picker.query.text.clone(),
+            ),
             Some(picker) => Job::Pick(route, panel.id, rows, picker.query.text.clone()),
             None => Job::Filter(route, panel.id, rows),
         };
         for reply in self.session.dispatch(job)? {
             match reply {
                 Reply::Filtered(_, _, rows) => panel.update(rows),
-                Reply::PickerRows(_, _, rows) => {
-                    panel.update(rows.iter().map(|r| r.address.clone()).collect());
-                    panel.picker.as_mut().context("No picker")?.rows = rows;
-                }
+                Reply::PickerRows(_, _, rows) => panel.update_picker(rows),
                 _ => anyhow::bail!("Expected picker rows"),
             }
         }
@@ -489,15 +493,33 @@ impl Playground {
             return Ok(());
         }
         if let Some(panel) = &mut self.state.panel {
+            if panel.ignore_activation(key) {
+                return Ok(());
+            }
             match query::selection(key).unwrap_or(key.code) {
                 Key::Esc => self.state.exit = true,
+                Key::Enter if panel.pending || panel.awaiting_selection => {}
+                Key::Up | Key::Down if panel.awaiting_selection => {
+                    panel.selected = 0;
+                    panel.awaiting_selection = panel.rows.is_empty();
+                }
                 Key::Enter => {
                     let address = panel
                         .rows
                         .get(panel.selected)
-                        .context("No selected thread")?
+                        .context("No selected result")?
                         .clone();
-                    self.open_thread(&address)?;
+                    match panel.kind() {
+                        PickerKind::Custom => {
+                            let id = panel.id;
+                            self.state.panel = None;
+                            self.invoke(Job::PickSelect(self.session.route(), id, address))?;
+                        }
+                        PickerKind::Tab => {
+                            self.state.notice = "Synthetic tab · no live layout switch".into();
+                        }
+                        PickerKind::Thread => self.open_thread(&address)?,
+                    }
                 }
                 Key::Down => {
                     panel.selected = (panel.selected + 1).min(panel.rows.len().saturating_sub(1))
@@ -505,6 +527,7 @@ impl Playground {
                 Key::Up => panel.selected = panel.selected.saturating_sub(1),
                 _ if panel.picker.is_some() => {
                     if panel.picker.as_mut().unwrap().query.edit(key) {
+                        panel.reset_query_results();
                         self.filter()?;
                     }
                 }
@@ -565,8 +588,11 @@ impl Playground {
             self.state.thread.paste(text)?;
         } else if let Some(window) = &mut self.state.board.window {
             window.paste(text)?;
-        } else if let Some(picker) = self.state.panel.as_mut().and_then(|p| p.picker.as_mut()) {
-            picker.query.insert(text);
+        } else if let Some(panel) = &mut self.state.panel
+            && let Some(picker) = &mut panel.picker
+            && picker.query.insert(text)
+        {
+            panel.reset_query_results();
             self.filter()?;
         }
         Ok(())

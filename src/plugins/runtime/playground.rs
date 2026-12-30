@@ -15,6 +15,7 @@ use std::{
 
 pub(crate) struct Session {
     pub dashboard: dashboard::Snapshot,
+    pub tabs: Vec<super::PickerTab>,
     pub query: Option<String>,
     pub owner: String,
     pub targets: Vec<Target>,
@@ -192,6 +193,7 @@ impl Session {
         let targets = targets(&worker, &owner);
         Ok(Self {
             dashboard: input.dashboard,
+            tabs: input.tabs,
             query: input.query,
             previews: input.previews,
             events: input.events,
@@ -279,6 +281,8 @@ impl Session {
             | Job::Key(..)
             | Job::Filter(..)
             | Job::Pick(..)
+            | Job::PickTabs(..)
+            | Job::PickSelect(..)
             | Job::BufferKey(..)
             | Job::Canvas(..)
             | Job::Regions(..)
