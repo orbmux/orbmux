@@ -361,6 +361,21 @@ def run_turn(request):
         notify("error", **scope, willRetry=True, error={"message": "Connection retry"})
         delta("recovered")
         complete()
+    elif prompt == "Compaction retries":
+        item = {"type": "contextCompaction", "id": "compact"}
+        usage(turn, last={"totalTokens": 120000}, modelContextWindow=128000)
+        notify("item/started", **scope, item=item)
+        wait_step("retry")
+        notify("error", **scope, willRetry=True, error={"message": "Reconnecting... 2/5"})
+        wait_step("finish")
+        usage(turn, last={"totalTokens": 8000})
+        notify("item/completed", **scope, item=item)
+        notify("error", **scope, willRetry=True, error={"message": "Reconnecting... 1/5"})
+        notify("thread/compacted", **scope)
+        notify("item/started", **scope, item=item)
+        notify("item/completed", **scope, item=item)
+        delta("recovered")
+        complete()
     elif prompt == "Flush on shutdown":
         complete()
         assert not sys.stdin.read()
