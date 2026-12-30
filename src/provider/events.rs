@@ -3,6 +3,7 @@ use crate::model::{
     ProviderEvent, check_text,
     lifecycle::{ApprovalChoices, ReadingUpdate, RequestId, RequestKind},
 };
+use crate::questions::{Choice, Question};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -48,8 +49,8 @@ pub fn settings(source: &Value, effort_key: &str) -> Result<ProviderEvent> {
 }
 
 enum Pending {
-    Questions(Vec<String>),
-    AsyncQuestion,
+    Questions(Vec<Question>),
+    AsyncQuestion(Vec<Question>),
     Approval(ApprovalChoices),
     Permissions(Value),
 }
@@ -57,19 +58,24 @@ enum Pending {
 impl Pending {
     fn response(&self, action: &Decision) -> Result<Value> {
         match (self, action) {
-            (Self::Questions(ids), Decision::Answer { text }) => {
-                let answers = if ids.len() == 1 {
-                    BTreeMap::from([(ids[0].clone(), text.clone())])
+            (Self::Questions(questions), Decision::Answer { text }) => {
+                let answers = if questions.len() == 1 {
+                    let id = questions[0]
+                        .id
+                        .clone()
+                        .context("missing Codex question ID")?;
+                    BTreeMap::from([(id, text.clone())])
                 } else {
                     serde_json::from_str::<BTreeMap<String, String>>(text)
                         .context("supply a JSON object mapping each question ID to its answer")?
                 };
                 ensure!(
-                    answers.len() == ids.len(),
+                    answers.len() == questions.len(),
                     "answer each question in this request"
                 );
                 let mut result = serde_json::Map::new();
-                for id in ids {
+                for question in questions {
+                    let id = question.id.as_ref().context("missing Codex question ID")?;
                     let answer = answers
                         .get(id)
                         .with_context(|| format!("missing answer for {id}"))?;
@@ -111,57 +117,77 @@ fn questions(params: &Value) -> Result<(Pending, String)> {
         .as_array()
         .context("missing questions")?;
     ensure!(!values.is_empty(), "empty Codex question request");
-    let mut ids = Vec::new();
+    let mut ids = HashSet::new();
+    let mut questions = Vec::new();
     let mut lines = Vec::new();
     for question in values {
-        let id = field(question, "id")?.to_owned();
-        ensure!(!ids.contains(&id), "duplicate question ID {id}");
-        lines.push(format!("[{id}] {}", field(question, "question")?));
-        ids.push(id);
-        if let Some(options) = question["options"].as_array() {
-            for option in options {
-                lines.push(format!(
-                    "  {}  {}",
-                    field(option, "label")?,
-                    option["description"].as_str().unwrap_or_default()
-                ));
+        let id = field(question, "id")?;
+        ensure!(ids.insert(id), "duplicate question ID {id}");
+        let title = field(question, "question")?;
+        lines.push(format!("[{id}] {title}"));
+        let mut options = Vec::new();
+        for option in question["options"].as_array().into_iter().flatten() {
+            let label = field(option, "label")?;
+            let description = option["description"].as_str().unwrap_or_default();
+            lines.push(format!("  {label}  {description}"));
+            if !label.trim().is_empty() {
+                options.push(Choice {
+                    label: label.into(),
+                    description: description.into(),
+                });
             }
         }
+        questions.push(Question {
+            id: Some(id.into()),
+            title: title.into(),
+            options,
+        });
     }
-    Ok((Pending::Questions(ids), lines.join("\n")))
+    Ok((Pending::Questions(questions), lines.join("\n")))
 }
 
 // Codex normally supplies a rendered copy in text. Keep any accompanying
 // context, but also handle snapshots that only supply the structured questions.
-fn async_question(item: &Value) -> Option<String> {
+fn async_question(item: &Value) -> Option<(Vec<Question>, String)> {
     let questions = item["questions"].as_array()?;
     let rendered = item["text"].as_str().unwrap_or_default();
     let mut lines = Vec::new();
     if !rendered.trim().is_empty() {
         lines.push(rendered.to_owned());
     }
-    let mut found = false;
+    let mut prompts = Vec::new();
     for question in questions {
         let Some(title) = question["title"].as_str().filter(|s| !s.trim().is_empty()) else {
             continue;
         };
-        found = true;
         if !rendered.contains(title) {
             lines.push(title.into());
         }
-        if let Some(options) = question["options"].as_array() {
-            for option in options.iter().filter_map(Value::as_str) {
-                if !option.trim().is_empty()
-                    && !rendered
-                        .lines()
-                        .any(|line| line.trim_start_matches("- ") == option)
+        let mut options = Vec::new();
+        if let Some(values) = question["options"].as_array() {
+            for option in values.iter().filter_map(Value::as_str) {
+                if option.trim().is_empty() {
+                    continue;
+                }
+                options.push(Choice {
+                    label: option.into(),
+                    description: String::new(),
+                });
+                if !rendered
+                    .lines()
+                    .any(|line| line.trim_start_matches("- ") == option)
                 {
                     lines.push(format!("- {option}"));
                 }
             }
         }
+        prompts.push(Question {
+            id: None,
+            title: title.into(),
+            options,
+        });
     }
-    found.then(|| lines.join("\n"))
+    (!prompts.is_empty()).then(|| (prompts, lines.join("\n")))
 }
 
 pub struct TurnEvents {
@@ -303,7 +329,7 @@ impl TurnEvents {
             _ => ApprovalChoices::default(),
         };
         ensure!(
-            !matches!(self.pending.get(&id), Some(Pending::AsyncQuestion)),
+            !matches!(self.pending.get(&id), Some(Pending::AsyncQuestion(_))),
             "conflicting Codex request ID"
         );
         self.pending.insert(id.clone(), pending);
@@ -315,12 +341,23 @@ impl TurnEvents {
         }))
     }
 
+    pub fn questions_for(&self, event: &ProviderEvent) -> Vec<Question> {
+        let (ProviderEvent::Request { id, .. } | ProviderEvent::AsyncQuestion { id, .. }) = event
+        else {
+            return Vec::new();
+        };
+        match self.pending.get(id) {
+            Some(Pending::Questions(q) | Pending::AsyncQuestion(q)) => q.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     pub fn response(&self, id: &RequestId, action: &Decision) -> Result<Outgoing> {
         let pending = self
             .pending
             .get(id)
             .context("no open Codex request with this ID")?;
-        if let (Pending::AsyncQuestion, Decision::Answer { text }) = (pending, action) {
+        if let (Pending::AsyncQuestion(_), Decision::Answer { text }) = (pending, action) {
             check_text(text)?;
             // An async message has no outstanding server RPC. Steer only the
             // turn that asked, and keep the question open on rejection.
@@ -334,7 +371,7 @@ impl TurnEvents {
     }
 
     pub fn resolve(&mut self, id: RequestId, reply: Option<Decision>) -> Option<ProviderEvent> {
-        if reply.is_none() && matches!(self.pending.get(&id), Some(Pending::AsyncQuestion)) {
+        if reply.is_none() && matches!(self.pending.get(&id), Some(Pending::AsyncQuestion(_))) {
             return None;
         }
         self.pending.remove(&id)?;
@@ -481,14 +518,14 @@ impl TurnEvents {
         if matches!(self.messages.get(id), Some(None)) {
             return Ok(None);
         }
-        if let Some(text) = async_question(item) {
+        if let Some((questions, text)) = async_question(item) {
             let request_id = RequestId::Text(format!("codex-async/{id}"));
             ensure!(
                 !self.pending.contains_key(&request_id) && !self.resolved.contains(&request_id),
                 "conflicting Codex request ID"
             );
             self.pending
-                .insert(request_id.clone(), Pending::AsyncQuestion);
+                .insert(request_id.clone(), Pending::AsyncQuestion(questions));
             let delta = self.message_text(id, &text, true).unwrap_or_default();
             return Ok(Some(ProviderEvent::AsyncQuestion {
                 id: request_id,

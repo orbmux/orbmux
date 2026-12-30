@@ -12,6 +12,7 @@ use crate::{
         CodexCommand, Event, Input, Pilot, ProviderEvent, Report, Source, TeammateReport,
         lifecycle::RequestId,
     },
+    questions::Question,
     runtime::TeammateUpdates,
     worker,
 };
@@ -90,7 +91,7 @@ pub async fn run<F: Future<Output = Result<Option<Uuid>>>>(
     request: &Request,
     replies: mpsc::Receiver<OperatorReply>,
     status: TeammateUpdates<'_>,
-    mut observe: impl FnMut(ProviderEvent) -> F,
+    save: impl Fn(ProviderEvent, Vec<Question>) -> F,
 ) -> Result<Option<Report>> {
     ensure!(
         !request.input.pi_command || request.provider == Provider::Pi,
@@ -107,6 +108,7 @@ pub async fn run<F: Future<Output = Result<Option<Uuid>>>>(
         })
         .await??;
     }
+    let observe = |event| save(event, Vec::new());
     match request.provider {
         Provider::Command => {
             return worker::run(command, request, status, |event| {
@@ -115,7 +117,7 @@ pub async fn run<F: Future<Output = Result<Option<Uuid>>>>(
             })
             .await;
         }
-        Provider::Codex => run_codex(command, request, replies, status, observe).await?,
+        Provider::Codex => run_codex(command, request, replies, status, save).await?,
         Provider::Pi if request.input.pi_command => {
             pi::rpc::run_command(command, request, replies, observe).await?
         }
@@ -410,8 +412,9 @@ async fn run_codex<F: Future<Output = Result<Option<Uuid>>>>(
     request: &Request,
     mut replies: mpsc::Receiver<OperatorReply>,
     mut status: TeammateUpdates<'_>,
-    mut observe: impl FnMut(ProviderEvent) -> F,
+    save: impl Fn(ProviderEvent, Vec<Question>) -> F,
 ) -> Result<()> {
+    let observe = |event| save(event, Vec::new());
     let mut peer = Connection::spawn(command, &request.directory)?;
     peer.initialize().await?;
     let opened = open_thread(&mut peer, request).await?;
@@ -493,11 +496,13 @@ async fn run_codex<F: Future<Output = Result<Option<Uuid>>>>(
         };
         match events.translate(frame)? {
             Some(Incoming::Event(event)) => {
-                observe(event).await?;
+                let questions = events.questions_for(&event);
+                save(event, questions).await?;
             }
             Some(Incoming::Finished { remaining, outcome }) => {
                 for event in remaining {
-                    observe(event).await?;
+                    let questions = events.questions_for(&event);
+                    save(event, questions).await?;
                 }
                 if matches!(outcome, ProviderEvent::Completed)
                     && let Some(event) = events.final_peer_message()

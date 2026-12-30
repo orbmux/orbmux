@@ -9,6 +9,7 @@ mod plugins {
     pub mod review;
 }
 mod provider;
+mod questions;
 mod runtime;
 mod server;
 mod sessions {

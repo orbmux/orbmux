@@ -5,6 +5,7 @@ use crate::{
     hosts::{self, Placement},
     model::{Control, State as ThreadState, ThreadSummary},
     provider::{Decision, OperatorReply, RequestReply, commands},
+    questions::Question,
     runtime::{Runtime, storage_error},
     sessions::{archive, delete},
     worktrees::{
@@ -79,6 +80,8 @@ struct ThreadView {
     thread: ThreadState,
     peers: Vec<String>,
     summary: ThreadSummary,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pending_questions: Vec<Question>,
     default_provider: crate::model::Provider,
     #[serde(skip_serializing_if = "Option::is_none")]
     command_menu: Option<commands::Menu>,
@@ -126,15 +129,24 @@ async fn status(
     Query(selection): Query<StatusQuery>,
 ) -> std::result::Result<Json<ThreadView>, HttpError> {
     let key = selection.thread.as_ref().unwrap_or(&host.config.thread);
-    let (mut thread, root) = {
+    let (mut thread, root, summary, pending_questions) = {
         let threads = host.lock();
         let catalog = &threads.store.data;
+        let thread = catalog.thread(key).map_err(http_error)?;
+        let summary = thread.summary();
+        let questions = summary
+            .pending_request
+            .as_ref()
+            .and_then(|r| threads.questions(key, r))
+            .cloned()
+            .unwrap_or_default();
         (
-            catalog.thread(key).map_err(http_error)?.clone(),
+            thread.clone(),
             catalog.checkout_root(key).cloned(),
+            summary,
+            questions,
         )
     };
-    let summary = thread.summary();
     let peers = thread.peers();
     thread.pair_grants.clear(); // Credentials stay in the execution orb's private store.
     thread.clear_replay_journal();
@@ -153,6 +165,7 @@ async fn status(
         thread,
         peers,
         summary,
+        pending_questions,
         default_provider: host.config.provider,
         command_menu,
         status_label,

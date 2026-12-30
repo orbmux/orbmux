@@ -1,5 +1,6 @@
 mod panes;
 use super::{
+    answers::Answers,
     autopilot::{Details as PilotDetails, Panel as PilotPanel},
     commands::{self, Picker as CommandPicker},
     dashboard::{self, Panel},
@@ -20,6 +21,7 @@ use crate::{
         now,
     },
     provider::{Decision, RequestReply, commands as agent_commands},
+    questions::Question,
     tmux::handoff::{Origin, Settings},
     workspaces::{Browser as WorkspaceBrowser, Choice, Projects},
     worktrees::git::Checkout,
@@ -88,6 +90,7 @@ fn session_panel<'a>(row: &'a ThreadSummary, ancestors: &[String]) -> Panel<'a> 
 struct Conversation {
     autopilot: PilotDetails,
     summary: ThreadSummary,
+    pending_questions: Vec<Question>,
     active_turn_id: Option<String>,
     entries: Vec<Entry>,
     saved_draft: bool,
@@ -100,6 +103,25 @@ struct Conversation {
 }
 
 impl Conversation {
+    fn sync_answers(&mut self, view: &mut ThreadView) {
+        let pending = self.summary.pending_request.as_ref();
+        // A blocking request can temporarily take priority over an async
+        // question. Keep an in-progress draft with its original group step.
+        if (view.draft.is_some() || pending.is_some_and(|r| r.kind == RequestKind::Approval))
+            && view
+                .answers
+                .as_ref()
+                .is_some_and(|a| Some(&a.request.turn_id) == self.active_turn_id.as_ref())
+        {
+            return;
+        }
+        if view.answers.as_ref().map(|a| &a.request) != pending {
+            view.answers = pending
+                .filter(|r| r.kind == RequestKind::Question)
+                .and_then(|r| Answers::new(r.clone(), std::mem::take(&mut self.pending_questions)));
+        }
+    }
+
     fn last_agent_message(&self) -> Option<&str> {
         self.entries.iter().rev().find_map(|entry| match entry {
             Entry::Agent(text) | Entry::Result { text, .. } if !text.trim().is_empty() => {
@@ -125,6 +147,8 @@ impl Conversation {
             #[serde(flatten)]
             state: State,
             summary: ThreadSummary,
+            #[serde(default)]
+            pending_questions: Vec<Question>,
             default_provider: Option<Provider>,
             command_menu: Option<agent_commands::Menu>,
             checkout: Option<Checkout>,
@@ -137,6 +161,7 @@ impl Conversation {
         let Snapshot {
             state,
             mut summary,
+            pending_questions,
             default_provider,
             command_menu,
             checkout,
@@ -166,6 +191,7 @@ impl Conversation {
                 command_context,
                 autopilot: PilotDetails::from_thread(&state, &summary),
                 summary,
+                pending_questions,
                 entries: live::transcript(&state),
                 can_configure: state.can_configure_provider(),
                 active_turn_id: state.active.map(|turn| turn.id),
@@ -328,6 +354,7 @@ impl Reader {
             self.view.request_arrived();
         }
         self.data = next;
+        self.data.sync_answers(&mut self.view);
         self.view.first_prompt &= self.data.needs_first_prompt();
         Ok(())
     }
@@ -448,6 +475,40 @@ impl Reader {
         true
     }
 
+    async fn answer_key(&mut self, api: &Api<'_>, key: KeyEvent) -> Result<bool> {
+        if self.view.draft.is_some()
+            || !matches!(self.pilot_panel, PilotPanel::Closed)
+            || !key.modifiers.is_empty()
+        {
+            return Ok(false);
+        }
+        let Some(answers) = &mut self.view.answers else {
+            return Ok(false);
+        };
+        // Only act on the question and selection the user could see.
+        if !matches!(self.shown.as_ref().map(|f| &f.anchor), Some(Anchor::Request(r)) if *r == answers.request)
+        {
+            return Ok(false);
+        }
+        match key.code {
+            Key::Char('j') | Key::Down => answers.move_by(1),
+            Key::Char('k') | Key::Up => answers.move_by(-1),
+            Key::Enter => {
+                let choice = answers.choice().map(str::to_owned);
+                if self.begin_reply()
+                    && let Some(text) = choice
+                {
+                    self.view.draft = Some(text);
+                    self.send_text(api).await?;
+                    self.refresh(api, false).await?;
+                }
+            }
+            _ => return Ok(false),
+        }
+        self.view.focus_attention();
+        Ok(true)
+    }
+
     async fn autopilot_key(&mut self, api: &Api<'_>, key: KeyEvent, height: usize) -> Result<bool> {
         if self.view.draft.is_some() {
             return Ok(false);
@@ -548,9 +609,24 @@ impl Reader {
         if let Some(request) = &self.answer_to {
             let current = self.data.summary.pending_request.as_ref();
             ensure!(
-                current.is_some_and(|r| r.turn_id == request.turn_id && r.id == request.id),
+                current == Some(request),
                 "This question has closed. Press Esc to discard the answer."
             );
+            let text = if let Some(answers) = &mut self.view.answers {
+                let Some(reply) = answers.answer(text)? else {
+                    let write = answers.current().options.is_empty();
+                    self.view.draft = None;
+                    self.answer_to = None;
+                    self.view.focus_attention();
+                    if write {
+                        self.begin_reply();
+                    }
+                    return Ok(());
+                };
+                reply
+            } else {
+                text
+            };
             self.respond(api, request, Decision::Answer { text })
                 .await?;
         } else {
@@ -946,11 +1022,12 @@ impl Dashboard {
             return Ok(());
         }
         let started = Instant::now();
-        let (data, menu) = Conversation::load(api, &key, true).await?;
+        let (mut data, menu) = Conversation::load(api, &key, true).await?;
         self.remember_reader();
         self.selected.clone_from(&key);
         self.current_thread.clone_from(&key);
         let (mut view, answer_to) = self.reader_views.remove(&key).unwrap_or_default();
+        data.sync_answers(&mut view);
         if data.summary.pending_request.is_some() {
             view.request_arrived();
         }
@@ -1363,6 +1440,13 @@ impl Dashboard {
             }
         }
         if let Screen::Thread(r) = &self.screen {
+            if r.view
+                .answers
+                .as_ref()
+                .is_some_and(|a| Some(&a.request) == r.data.summary.pending_request.as_ref())
+            {
+                keys.push("j/k or ↑/↓ choose an answer · Enter confirm".into());
+            }
             keys.push(
                 if r.data.summary.archived {
                     "F6 restore thread"
@@ -1756,7 +1840,10 @@ impl Dashboard {
                     return Ok(false);
                 }
             }
-            if (reply_key && reader.begin_reply()) || reader.autopilot_key(api, key, h).await? {
+            if (reply_key && reader.begin_reply())
+                || reader.autopilot_key(api, key, h).await?
+                || reader.answer_key(api, key).await?
+            {
                 return Ok(false);
             }
         }
@@ -1804,6 +1891,7 @@ impl Dashboard {
                     Screen::Thread(r) => {
                         r.view.draft = None;
                         r.answer_to = None;
+                        r.data.sync_answers(&mut r.view);
                     }
                     _ => {
                         self.screen = Screen::List;
