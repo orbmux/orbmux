@@ -3136,11 +3136,10 @@ pub async fn run_view(
         if let Screen::Thread(reader) = &mut panes.active().screen {
             reader.sync_commands(api).await;
         }
-        let now = Instant::now();
-        for (index, pane) in panes.items.iter_mut().enumerate() {
+        for pane in &mut panes.items {
             pane.app.parallax.begin_frame(
                 window.as_ref(),
-                (focused && index == panes.focus).then_some(now),
+                (focused && pane.app.plug.id == active).then(Instant::now),
             );
         }
         let ((lines, cursor), h) = tabs.frame(config, w as usize, h as usize, theme, &plugins);
@@ -3171,11 +3170,11 @@ pub async fn run_view(
         let mut poll_for = next
             .saturating_duration_since(Instant::now())
             .min(plug_poll);
-        if app.files.as_ref().is_some_and(files::Picker::loading) {
-            poll_for = poll_for.min(Duration::from_millis(12));
-        }
         if let Some(frame) = app.parallax.deadline() {
             poll_for = poll_for.min(frame.saturating_duration_since(Instant::now()));
+        }
+        if app.files.as_ref().is_some_and(files::Picker::loading) {
+            poll_for = poll_for.min(Duration::from_millis(12));
         }
         if refreshing
             || matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
