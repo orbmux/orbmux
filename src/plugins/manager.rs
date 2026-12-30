@@ -453,6 +453,9 @@ pub fn health(roots: &Roots) -> Vec<String> {
             ));
         }
     }
+    if !roots.config.join("lua/config").exists() {
+        lines.push("Add starter dotfiles with orbmux plug init · :help config".into());
+    }
     lines.push("Trace settings with :Plug explain NAME or orbmux plug explain NAME".into());
     lines
         .into_iter()

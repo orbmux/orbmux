@@ -48,7 +48,7 @@ impl Bootstrap {
                 "{file} already exists"
             );
         }
-        for name in ["lua", "lua/plugins", "plugin"] {
+        for name in ["lua", "lua/config", "lua/plugins", "plugin"] {
             let dir = config.join(name);
             ensure!(!dir.is_symlink(), "symlink at {name}");
             if dir.try_exists()? {

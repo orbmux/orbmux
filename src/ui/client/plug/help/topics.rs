@@ -53,8 +53,25 @@ pub(super) const TOPICS: &[Topic] = &[
 
 Open :Commands to find commands by name or description. In --clean mode, use :help or test from the shell. User plugins stay disabled.
 
-See also  portable, authoring, checkhealth, bundled-dashboard, bundled-reader, bundled-composer, neovim, fixtures, reload",
+See also  config, portable, authoring, checkhealth, bundled-dashboard, bundled-reader, bundled-composer, neovim, fixtures, reload",
         example: WAITING,
+    },
+    Topic {
+        name: "config",
+        aliases: &["dotfiles", "lua/config", "options.lua", "lazy.lua", "keymaps.lua", "autocmds.lua", "plug init"],
+        summary: "Organize personal Lua configuration",
+        body: r#"Run orbmux plug init in a shell to add missing starter files. Run :Plug health to find your profile. Existing files are preserved.
+
+lua/config/options.lua runs first. Use require("plug") for colors, layout, placements and tabs. Other helpers such as lua/config/theme.lua load once with require("config.theme").
+
+The starter init.lua calls require("config.lazy"). Put the single plug.setup call in lua/config/lazy.lua and return plugin lists from lua/plugins/*.lua. An existing root controls setup. Without a root, lazy.lua loads automatically and absent setup defaults to importing lua/plugins/.
+
+The client runs plugin/*.lua, then lua/config/keymaps.lua and lua/config/autocmds.lua in separate Lua states. Use orb.keymap.set for prefix keys and orb.on for events. Review personal scripts before copying them.
+
+Press e for a mapping example. Uncomment the mapping, run :Plug reload and press your prefix then N. Use orbmux --clean to skip user Lua.
+
+See also  portable, bindings, orb.keymap.set, orb.on, checkhealth"#,
+        example: example!("examples/starter/lua/config/keymaps.lua"),
     },
     Topic {
         name: "portable",
@@ -62,7 +79,7 @@ See also  portable, authoring, checkhealth, bundled-dashboard, bundled-reader, b
         summary: "Install from one copied Lua file",
         body: r#"Run :Plug health to find the config directory. Save a trusted declaration as lua/plugins/kanban.lua there. Press e for the example. Replace both fictional repositories with the author's sources.
 
-With no root init.lua, Plug reads lua/plugins/init.lua first if present, then the other Lua files in filename order. Each file returns a list. A root init.lua controls discovery even when empty. Use require("plug").setup("plugins") there or add { import = "plugins" } to your existing setup list.
+With no root init.lua or explicit setup, Plug reads lua/plugins/init.lua first if present, then the other Lua files in filename order. Each file returns a list. A root init.lua controls discovery even when empty. Use require("plug").setup("plugins") there or add { import = "plugins" } to your existing setup list.
 
 Run :Plug install and review the board, library and revisions before confirming. Open :Kanban or press your prefix then K. Edit your copy and run :Plug reload. Updates leave the file alone.
 

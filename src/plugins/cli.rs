@@ -1,3 +1,4 @@
+mod init;
 mod scaffold;
 use super::{
     git,
@@ -56,6 +57,8 @@ enum DistributionExample {
 
 #[derive(clap::Subcommand)]
 enum Command {
+    /// Create missing starter files for options, keymaps, events and plugin setup.
+    Init,
     /// Review a Git configuration and create init.lua in a fresh profile.
     #[command(
         after_help = "Example: orbmux plug install-distribution alice/orbmux. For an existing profile, add { distribution = \"alice/orbmux\" } to plug.setup and use orbmux plug install. Review new sources before fetching, then confirm the exact revisions."
@@ -132,6 +135,9 @@ pub fn run(args: PlugArgs) -> Result<()> {
 }
 
 fn execute(args: PlugArgs) -> Result<()> {
+    if let Some(Command::Init) = args.command {
+        return init::create(&Roots::discover()?.config);
+    }
     if let Some(Command::StorageQueue(action)) = args.command {
         return action.run(Roots::discover()?);
     }

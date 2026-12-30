@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub(super) struct Origins {
-    current: PathBuf,
+    pub current: PathBuf,
     pub files: BTreeMap<&'static str, PathBuf>,
 }
 

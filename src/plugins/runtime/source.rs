@@ -360,8 +360,7 @@ impl SourceRoot {
             }
             Source::Local(_) => (self.path.clone(), false),
             Source::Personal(script) => {
-                let name = script.file_name().context("missing script name")?;
-                let expected = self.path.join("plugin").join(name);
+                let expected = self.path.join(node.personal_entry());
                 ensure!(
                     script.canonicalize()? == expected,
                     "personal script changed"
@@ -425,6 +424,11 @@ impl SourceRoot {
             if dir == "plugin"
                 && let Some(path) = script
             {
+                // A profile entry under lua/config is already captured by
+                // the module walk. Omit unrelated plugin/ scripts.
+                if path.starts_with(self.path.join("lua/config")) {
+                    continue;
+                }
                 // A standalone playground file gets one virtual plugin/
                 // entry. Never enumerate its siblings or follow a link.
                 let name = path.file_name().context("missing script name")?;
@@ -528,6 +532,12 @@ impl SourceRoot {
             );
             // Siblings share immutable bytes, never a VM or a module cache.
             paths.push(self.path.join(path));
+        } else if matches!(node.source, Source::Personal(_))
+            && node.personal_entry().starts_with("lua")
+        {
+            // Frozen personal snapshots contain all modules, but this one
+            // file is the only entry point for its isolated VM.
+            paths.push(self.path.join(node.personal_entry()));
         } else if let Some(sources) = &self.verified {
             for path in sources.keys() {
                 if path.parent() == Some(Path::new("plugin"))
@@ -555,6 +565,10 @@ impl SourceRoot {
                 path.strip_prefix(&self.path)?.to_owned()
             } else if syntax_only {
                 path
+            } else if matches!(node.source, Source::Personal(_))
+                && path.starts_with(self.path.join("lua/config"))
+            {
+                node.personal_entry()
             } else if matches!(node.source, Source::Personal(_))
                 && !path.parent().is_some_and(|p| p.ends_with("plugin"))
             {

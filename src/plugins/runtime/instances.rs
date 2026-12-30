@@ -139,7 +139,7 @@ impl Instance {
         match &self.node.source {
             Source::Local(_) => Source::Local(self.root.path.clone()),
             Source::Personal(_) => {
-                Source::Personal(self.root.path.join("plugin").join(&self.node.name))
+                Source::Personal(self.root.path.join(self.node.personal_entry()))
             }
             Source::Git(_) | Source::Script { .. } | Source::Bundled => self.node.source.clone(),
         }

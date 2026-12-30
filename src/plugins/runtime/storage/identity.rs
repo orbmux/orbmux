@@ -66,7 +66,7 @@ pub(crate) fn lookup(roots: &Roots, name: &str) -> Result<String> {
         Source::Personal(path) => {
             let path = path.canonicalize()?;
             ensure!(
-                path == roots.config.canonicalize()?.join("plugin").join(name),
+                path == roots.config.canonicalize()?.join(node.personal_entry()),
                 "Unexpected personal script"
             );
             Source::Personal(path)
