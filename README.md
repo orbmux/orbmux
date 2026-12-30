@@ -34,6 +34,8 @@ Press `prefix ,` to rename the open thread or the highlighted thread in a list. 
 
 Run **`:ThreadNew`** or press **`prefix c`** to open the composer in the current session. Opening it creates no thread and sends no prompt. Press **Esc** to return to the list or reader. The built-in command works with `--clean`. Lua commands and mappings can open the same composer with [`orb.thread.compose()`](docs/plugins.md#open-the-thread-composer).
 
+Leave the empty composer or a thread awaiting its first prompt focused for **10 seconds** to see Orbit. The faded logo opens into a ringed planet and a moon keeps circling it. Typing hides the animation immediately. Clearing the prompt starts a fresh wait. The artwork needs 30 free columns and 11 free rows above the prompt. Set `NO_COLOR` to hide it along with other color styling.
+
 In the composer or a parked draft, press **F2** to choose a provider. Use **Tab** to enter a model ID, or leave it blank to use that agent’s default. **Enter** saves the settings. In the composer, **Enter** sends the prompt and **F5** saves a draft. With multiple execution hosts, choose and confirm a host before either action takes effect. The draft keeps its selection when you reopen it, including in a tmux thread tab. [Supported providers](#choose-the-agent-for-a-thread)
 
 The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbmux -c /path/to/orb.json` for another orb, `orbmux start` to start the daemon in the background, or `orbmux serve` to run it in the foreground. Background startup writes to `orb.log` beside the config. [Orb configuration](#run-a-thread-with-codex)
