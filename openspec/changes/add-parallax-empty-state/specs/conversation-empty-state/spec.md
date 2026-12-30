@@ -65,22 +65,46 @@ The client SHALL draw only in unused conversation rows. Editors, pickers, comman
 
 ### Requirement: Render a quiet terminal-native mark
 
-The client SHALL rasterize the Parallax symbol as one-column Unicode Braille characters, with each cell representing two columns by four rows of dots. It SHALL preserve the tilted ring, central dot and open gaps. The mark SHALL be stationary on first paint and SHALL require no animation timer, mouse handling, image protocol or separate process.
+The client SHALL rasterize the Parallax symbol as one-column Unicode Braille characters, with each cell representing two columns by four rows of dots. It SHALL preserve the tilted ring, central dot and open gaps. The mark SHALL be stationary on first paint and SHALL require no mouse handling, image protocol or separate process.
 
 #### Scenario: Adapt to the pane palette
 
-- **WHEN** foreground and background colors are known
+- **WHEN** the mark is static and foreground and background colors are known
 - **THEN** each painted cell uses 18% of its shaded ink color and 82% of the pane background, mapped to the available color depth
 - **AND** the background, blank cells and all following text keep their original styling
 
 #### Scenario: Fall back safely
 
-- **WHEN** the palette is unknown or limited to 16 colors
+- **WHEN** the static palette is unknown or limited to 16 colors
 - **THEN** the client uses the terminal's default foreground with dim intensity
 - **AND** with `NO_COLOR` set, a dumb terminal, or known incompatible character widths, it leaves the area blank
 
-#### Scenario: Leave an empty conversation idle
+#### Scenario: Wait for the animation
 
-- **WHEN** successive refreshes report the same empty conversation, dimensions and theme
-- **THEN** the logo rows stay byte-identical and cause no additional terminal writes or refreshes
+- **WHEN** successive refreshes report the same empty conversation, dimensions and theme during the first 10 seconds
+- **THEN** the logo rows stay byte-identical without extra animation redraws
 - **AND** no logo data reaches conversation history, a provider request, stored drafts or noninteractive output
+
+### Requirement: Loop Orbit in the focused empty conversation
+
+The client SHALL transform the mark into Orbit after 10 seconds of uninterrupted focus and inactivity. It SHALL loop only the orbital motion and lighting, keep data refresh independent of animation frames and stop scheduling frames when the mark is hidden or unfocused.
+
+#### Scenario: Complete more than one orbit
+
+- **GIVEN** an empty composer or untouched first-prompt reader with room for the mark
+- **WHEN** it remains focused and idle for 10 seconds
+- **THEN** the shell opens into a ringed planet and the central dot becomes a moon
+- **AND** the moon continues circling without a pause, fade to the static logo or repeated entrance
+- **AND** the cursor, prompt and other panes retain their layout
+
+#### Scenario: Cancel and restart
+
+- **WHEN** the user types, pastes, opens an overlay, switches panes or the terminal reports focus loss
+- **THEN** motion stops and the usual draft and visibility rules apply on the next frame
+- **AND** returning to a focused, eligible mark starts a new 10-second wait
+
+#### Scenario: Receive content or lose space during motion
+
+- **WHEN** an incoming turn, a disconnect or a smaller pane removes eligibility
+- **THEN** the client clears all animated cells and cancels the animation deadline
+- **AND** resizing within eligible dimensions keeps the current phase and refits the art

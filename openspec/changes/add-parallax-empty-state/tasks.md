@@ -14,5 +14,11 @@
 ## 3. Verify in the terminal
 
 - [x] 3.1 Extend the `dashboard_rows`, `thread_client`, `plug_client` and `terminal_switch` tests. Run `cargo test --locked` and verify no new thread, provider call or persisted text from displaying the mark. Max effort **No** (`default`).
-- [x] 3.2 Inspect an 80 × 24 standalone terminal and a 120 × 44 tmux client. Open `:ThreadNew`, erase a draft, open an empty thread with `/cd`, then send. Check styled and plain captures, repeat in `--clean`, and confirm no redraw timer or stale dots. Max effort **No** (`default`).
+- [x] 3.2 Inspect an 80 × 24 standalone terminal and a 120 × 44 tmux client. Open `:ThreadNew`, erase a draft, open an empty thread with `/cd`, then send. Check styled and plain captures, repeat in `--clean`, and confirm no animation redraws during the initial wait or stale dots after input. Max effort **No** (`default`).
 - [x] 3.3 Run `cargo fmt --check`, `git diff --check` and `openspec validate add-parallax-empty-state --strict`. Max effort **No** (`default`).
+
+## 4. Loop Orbit after 10 idle seconds
+
+- [x] 4.1 Animate the shell, belt and moon into a continuously moving ringed planet. Compare the pose and lighting on both sides of the loop and inspect color captures. Max effort **Yes** (`ultra`).
+- [x] 4.2 Schedule frames only for the focused, eligible pane. Test idle timing, skipped paints, resize, focus, clearing and input in unit and tmux tests. Max effort **No** (`default`).
+- [x] 4.3 Check the release build in a standalone terminal across multiple orbits, measure client CPU usage and verify that focus loss and typing stop animation without a provider turn. Max effort **No** (`default`).

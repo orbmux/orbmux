@@ -485,6 +485,67 @@ async fn next_waiting_stays_on_the_list_when_the_request_resolves_before_open() 
 }
 
 #[test]
+fn orbit_animates_only_the_focused_empty_pane_until_input() {
+    let mut orb = Orb::new();
+    orb.start();
+    let tm = Tmux::for_orb(&orb);
+    tm.run(&["set-environment", "-gu", "NO_COLOR"]);
+    tm.run(&["set-environment", "-g", "COLORTERM", "truecolor"]);
+    let pane = tm.dashboard(&orb, &["--clean", "--thread", "devbox/default"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["C-b", "%"]);
+    tm.shows(&pane, "▶ Pane 2");
+    tm.keys(&pane, &[":ThreadNew", "Enter"]);
+    tm.shows(&pane, "New thread / default");
+    let artwork = || {
+        let mut halves = [String::new(), String::new()];
+        for line in tm.capture(&pane).lines() {
+            if let Some((a, b)) = line.split_once('│') {
+                for (side, text) in halves.iter_mut().zip([a, b]) {
+                    if text.contains(|c| ('⠁'..='⣿').contains(&c)) {
+                        side.push_str(text);
+                        side.push('\n');
+                    }
+                }
+            }
+        }
+        halves
+    };
+    let cursor = || tm.run(&["display", "-p", "-t", &pane, "#{cursor_x},#{cursor_y}"]);
+    let position = cursor();
+    let initial = artwork();
+    assert!(
+        initial.iter().all(|s| !s.is_empty()),
+        "{}",
+        tm.capture(&pane)
+    );
+    sleep(Duration::from_secs(9));
+    assert_eq!(artwork(), initial);
+    sleep(Duration::from_secs(3));
+    let moving = artwork();
+    assert_eq!(moving[0], initial[0]);
+    assert!(
+        !moving[1].is_empty() && moving[1] != initial[1],
+        "{}",
+        tm.capture(&pane)
+    );
+    sleep(Duration::from_millis(300));
+    assert_ne!(artwork()[1], moving[1]);
+    assert_eq!(cursor(), position);
+    tm.type_text(&pane, "stop");
+    tm.shows(&pane, "› stop");
+    assert!(artwork()[1].is_empty());
+    tm.keys(&pane, &["C-u"]);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while artwork() != initial {
+        assert!(Instant::now() < deadline, "{}", tm.capture(&pane));
+        sleep(Duration::from_millis(30));
+    }
+    assert_eq!(orb.run(&["list"]).as_array().unwrap().len(), 1);
+    assert!(!orb.dir.join("launches").exists());
+}
+
+#[test]
 fn parallax_uses_the_pane_palette_and_resets_before_gaps_and_controls() {
     let mut orb = Orb::new();
     orb.start();

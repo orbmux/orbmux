@@ -33,7 +33,7 @@ The reference is the installed Codex CLI 0.177.1. Its [first-screen renderer](ht
 
 ## Goals / Non-Goals
 
-Use the same Braille rendering technique and idle contrast with the [approved Parallax artwork](../../../assets/logo.svg). Orbmux already owns terminal output through [Crossterm](../../../src/ui/terminal.rs). Feed the generated cells into its existing rows. Keep this release static, with no startup sequence, click replay, mouse capture, graphics protocol or new rendering framework.
+Use the same Braille rendering technique and initial contrast with the [approved Parallax artwork](../../../assets/logo.svg). After 10 uninterrupted seconds at an empty prompt, play the Orbit preview's entrance once and keep its planet and moon in motion. Orbmux owns terminal output through [Crossterm](../../../src/ui/terminal.rs). Feed the generated cells into its existing rows without mouse capture, a graphics protocol or a separate process.
 
 ## Decisions
 
@@ -76,7 +76,17 @@ Offsets start at the free rectangle's top left. Codex caps its fresh-screen stag
 2. Fit the source rectangle from (8, 24) to (152, 136) uniformly around (80, 80). Use cell pixel dimensions from Crossterm's `window_size()` when valid, otherwise assume cells twice as tall as wide. Sample the center of each dot on a grid of `2 × cols` by `4 × rows`. The preview uses the fallback aspect ratio.
 3. Keep the mark front-facing. Use the field gradient at the contour for a subtle bevel, with the pane foreground as the brightest ink. Average only occupied dots in each cell. Pack the four rows of left/right bits as `[1,8] [2,16] [4,32] [64,128]`. Emit `U+2800 + mask` for a nonzero mask and leave the other cells blank.
 4. Follow Codex's [color blend](https://github.com/openai/codex/blob/68bee04c62461278e97c4b88a9b04770aaa8539b/codex-rs/tui/src/color.rs#L7-L12). For each 8-bit channel truncate `0.18 × ink + 0.82 × background`. Prefer the actual pane colors from tmux or known terminal defaults. The lifted prompt surface is a different background. In 256-color mode use the nearest fixed palette entry. If either color is unknown, the palette is limited to 16 colors or quantization loses the mark, use [dimmed default text](../../../src/ui/layout.rs). Suppress decoration for `NO_COLOR`, `TERM=dumb` or known incompatible glyph widths.
-5. Apply foreground styling after cell layout and reset it at each run boundary. Let `Terminal::draw` perform all output. Cache only the latest raster per pane by size, pixel aspect and palette. Never poll for colors during drawing or schedule idle frames.
+5. Apply foreground styling after cell layout and reset it before gaps and at line endings. Let `Terminal::draw` perform all output. Cache the static raster per pane by size, pixel aspect and palette.
+
+### Animate Orbit
+
+Start a monotonic 10-second wait when the focused pane first paints an eligible mark. Only a successful paint renews the deadline. Keyboard input, paste, a change of pane, a reported terminal focus loss or any frame without eligible padding cancels the current run. Other empty panes keep their static marks. Clearing a prompt or returning to a fresh thread starts the full wait again. A resize that leaves enough space preserves elapsed time.
+
+The [Orbit renderer](../../../src/ui/parallax/orbit.rs) uses the same dot centers as the static image. During the first 1.7 seconds, two additional distance fields let the shell and belt retract independently. The dot lifts away as a moon, the planet grows and a tilted ring appears. Intersect each viewing ray with the two spheres and trace the ring only inside its narrow slab. Use the nearest surface for shading and visibility.
+
+The moon accelerates into a five-second orbit. The ring rocks once per orbit. Light sweeps across the planet and back over two orbits, so position, velocity and lighting match at the loop boundary. The loop never replays the entrance or fades to the logo. Dark panes use coral and cream, light panes use darker shades. With unknown colors, keep the initial mark dim and use the dark Orbit palette on color-capable terminals. Limited terminals keep dim foreground styling.
+
+Render at 16 frames per second. Shorten the existing input poll to the next frame deadline while leaving the regular data refresh schedule unchanged. Derive the frame index from elapsed time and skip missed frames. Cache rendered rows on demand for at most 27 entrance frames and 160 loop frames. Discard them on cancellation or a change in stage size, cell aspect or palette.
 
 ## Risks / Trade-offs
 

@@ -3248,7 +3248,10 @@ pub async fn run_view(
 
         let loading_commands = panes.active().sync_commands(api, config).await;
         for pane in &mut panes.items {
-            pane.app.parallax.set_window(window.as_ref());
+            pane.app.parallax.begin_frame(
+                window.as_ref(),
+                (focused && pane.app.plug.id == active).then(Instant::now),
+            );
         }
         let ((lines, cursor), h) = tabs.frame(config, w as usize, h as usize, theme, &plugins);
         let closing_tab = tabs.closing;
@@ -3278,6 +3281,9 @@ pub async fn run_view(
         let mut poll_for = next
             .saturating_duration_since(Instant::now())
             .min(plug_poll);
+        if let Some(frame) = app.parallax.deadline() {
+            poll_for = poll_for.min(frame.saturating_duration_since(Instant::now()));
+        }
         if app.files.as_ref().is_some_and(files::Picker::loading) {
             poll_for = poll_for.min(Duration::from_millis(12));
         }
@@ -3327,6 +3333,8 @@ pub async fn run_view(
             {
                 continue;
             }
+            Event::Key(key) if key.kind != KeyEventKind::Release => app.parallax.reset(),
+            Event::Paste(_) => app.parallax.reset(),
             _ => {}
         }
         // Preserve type-ahead across asynchronous Lua calls. Query edits can
