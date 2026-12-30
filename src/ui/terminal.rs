@@ -4,12 +4,47 @@ use anyhow::{Result, ensure};
 use clap::builder::styling::{Ansi256Color, Color, RgbColor, Style};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
-    event::{DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyModifiers},
+    event::{
+        self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+        Event, KeyCode, KeyEvent, KeyModifiers,
+    },
     execute, queue,
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
+use std::{
+    collections::VecDeque,
+    io::{self, BufWriter, IsTerminal, Stdout, Write},
+    time::Duration,
+};
+
+// In one terminal read, crossterm parses ESC ESC [ D as Esc, '[', 'D'.
+// Recover a cursor key after dismissing the picker without waiting for
+// more input. Replay unrecognized events in their original order.
+pub fn after_escape() -> io::Result<VecDeque<Event>> {
+    if !event::poll(Duration::ZERO)? {
+        return Ok(VecDeque::new());
+    }
+    let first = event::read()?;
+    if !matches!(
+        first.as_key_press_event().map(|k| k.code),
+        Some(KeyCode::Char('[' | 'O'))
+    ) || !event::poll(Duration::ZERO)?
+    {
+        return Ok(VecDeque::from([first]));
+    }
+    let second = event::read()?;
+    let code = match second.as_key_press_event().map(|k| k.code) {
+        Some(KeyCode::Char('A')) => KeyCode::Up,
+        Some(KeyCode::Char('B')) => KeyCode::Down,
+        Some(KeyCode::Char('C')) => KeyCode::Right,
+        Some(KeyCode::Char('D')) => KeyCode::Left,
+        Some(KeyCode::Char('F')) => KeyCode::End,
+        Some(KeyCode::Char('H')) => KeyCode::Home,
+        _ => return Ok(VecDeque::from([first, second])),
+    };
+    Ok(VecDeque::from([Event::Key(code.into())]))
+}
 
 pub struct Terminal {
     out: BufWriter<Stdout>,
@@ -31,6 +66,7 @@ impl Terminal {
             term.out,
             EnterAlternateScreen,
             EnableBracketedPaste,
+            EnableFocusChange,
             Hide,
             Clear(ClearType::All)
         )?;
@@ -71,7 +107,13 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = execute!(self.out, DisableBracketedPaste, Show, LeaveAlternateScreen);
+        let _ = execute!(
+            self.out,
+            DisableFocusChange,
+            DisableBracketedPaste,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = terminal::disable_raw_mode();
     }
 }
@@ -102,10 +144,28 @@ pub fn theme(settings: &Settings) -> Theme {
         active_label: tmux_style(&settings.active_style),
         prompt: tmux_style(&settings.prompt_style),
         surface,
+        status_colors: true,
     }
 }
 
-fn tmux_style(value: &str) -> Style {
+/// Configuration is strict, while tmux can supply additional attributes
+/// that Orbmux has always ignored.
+pub(crate) fn checked_style(value: &str) -> Option<Style> {
+    for item in value.split(',') {
+        match item {
+            "bold" | "italics" | "underscore" | "reverse" => {}
+            _ => {
+                color(
+                    item.strip_prefix("fg=")
+                        .or_else(|| item.strip_prefix("bg="))?,
+                )?;
+            }
+        }
+    }
+    Some(tmux_style(value))
+}
+
+pub(super) fn tmux_style(value: &str) -> Style {
     let mut style = Style::new();
     for item in value.split(',') {
         style = match item {
@@ -150,6 +210,7 @@ pub enum Shortcut {
     Toggle,
     NewThread,
     RenameThread,
+    Archive,
     Workspaces,
     Sessions,
     SelectIndex(usize),
@@ -193,6 +254,8 @@ impl Shortcuts {
                 Shortcut::Sessions
             } else if matches(",") {
                 Shortcut::RenameThread
+            } else if matches("d") {
+                Shortcut::Archive
             } else if (matches!(event.code, KeyCode::Char('%' | '"'))
                 && (mods - KeyModifiers::SHIFT).is_empty())
                 || (multiple
@@ -222,6 +285,10 @@ impl Shortcuts {
         }
         None
     }
+}
+
+pub(super) fn has_prefix(settings: &Settings) -> bool {
+    tmux_key(&settings.prefix).is_some() || tmux_key(&settings.prefix2).is_some()
 }
 
 fn tmux_key(mut key: &str) -> Option<(KeyCode, KeyModifiers)> {
@@ -272,4 +339,43 @@ fn tmux_key(mut key: &str) -> Option<(KeyCode, KeyModifiers)> {
         _ => KeyCode::F(key.strip_prefix('F')?.parse().ok()?),
     };
     Some((code, mods))
+}
+
+/// Resolve hints and plugin collisions through the same chord table used for input.
+fn chord(settings: &Settings, c: char) -> Option<Shortcut> {
+    let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+    (Shortcuts { armed: true }).press(settings, key, true)
+}
+
+pub(super) fn archive_hint(settings: &Settings) -> Option<String> {
+    matches!(chord(settings, 'd'), Some(Shortcut::Archive)).then(|| settings.sequence("d archive"))
+}
+
+pub(super) fn new_thread_hint(settings: &Settings) -> Option<String> {
+    if settings.prefix == "None" && settings.prefix2 == "None" {
+        return None;
+    }
+    let (code, modifiers) = tmux_key(&settings.new_window)?;
+    let key = KeyEvent::new(code, modifiers);
+    matches!(
+        (Shortcuts { armed: true }).press(settings, key, true),
+        Some(Shortcut::NewThread)
+    )
+    .then(|| settings.sequence(&settings.new_window))
+}
+
+pub(crate) fn reserved(settings: &Settings, lhs: &str) -> Option<&'static str> {
+    let c = lhs.strip_prefix("<prefix>")?.chars().next()?;
+    Some(match chord(settings, c)? {
+        Shortcut::Toggle => "switch view",
+        Shortcut::Sessions => "sessions",
+        Shortcut::Workspaces => "workspaces",
+        Shortcut::NewThread => "new thread",
+        Shortcut::RenameThread => "rename thread",
+        Shortcut::Archive => "archive",
+        Shortcut::SelectIndex(_) => "select index",
+        Shortcut::Prefix => "prefix",
+        Shortcut::Pane(_) => "panes",
+        Shortcut::Unbound => return None,
+    })
 }

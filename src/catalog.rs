@@ -1,8 +1,11 @@
 use crate::{
     config::{Config, address_parts},
-    model::{ProviderSettings, State, ThreadContext, ThreadSummary, check_text},
+    model::{
+        ProviderSettings, State, ThreadContext, ThreadSummary, check_text,
+        lifecycle::{PendingRequest, RequestKind, Status},
+    },
     worktrees::{
-        feature::{Binding, ThreadCheckout},
+        feature::{Binding, ThreadCheckout, ThreadDirectory},
         git,
     },
 };
@@ -11,12 +14,66 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use uuid::Uuid;
 
-// Older writers must not discard a draft's provider selection.
-const VERSION: u32 = 9;
+// Older writers would discard project bindings on the next checkpoint.
+const VERSION: u32 = 13;
+const JOURNAL_VERSION: u32 = 10;
+
+/// A blocking request puts the task in INPUT_REQUIRED. Leave that decision
+/// to the core and only offer a choice while the provider can keep working.
+pub(crate) fn optional_questions(thread: &State) -> impl Iterator<Item = &PendingRequest> {
+    thread
+        .turns
+        .last()
+        .into_iter()
+        .filter(|turn| turn.task_state() == "TASK_STATE_WORKING")
+        .flat_map(|turn| {
+            turn.requests()
+                .filter(move |r| r.kind == RequestKind::Question && turn.has_open_request(&r.id))
+        })
+}
+
+pub(crate) fn operator_summary(thread: &State) -> ThreadSummary {
+    let mut summary = thread.summary();
+    if let Some(newest) = optional_questions(thread).last() {
+        summary.pending_request = Some(newest.clone());
+    }
+    summary
+}
+
+/// Lua and public API clients must both have exact evidence for the current
+/// title. A thread can keep a draft-derived name long after it was sent.
+pub(crate) fn public_thread_name(row: &ThreadSummary, verified: Option<&String>) -> String {
+    match verified {
+        Some(name) if name == &row.thread_name => name.clone(),
+        _ => format!("Thread {:.8}", row.thread_id),
+    }
+}
+
+pub(crate) fn public_status(status: Status) -> &'static str {
+    match status {
+        Status::Parked => "parked",
+        Status::Working => "working",
+        Status::WaitingForYou => "waiting_for_you",
+        Status::TurnFinished => "turn_finished",
+        Status::Failed => "failed",
+        Status::Interrupted => "interrupted",
+        Status::ReadyForReview => "ready_for_review",
+        Status::Done => "done",
+    }
+}
+
+pub(crate) fn public_request_kind(row: &ThreadSummary) -> Option<&'static str> {
+    row.pending_request
+        .as_ref()
+        .map(|request| match request.kind {
+            RequestKind::Approval => "approval",
+            RequestKind::Question => "question",
+        })
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Catalog {
@@ -32,11 +89,24 @@ pub struct Catalog {
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub pending_tmux_imports: BTreeSet<String>,
     version: u32,
+    #[serde(default)]
+    pub(crate) checkpoint: Uuid,
+    #[serde(default)]
+    pub(crate) bindings: crate::bindings::Bindings,
     default_thread: String,
     #[serde(default)] // The version 1 catalog stored sessions only in thread contexts.
     sessions: BTreeMap<String, Session>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     placements: BTreeMap<Uuid, (ParkDraft, String)>,
+    /// Prompt operation bindings survive route changes and thread deletion.
+    /// Only fingerprints are stored, never an additional copy of the input.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) prompt_operations: BTreeMap<Uuid, [u8; 32]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) offline_queue: BTreeMap<Uuid, crate::offline::Entry>,
+    /// Only titles known to be public. Never infer this from status or draft contents.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) public_thread_names: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     thread_checkouts: BTreeMap<String, ThreadCheckout>,
     pub threads: BTreeMap<String, State>,
@@ -55,6 +125,9 @@ pub struct Session {
     /// Execution host to default worktree root, independent of either display name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub checkouts: BTreeMap<String, PathBuf>,
+    /// Exact starting paths, including plain directories and Git subdirectories.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub directories: BTreeMap<String, PathBuf>,
 }
 
 impl Session {
@@ -66,11 +139,32 @@ impl Session {
             archived: false,
             deletion_pending: None,
             checkouts: BTreeMap::new(),
+            directories: BTreeMap::new(),
         }
     }
 
     pub fn key(&self) -> String {
         format!("{}/{}", self.session_host, self.session_id)
+    }
+
+    pub fn starting_directory(&self, host: &str) -> Option<&PathBuf> {
+        self.directories
+            .get(host)
+            .or_else(|| self.checkouts.get(host))
+    }
+
+    // The first deliberate choice wins over an automatically discovered
+    // workspace root. Later /cd commands belong to the individual thread.
+    fn remember_directory(&mut self, host: &str, path: &Path, tree: Option<&ThreadCheckout>) {
+        if self.directories.contains_key(host) || tree.is_some_and(|t| t.private) {
+            return;
+        }
+        self.directories.insert(host.into(), path.to_owned());
+        if let Some(tree) = tree {
+            self.checkouts.insert(host.into(), tree.root.clone());
+        } else {
+            self.checkouts.remove(host);
+        }
     }
 }
 
@@ -98,7 +192,7 @@ pub struct ParkDraft {
     /// Thread title.
     #[arg(long)]
     pub name: String,
-    /// Starting directory on the execution orb (defaults to its configured workspace).
+    /// Starting directory on the execution orb (defaults to the session, then its workspace).
     #[arg(long)]
     pub directory: Option<PathBuf>,
     /// Give only this thread an existing Git checkout on the execution host.
@@ -125,6 +219,8 @@ impl Catalog {
         let session = Session::from_context(&state.context);
         Self {
             version: VERSION,
+            checkpoint: Uuid::new_v4(),
+            bindings: crate::bindings::Bindings::new(),
             managed_pairs: vec![],
             deletions: BTreeMap::new(),
             deleted_members: BTreeMap::new(),
@@ -132,6 +228,9 @@ impl Catalog {
             default_thread: state.thread.clone(),
             sessions: BTreeMap::from([(session.key(), session)]),
             placements: BTreeMap::new(),
+            prompt_operations: BTreeMap::new(),
+            offline_queue: BTreeMap::new(),
+            public_thread_names: BTreeMap::new(),
             thread_checkouts: BTreeMap::new(),
             threads: BTreeMap::from([(state.thread.clone(), state)]),
         }
@@ -146,6 +245,11 @@ impl Catalog {
             config.peer.as_ref().map(|p| p.thread.clone()),
             context,
         ));
+        // Only a fresh default thread is known to have the configured ID as its name.
+        catalog.public_thread_names.insert(
+            config.thread.clone(),
+            catalog.threads[&config.thread].context.thread_name.clone(),
+        );
         let session = catalog
             .sessions
             .get_mut(&config.thread)
@@ -156,42 +260,64 @@ impl Catalog {
         Ok(catalog)
     }
 
+    #[cfg(test)]
     pub fn load(bytes: &[u8], config: &Config) -> Result<(Self, bool)> {
-        let mut saved: Value = serde_json::from_slice(bytes)?;
-        let legacy = saved.get("version").is_none();
-        let mut catalog = if legacy {
-            let object = saved.as_object_mut().context("expected a saved thread")?;
-            if !object.contains_key("context") {
-                object.insert(
-                    "context".into(),
-                    serde_json::to_value(default_context(config)?)?,
+        Self::load_with(bytes, config, |_| Ok(false))
+    }
+
+    fn decode(bytes: &[u8], config: &Config) -> Result<(Self, bool)> {
+        // Avoid building a second, untyped copy of every event at startup.
+        // Only pre-catalog saves need their JSON edited before decoding.
+        let error = match serde_json::from_slice::<Self>(bytes) {
+            Ok(mut catalog) => {
+                ensure!(
+                    (1..=VERSION).contains(&catalog.version),
+                    "unsupported catalog version"
                 );
+                if catalog.version < 7 {
+                    #[derive(Deserialize)]
+                    struct Registrations {
+                        #[serde(default)]
+                        native_sessions: Value,
+                    }
+                    let old: Registrations = serde_json::from_slice(bytes)?;
+                    catalog.pending_tmux_imports = old
+                        .native_sessions
+                        .as_object()
+                        .into_iter()
+                        .flat_map(|records| records.keys().cloned())
+                        .collect();
+                }
+                return Ok((catalog, false));
             }
-            let mut thread: State = serde_json::from_value(saved)?;
-            // Older writers may have serialized the default empty turns array.
-            // Preserve any structured history and submission IDs already on disk.
-            if thread.turns.is_empty() && thread.result_id.is_none() {
-                thread.import_turn_history();
-            }
-            Self::single(thread)
-        } else {
-            let version = saved["version"].as_u64();
-            ensure!(
-                version.is_some_and(|n| (1..=u64::from(VERSION)).contains(&n)),
-                "unsupported catalog version"
-            );
-            let registrations: BTreeSet<String> = saved
-                .get("native_sessions")
-                .and_then(Value::as_object)
-                .into_iter()
-                .flat_map(|records| records.keys().cloned())
-                .collect();
-            let mut catalog: Self = serde_json::from_value(saved)?;
-            if catalog.version < 7 {
-                catalog.pending_tmux_imports = registrations;
-            }
-            catalog
+            Err(error) => error,
         };
+        let mut saved: Value = serde_json::from_slice(bytes)?;
+        if saved.get("version").is_some() {
+            return Err(error.into());
+        }
+        let object = saved.as_object_mut().context("expected a saved thread")?;
+        if !object.contains_key("context") {
+            object.insert(
+                "context".into(),
+                serde_json::to_value(default_context(config)?)?,
+            );
+        }
+        let mut thread: State = serde_json::from_value(saved)?;
+        // Older writers may have serialized the default empty turns array.
+        // Preserve any structured history and submission IDs already on disk.
+        if thread.turns.is_empty() && thread.result_id.is_none() {
+            thread.import_turn_history();
+        }
+        Ok((Self::single(thread), true))
+    }
+
+    pub fn load_with(
+        bytes: &[u8],
+        config: &Config,
+        replay: impl FnOnce(&mut Catalog) -> Result<bool>,
+    ) -> Result<(Self, bool)> {
+        let (mut catalog, legacy) = Self::decode(bytes, config)?;
         ensure!(
             catalog.default_thread == config.thread,
             "saved state belongs to a different default thread"
@@ -214,6 +340,26 @@ impl Catalog {
         let upgrade_sessions = catalog.version == 1;
         let upgrade_checkouts = legacy || catalog.version < 3;
         let mut changed = legacy || catalog.version < VERSION;
+        if legacy || catalog.version < JOURNAL_VERSION {
+            catalog.checkpoint = Uuid::new_v4();
+        } else {
+            ensure!(
+                !catalog.checkpoint.is_nil(),
+                "missing catalog checkpoint ID"
+            );
+            // A live turn must see its committed output before crash recovery
+            // records the interruption and closes its requests.
+            // Version 10 already has a journal. Replay it even when an
+            // upgrade will immediately write a new checkpoint.
+            changed |= replay(&mut catalog)?;
+        }
+        if catalog.version < 13 {
+            catalog.bindings = crate::bindings::Bindings::new();
+        }
+        catalog.bindings.validate()?;
+        for (&id, entry) in &mut catalog.offline_queue {
+            changed |= entry.recover(id, &config.offline)?;
+        }
         for (key, thread) in &mut catalog.threads {
             ensure!(
                 *key == thread.thread && address_parts(key)?.0 == host,
@@ -313,6 +459,7 @@ impl Catalog {
             archived: false,
             deletion_pending: None,
             checkouts: BTreeMap::new(),
+            directories: BTreeMap::new(),
         };
         self.sessions.insert(request.session, session.clone());
         Ok(session)
@@ -338,6 +485,7 @@ impl Catalog {
             if let Some(s) = self.sessions.get_mut(&key)
                 && s.session_host == owner
                 && s.checkouts.is_empty()
+                && s.directories.is_empty()
                 && s.deletion_pending.is_none()
             {
                 s.archived = true;
@@ -380,6 +528,7 @@ impl Catalog {
         );
         for key in ids {
             self.threads.remove(key);
+            self.public_thread_names.remove(key);
             self.thread_checkouts.remove(key);
         }
         self.placements
@@ -423,13 +572,68 @@ impl Catalog {
         self.thread_checkouts.get(key).map(|t| &t.root)
     }
 
-    pub fn park(
+    pub fn preview_directory(&self, binding: Binding) -> Result<PathBuf> {
+        let directory = match binding {
+            Binding::Directory(path) => return Ok(path),
+            Binding::Git(tree) => ThreadDirectory {
+                path: tree.root.clone(),
+                checkout: Some(tree),
+            },
+            Binding::Saved(directory) | Binding::Explicit(directory) => directory,
+        };
+        directory.check_private(&self.thread_checkouts, None)?;
+        Ok(directory.path)
+    }
+
+    pub fn change_directory(&mut self, key: &str, directory: ThreadDirectory) -> Result<()> {
+        let session = self.thread(key)?.feature_key();
+        let (host, _) = address_parts(key)?;
+        let private = self
+            .thread_checkouts
+            .get(key)
+            .is_some_and(|tree| tree.private);
+        let path = directory.bind(&mut self.thread_checkouts, key)?;
+        if !private {
+            self.sessions
+                .get_mut(&session)
+                .context("unknown session")?
+                .remember_directory(host, &path, self.thread_checkouts.get(key));
+        }
+        self.thread_mut(key)?.context.directory = path;
+        Ok(())
+    }
+
+    pub fn set_session_directory(
+        &mut self,
+        key: &str,
+        host: &str,
+        directory: Option<ThreadDirectory>,
+    ) -> Result<Session> {
+        self.allow_placement(key)?;
+        let session = self
+            .sessions
+            .get_mut(key)
+            .with_context(|| format!("unknown session {key}"))?;
+        if let Some(directory) = &directory {
+            directory.check_private(&self.thread_checkouts, None)?;
+        }
+        session.checkouts.remove(host);
+        session.directories.remove(host);
+        if let Some(directory) = directory {
+            session.remember_directory(host, &directory.path, directory.checkout.as_ref());
+        }
+        self.pending_tmux_imports.remove(key);
+        Ok(session.clone())
+    }
+
+    fn park(
         &mut self,
         config: &Config,
         draft: ParkDraft,
         candidate: Binding,
-        empty_thread_id: Option<Uuid>,
+        placement: &crate::hosts::Placement,
     ) -> Result<ThreadSummary> {
+        let empty_thread_id = placement.empty_thread_id;
         self.allow_placement(&draft.session)?;
         check_text(&draft.name)?;
         let (execution_host, _) = address_parts(&config.thread)?;
@@ -469,12 +673,37 @@ impl Catalog {
                 name,
             })?;
         }
+        // The last thread using a shared checkout may have moved elsewhere.
+        // New threads in its session can still inherit that checkout.
+        if let Binding::Git(tree) = &candidate
+            && tree.private
+        {
+            ensure!(
+                !self
+                    .sessions
+                    .values()
+                    .any(|s| s.checkouts.get(execution_host) == Some(&tree.root)),
+                "checkout {} is reserved by a session",
+                tree.root.display()
+            );
+        }
         let session = self
             .sessions
             .get_mut(&draft.session)
             .expect("present session");
+        // An explicit --directory that established a shared Git checkout
+        // already chose the session's default. Keep its worktree root.
+        let chose_checkout = matches!(&candidate, Binding::Git(tree) if !tree.private)
+            && draft
+                .directory
+                .as_ref()
+                .is_some_and(|p| p != &config.workspace);
+        let cd = matches!(candidate, Binding::Explicit(_));
         let directory =
             candidate.bind(execution_host, session, &mut self.thread_checkouts, &key)?;
+        if cd || chose_checkout {
+            session.remember_directory(execution_host, &directory, self.thread_checkouts.get(&key));
+        }
         let context = ThreadContext {
             session_host: session.session_host.clone(),
             session_id: session.session_id.clone(),
@@ -486,6 +715,10 @@ impl Catalog {
         thread.draft = empty_thread_id.is_none().then_some(draft.text);
         thread.provider_settings = provider_settings;
         let summary = thread.summary();
+        if placement.public_name {
+            self.public_thread_names
+                .insert(key.clone(), summary.thread_name.clone());
+        }
         self.threads.insert(key, thread);
         Ok(summary)
     }
@@ -519,7 +752,7 @@ impl Catalog {
             return Ok(row);
         }
         let receipt = id.map(|id| (id, draft.clone()));
-        let row = self.park(config, draft, candidate, placement.empty_thread_id)?;
+        let row = self.park(config, draft, candidate, placement)?;
         if let Some((id, draft)) = receipt {
             self.placements.insert(
                 id,
@@ -527,6 +760,17 @@ impl Catalog {
             );
         }
         Ok(row)
+    }
+
+    pub fn rename_thread(&mut self, key: &str, name: &str) -> Result<()> {
+        let thread = self.thread_mut(key)?;
+        // Accepting the prefilled title unchanged must not publish the first line.
+        let changed = thread.context.thread_name != name;
+        thread.control(crate::model::Control::RenameThread { name: name.into() })?;
+        if changed {
+            self.public_thread_names.insert(key.into(), name.into());
+        }
+        Ok(())
     }
 
     pub fn rename_session(&mut self, session: &str, name: &str) -> Result<()> {
@@ -690,6 +934,71 @@ mod tests {
     }
 
     #[test]
+    fn plugin_titles_require_explicit_names_even_after_retry_and_send() -> Result<()> {
+        let config = config();
+        let mut catalog = Catalog::new(&config)?;
+        let draft: ParkDraft = serde_json::from_value(json!({
+            "session": "devbox/review", "name": "PRIVATE", "text": "PRIVATE\nsecond line"
+        }))?;
+        let mut placement = serde_json::from_value::<crate::hosts::Placement>(json!({
+            "request_id": Uuid::new_v4()
+        }))?;
+        let mut place = |placement: &crate::hosts::Placement| {
+            catalog.park_request(
+                &config,
+                draft.clone(),
+                Binding::from_start(&config.workspace)?,
+                placement,
+            )
+        };
+        let row = place(&placement)?;
+        let key = format!("devbox/{}", row.thread_id);
+        placement.public_name = true;
+        assert_eq!(place(&placement)?.thread_id, row.thread_id);
+        assert_eq!(catalog.public_thread_names[&config.thread], "default");
+        assert!(!catalog.public_thread_names.contains_key(&key));
+        catalog.rename_thread(&key, "PRIVATE")?;
+        let thread = catalog.thread_mut(&key)?;
+        thread.draft = Some("replacement".into());
+        thread.control(crate::model::Control::Send)?;
+        assert_eq!(thread.context.thread_name, "PRIVATE");
+        assert!(thread.draft.is_none());
+        assert!(!catalog.public_thread_names.contains_key(&key));
+
+        catalog.rename_thread(&key, "Release")?;
+        let (mut restored, _) = Catalog::load(&serde_json::to_vec(&catalog)?, &config)?;
+        assert_eq!(restored.public_thread_names[&key], "Release");
+        restored.remove_members("devbox/review", std::slice::from_ref(&key), true)?;
+        assert!(!restored.public_thread_names.contains_key(&key));
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_titles_survive_only_with_saved_public_name_evidence() -> Result<()> {
+        let config = config();
+        let mut catalog = Catalog::new(&config)?;
+        let row = catalog.park_request(
+            &config,
+            serde_json::from_value(json!({
+                "session": "devbox/review", "name": "Release", "text": "unsent notes"
+            }))?,
+            Binding::from_start(&config.workspace)?,
+            &crate::hosts::Placement {
+                public_name: true,
+                ..Default::default()
+            },
+        )?;
+        let key = format!("devbox/{}", row.thread_id);
+        let mut saved = serde_json::to_value(&catalog)?;
+        assert_eq!(saved["public_thread_names"][&key], "Release");
+        saved.as_object_mut().unwrap().remove("public_thread_names");
+        let (legacy, _) = Catalog::load(&serde_json::to_vec(&saved)?, &config)?;
+        assert!(legacy.public_thread_names.is_empty());
+        assert_eq!(legacy.thread(&key)?.context.thread_name, "Release");
+        Ok(())
+    }
+
+    #[test]
     fn empty_sessions_survive_rename_and_reopen_before_the_first_draft() {
         let config = config();
         let mut catalog = Catalog::new(&config).unwrap();
@@ -726,7 +1035,7 @@ mod tests {
                     provider_settings: Default::default(),
                 },
                 Binding::from_start(&config.workspace).unwrap(),
-                None,
+                &Default::default(),
             )
             .unwrap();
         assert_eq!(member.session_host, "buildbox");

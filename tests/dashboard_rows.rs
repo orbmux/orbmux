@@ -11,7 +11,7 @@ mod questions;
 #[path = "../src/ui/thread.rs"]
 mod thread;
 
-use clap::builder::styling::AnsiColor;
+use clap::builder::styling::{Ansi256Color, AnsiColor, Style};
 use dashboard::Panel;
 use layout::Theme;
 use model::lifecycle::{PendingRequest, Readings, RequestId, RequestKind, Status, ThreadSummary};
@@ -102,6 +102,7 @@ fn color_theme() -> Theme {
     Theme {
         active_label: AnsiColor::Yellow.on_default(),
         prompt: AnsiColor::Cyan.on_default(),
+        status_colors: true,
         ..Theme::default()
     }
 }
@@ -126,6 +127,58 @@ fn plain(frame: &str) -> String {
         }
     }
     out
+}
+
+#[test]
+fn only_the_status_cell_changes_color_even_in_selected_and_wrapped_rows() {
+    let styles = [
+        Style::new().dimmed(),
+        AnsiColor::Cyan.on_default(),
+        AnsiColor::Yellow.on_default().bold(),
+        AnsiColor::BrightBlue.on_default(),
+        AnsiColor::Red.on_default().bold(),
+        Ansi256Color(208).on_default(),
+        AnsiColor::Magenta.on_default().bold(),
+        AnsiColor::Green.on_default(),
+    ];
+    for ((status, label), style) in STATUSES.into_iter().zip(styles) {
+        let mut thread = callback(status);
+        thread.thread_name = format!("修復 {label}");
+        thread.activity = Some(format!("Reported {label}"));
+        for (panel, width) in [(SESSION, 120), (HOST, 24), (SESSION, 10)] {
+            for selection in [None, Some(("devbox", "t1"))] {
+                let render = |theme| {
+                    dashboard::render(
+                        std::slice::from_ref(&thread),
+                        panel,
+                        selection,
+                        width,
+                        54,
+                        theme,
+                    )
+                };
+                let color = render(color_theme());
+                let mono = render(Theme::default());
+                assert_eq!(plain(&color), plain(&mono));
+                let selected = selection.is_some();
+                let accent = if selected { style.invert() } else { style };
+                for part in layout::wrap(label, width) {
+                    let painted = layout::paint(&part, accent);
+                    assert_eq!(color.matches(&painted).count(), 1, "{color:?}");
+                    if style.get_fg_color().is_some() {
+                        assert!(!mono.contains(&painted), "{mono:?}");
+                    }
+                }
+                if width == 120 {
+                    let row = color.lines().nth(1).unwrap();
+                    assert!(row.contains(&format!("修復 {label}")), "{row:?}");
+                    let (_, tail) = row.split_once(&layout::paint(label, accent)).unwrap();
+                    assert_eq!(tail.starts_with("\x1b[7m"), selected, "{row:?}");
+                    assert!(plain(tail).contains("12s ago"));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -454,7 +507,12 @@ fn a_short_reader_keeps_the_question_and_answer_key_above_other_details() {
     };
     let first = render(&view);
     let text = plain(&first.lines.join("\n"));
-    for label in ["Which suite?", "- Unit", "- Integration", "i answer"] {
+    for label in [
+        "Which suite?",
+        "- Unit",
+        "- Integration",
+        "i or Enter to answer",
+    ] {
         assert!(text.contains(label), "{text}");
     }
     view.scroll_by(&first, isize::MAX);
@@ -493,7 +551,8 @@ fn answer_selection_stays_visible_in_short_panes_and_uses_the_configured_reply_k
     };
     let mut view = ThreadView::default();
     view.reply_key = Some('e');
-    view.answers = answers::Answers::new(request.clone(), vec![question]);
+    view.answers
+        .push(answers::Answers::new(request.clone(), vec![question]).unwrap());
     let mut entries = vec![Entry::Request(request)];
     entries.extend(filler(20));
     let render = |view: &ThreadView, h| view.render(&summary, &entries, 38, h, color_theme(), &[]);
@@ -531,7 +590,7 @@ fn answer_selection_stays_visible_in_short_panes_and_uses_the_configured_reply_k
         let text = plain(&frame.lines.join("\n"));
         assert!(text.contains(&format!("› {label}")), "{text}");
         assert!(text.lines().all(|l| l.width() <= 38));
-        view.answers.as_mut().unwrap().move_by(1);
+        view.answers[0].move_by(1);
     }
     let frame = render(&view, 8);
     view.scroll_by(&frame, isize::MAX);
@@ -660,6 +719,78 @@ fn failure_and_interruption_keep_the_partial_reply_and_outcome_in_order() {
 }
 
 #[test]
+fn first_prompt_padding_preserves_layout_and_stays_out_of_cached_history() {
+    let mut summary = callback(Status::Parked);
+    summary.activity = None;
+    summary.activity_at = None;
+    summary.readings = Readings::default();
+    let mut view = ThreadView::default();
+    view.first_prompt = true;
+    for draft in [None, Some(String::new())] {
+        view.draft = draft;
+        let render =
+            |previous| view.render_cached(&summary, &[], (80, 24), color_theme(), &[], previous);
+        let plain = render(None);
+        let mut decorated = render(None);
+        decorated.paint_padding(80, |lines, width| {
+            assert_eq!(width, 76);
+            assert!(lines.iter().all(String::is_empty));
+            lines.fill("⣿".into());
+        });
+        assert_eq!(decorated.cursor, plain.cursor);
+        assert_eq!(decorated.page_rows, plain.page_rows);
+        assert_eq!(decorated.at_bottom(), plain.at_bottom());
+        assert!(matches!(decorated.anchor, Anchor::Latest));
+        for (i, row) in decorated.lines.iter().enumerate() {
+            if (5..20).contains(&i) {
+                assert_eq!(row, "  ⣿");
+            } else {
+                assert_eq!(row, &plain.lines[i]);
+            }
+        }
+        assert_eq!(render(Some(decorated)).lines, plain.lines);
+    }
+}
+
+#[test]
+fn redraw_reuses_wrapping_but_updates_the_editor_viewport_and_tool_details() {
+    let summary = callback(Status::Working);
+    let entries = [
+        tool("Ran tests", "details"),
+        agent("an answer that wraps on narrow screens"),
+    ];
+    let mut view = ThreadView::default();
+    let frame = view.render(&summary, &entries, 60, 26, Theme::default(), &[]);
+    let mut previous = Some(frame);
+    view.draft = Some("new draft".into());
+    for (width, height) in [(60, 26), (60, 18), (23, 24), (0, 0), (50, 26)] {
+        let cached = view.render_cached(
+            &summary,
+            &entries,
+            (width, height),
+            Theme::default(),
+            &[],
+            previous,
+        );
+        let fresh = view.render(&summary, &entries, width, height, Theme::default(), &[]);
+        assert_eq!(cached.lines, fresh.lines);
+        assert_eq!(cached.cursor, fresh.cursor);
+        previous = Some(cached);
+    }
+    view.toggle_tools(0);
+    let expanded = view.render_cached(
+        &summary,
+        &entries,
+        (50, 26),
+        Theme::default(),
+        &[],
+        previous,
+    );
+    assert!(expanded.lines.join("\n").contains("details"));
+    assert_eq!(expanded.nearest_tools(&entries), Some(0));
+}
+
+#[test]
 fn legacy_shell_activity_stays_in_expanded_details() {
     let mut summary = callback(Status::Working);
     let command = "/usr/bin/zsh -lc 'echo marker\nmore' (completed)";
@@ -721,6 +852,36 @@ fn only_consecutive_tools_collapse_and_each_group_expands_independently() {
 }
 
 #[test]
+fn expanding_activity_includes_offscreen_and_incoming_groups() {
+    let summary = callback(Status::Working);
+    let mut entries = vec![tool("Check setup", "Setup complete")];
+    entries.extend(filler(20));
+    entries.push(tool("Run tests", "Tests passed"));
+    let mut view = ThreadView::default();
+    let render =
+        |v: &ThreadView, log: &[Entry]| v.render(&summary, log, 80, 18, Theme::default(), &[]);
+    let frame = render(&view, &entries);
+    assert!(!frame.lines.join("\n").contains("Check setup"));
+    view.toggle_all_tools(&frame);
+    entries.extend([agent("One more check"), tool("Lint", "No warnings")]);
+    let tail = render(&view, &entries);
+    assert!(tail.at_bottom());
+    let text = tail.lines.join("\n");
+    assert!(text.contains("Tests passed") && text.contains("No warnings"));
+
+    view.scroll_by(&tail, -100);
+    let top = render(&view, &entries);
+    assert!(top.lines.join("\n").contains("Setup complete"));
+    view.toggle_all_tools(&top);
+    let closed = render(&view, &entries);
+    assert!(!closed.at_bottom());
+    assert!(!closed.lines.join("\n").contains("Setup complete"));
+    view.scroll_to_bottom();
+    let text = render(&view, &entries).lines.join("\n");
+    assert!(!text.contains("Tests passed") && !text.contains("No warnings"));
+}
+
+#[test]
 fn scrolled_transcript_stays_put_while_a_stream_grows_then_resumes_following() {
     let summary = callback(Status::Working);
     let mut entries = filler(40);
@@ -728,6 +889,7 @@ fn scrolled_transcript_stays_put_while_a_stream_grows_then_resumes_following() {
     let render =
         |v: &ThreadView, log: &[Entry]| v.render(&summary, log, 40, 12, Theme::default(), &[]);
     let live = render(&view, &entries);
+    assert!(live.at_bottom());
     assert!(live.lines.join("\n").contains("line 39"));
     view.scroll_by(&live, -12);
     let earlier = render(&view, &entries).lines;
@@ -737,9 +899,15 @@ fn scrolled_transcript_stays_put_while_a_stream_grows_then_resumes_following() {
     }
     entries.push(agent("A later turn"));
     let frozen = render(&view, &entries);
+    assert!(!frozen.at_bottom());
     assert_eq!(frozen.lines, earlier);
-    view.scroll_by(&frozen, isize::MAX);
-    let tail = render(&view, &entries).lines.join("\n");
+    // A taller pane can show the last line even with a saved scroll position.
+    let taller = view.render(&summary, &entries, 40, 48, Theme::default(), &[]);
+    assert!(taller.at_bottom());
+    view.scroll_to_bottom();
+    let resumed = render(&view, &entries);
+    assert!(resumed.at_bottom());
+    let tail = resumed.lines.join("\n");
     assert!(
         tail.contains("Streamed continuation") && tail.contains("A later turn"),
         "{tail}"
@@ -1052,17 +1220,23 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
     first.execution_host = first.session_host.clone();
     first.thread_name = "Session indexing".into();
     first.activity = None;
-    first.activity_at = None;
     let mut second = first.clone();
     second.session_host = "devbox".into();
     second.execution_host = "devbox".into();
     second.session_name = "oauth".into();
     second.thread_name = "Retry token expiry".into();
     second.status = Status::WaitingForYou;
-    let rows = [first, second];
-    for width in [48, 94] {
+    second.activity_at = Some(52);
+    let mut parked = first.clone();
+    parked.session_host = "laptop".into();
+    parked.execution_host = parked.session_host.clone();
+    parked.thread_name = "Plan".into();
+    parked.status = Status::Parked;
+    parked.activity_at = None;
+    let rows = [first, second, parked];
+    for width in [60, 80, 94] {
         let mut tabs = Vec::new();
-        for s in &rows {
+        for (s, elapsed) in rows.iter().zip(["12s ago", "2s ago", "—"]) {
             let scope = Panel::Session {
                 host: &s.session_host,
                 id: &s.session_id,
@@ -1075,7 +1249,7 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
                     current: None,
                 },
                 width,
-                0,
+                54,
                 Theme::default(),
                 |_| None,
             );
@@ -1090,13 +1264,88 @@ fn dashboard_columns_match_across_session_groups_and_pane_widths() {
                 row.trim_start()
                     .starts_with(&format!("[0] {}", s.thread_name))
             );
-            let provider = row.find("Codex").unwrap();
-            let status = row.find(s.status.label()).unwrap();
-            assert!(provider < status);
-            tabs.push((provider, status));
+            let column = |label: &str| row.split_once(label).unwrap().0.width();
+            let status = column(s.status.label());
+            let time = column(elapsed);
+            let provider = column("Codex");
+            assert!(status < time && time < provider, "{row}");
+            tabs.push((status, time, provider));
         }
-        assert_eq!(tabs[0], tabs[1]);
+        assert!(tabs.iter().all(|tab| tab == &tabs[0]), "{tabs:?}");
     }
+}
+
+#[test]
+fn narrow_panels_move_provider_and_details_after_the_last_activity_time() {
+    let mut thread = callback(Status::WaitingForYou);
+    thread.thread_name = "修復 callback retries for all sessions".into();
+    thread.pending_request = Some(approval("turn2", RequestId::Number(7.into())));
+    for panel in [SESSION, HOST] {
+        for width in [24, 36, 48, 80] {
+            let frame = plain(&dashboard::render(
+                std::slice::from_ref(&thread),
+                panel,
+                None,
+                width,
+                86_442,
+                Theme::default(),
+            ));
+            let mut rest = frame.as_str();
+            for label in [
+                "修復",
+                "* Waiting for you",
+                "1d ago",
+                "Codex",
+                "Approval",
+                "Callback test failed",
+            ] {
+                rest = rest
+                    .split_once(label)
+                    .unwrap_or_else(|| panic!("missing {label} in {frame}"))
+                    .1;
+            }
+            assert_eq!(frame.matches("1d ago").count(), 1);
+            if width >= 48 {
+                assert!(frame.lines().nth(1).unwrap().contains("1d ago"), "{frame}");
+            }
+        }
+    }
+}
+
+#[test]
+fn model_uses_spare_space_without_displacing_activity_or_repeating_status() {
+    let mut thread = callback(Status::TurnFinished);
+    thread.activity = Some("Turn finished".into());
+    thread.execution_host = thread.session_host.clone();
+    thread.readings.model = Some("gpt-5.4\x1b[2J".into());
+    for width in [60, 96] {
+        let frame = plain(&dashboard::render(
+            std::slice::from_ref(&thread),
+            SESSION,
+            None,
+            width,
+            54,
+            Theme::default(),
+        ));
+        assert_eq!(frame.matches("Turn finished").count(), 1, "{frame}");
+        assert_eq!(frame.lines().count(), 3, "{frame}");
+        assert_eq!(frame.contains("gpt-5.4"), width == 96, "{frame}");
+    }
+    thread.status = Status::Working;
+    thread.activity = Some("Running tests".into());
+    let frame = plain(&dashboard::render(
+        &[thread],
+        SESSION,
+        None,
+        88,
+        54,
+        Theme::default(),
+    ));
+    assert!(
+        frame.lines().nth(1).unwrap().contains("Running tests"),
+        "{frame}"
+    );
+    assert!(!frame.contains("gpt-5.4"), "{frame}");
 }
 
 #[test]
@@ -1193,5 +1442,184 @@ fn command_approvals_show_the_operation_and_retain_unfamiliar_permission_fields(
         }
         assert_eq!(screen.contains("internal-ref"), extended);
         assert_eq!(screen.contains("additionalPermissions"), extended);
+    }
+}
+
+#[test]
+fn independent_reader_layouts_keep_a_history_anchor_when_new_entries_precede_it() {
+    use thread::{ReaderLayout, Region};
+    let summary = callback(Status::Working);
+    let mut entries = filler(48);
+    let mut reading = ThreadView::default();
+    let following = ThreadView::default();
+    let custom = ReaderLayout {
+        above: vec![Region::Text("Book".into())],
+        below: vec![Region::Divider, Region::Header],
+    };
+    let render = |view: &ThreadView, log: &[Entry]| {
+        view.render_layout(
+            &summary,
+            log,
+            (50, 16),
+            Theme::default(),
+            &[],
+            (None, Some(&custom)),
+        )
+    };
+    let first = render(&reading, &entries);
+    reading.scroll_by(&first, -16);
+    let frozen = render(&reading, &entries);
+    let (entry, line) = reading.scroll_anchor().unwrap();
+    entries.insert(0, Entry::Notice("New delivery".into()));
+    reading.remap(|i| Some(i + 1));
+    assert_eq!(reading.scroll_anchor(), Some((entry + 1, line)));
+    for i in 1..=4 {
+        if let Some(Entry::Agent(text)) = entries.last_mut() {
+            text.push_str(&format!("\nDelta {i}"));
+        }
+        let tail = render(&following, &entries);
+        assert!(tail.at_bottom() && tail.lines.join("\n").contains(&format!("Delta {i}")));
+        let older = render(&reading, &entries);
+        assert_eq!(older.lines, frozen.lines);
+        assert!(older.lines[0].contains("Book"));
+        assert!(!older.at_bottom());
+    }
+}
+
+#[test]
+fn short_reader_yields_decorations_to_host_decisions() {
+    use thread::{ReaderLayout, Region};
+    let mut summary = callback(Status::WaitingForYou);
+    summary.pending_request = Some(PendingRequest {
+        kind: RequestKind::Question,
+        turn_id: "turn3".into(),
+        id: RequestId::Text("suite".into()),
+        text: "Which suite?\n- Unit\n- Integration".into(),
+        approval_choices: Default::default(),
+    });
+    let rows = ReaderLayout {
+        above: vec![Region::Text("Custom".into()); 7],
+        below: vec![Region::Text("More".into()); 4],
+    };
+    let view = ThreadView::default();
+    let frame = view.render_layout(
+        &summary,
+        &[],
+        (36, 8),
+        Theme::default(),
+        &[],
+        (None, Some(&rows)),
+    );
+    let text = frame.lines.join("\n");
+    assert!(
+        text.contains("Which suite?")
+            && text.contains("- Integration")
+            && text.contains("i or Enter to answer"),
+        "{text}"
+    );
+    assert!(matches!(frame.anchor, Anchor::Request(_)));
+    for height in 1..=5 {
+        let tiny = view.render_layout(
+            &summary,
+            &[],
+            (36, height),
+            Theme::default(),
+            &[],
+            (None, Some(&rows)),
+        );
+        if !tiny.lines.join("\n").contains("Which suite?") {
+            assert!(matches!(tiny.anchor, Anchor::Offscreen));
+        }
+    }
+}
+
+#[test]
+fn custom_reader_and_composer_keep_the_destination_and_private_caret_on_resize() {
+    use thread::{ComposerRow, ReaderLayout, Region};
+    let summary = callback(Status::TurnFinished);
+    let reader = ReaderLayout {
+        above: vec![Region::Text("Book".into())],
+        below: vec![Region::Divider],
+    };
+    let mut view = ThreadView::default();
+    view.draft = Some("first\n界here\nlast".into());
+    view.draft_caret = Some("first\n界".len());
+    view.composer.rows = vec![
+        ComposerRow::Text("My reply".into()),
+        ComposerRow::Control("external"),
+        ComposerRow::Editor,
+        ComposerRow::Control("draft"),
+    ];
+    for width in [36, 72] {
+        for height in 1..=18 {
+            let frame = view.render_layout(
+                &summary,
+                &[],
+                (width, height),
+                color_theme(),
+                &[],
+                (None, Some(&reader)),
+            );
+            let text = plain(&frame.lines.join("\n"));
+            let (row, col) = frame.cursor.unwrap();
+            assert_eq!(frame.lines.len(), height);
+            assert_eq!(plain(&frame.lines[row]).trim(), "界here", "{text}");
+            assert_eq!(col, layout::gutter(width) + "界".width(), "{text}");
+            if height >= 2 {
+                assert_eq!(text.matches("OAuth callback").count(), 1, "{text}");
+                assert!(text.contains("devbox"), "{text}");
+            }
+            if height <= 2 {
+                assert!(
+                    !text.contains("My reply") && !text.contains("Book"),
+                    "{text}"
+                );
+            }
+            if height == 18 {
+                let mut rows = text.lines();
+                for label in ["Book", "My reply", "Ctrl+G editor", "界here", "F5 draft"] {
+                    assert!(rows.any(|r| r.contains(label)), "{label} in {text}");
+                }
+                assert!(!text.contains("Enter send"), "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn individual_composer_controls_follow_the_current_host_actions() {
+    use thread::ComposerRow;
+    let summary = callback(Status::Parked);
+    let mut view = ThreadView::default();
+    view.draft = Some("text".into());
+    view.draft_caret = Some(0);
+    view.composer.vim = true;
+    view.composer.rows = vec![
+        ComposerRow::Editor,
+        ComposerRow::Control("provider"),
+        ComposerRow::Control("send"),
+        ComposerRow::Control("close"),
+    ];
+    let render = |v: &ThreadView| {
+        plain(
+            &v.render(&summary, &[], 48, 16, Theme::default(), &[])
+                .lines
+                .join("\n"),
+        )
+    };
+    view.mode = Some("INSERT");
+    let insert = render(&view);
+    assert!(
+        insert.contains("INSERT") && insert.contains("Enter newline"),
+        "{insert}"
+    );
+    for unavailable in ["Enter send", "Esc keep", "F2 provider"] {
+        assert!(!insert.contains(unavailable), "{insert}");
+    }
+    view.mode = Some("NORMAL");
+    view.can_configure = true;
+    let normal = render(&view);
+    for action in ["NORMAL", "Enter send", "Esc keep", "F2 provider"] {
+        assert_eq!(normal.matches(action).count(), 1, "{action} in {normal}");
     }
 }

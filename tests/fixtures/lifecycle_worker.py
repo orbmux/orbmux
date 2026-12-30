@@ -58,6 +58,15 @@ if request["input"]["text"] in ("Crash mid-turn", "Close mid-turn"):
     sys.exit(1 if request["input"]["text"] == "Crash mid-turn" else 0)
 
 emit("started", provider="Scripted")
+if request["input"]["text"] == "Run both suites":
+    emit("activity", text="Built unit tests")
+    emit("activity", text="Ran unit tests")
+    emit("text_delta", text="Now checking integration.")
+    emit("activity", text="Built integration tests")
+    emit("activity", text="Ran integration tests")
+    emit("completed")
+    sys.exit(0)
+
 emit("readings", model="model-A", effort="high", context_used=32000, context_limit=128000, context_percent=25)
 emit("text_delta", text="First ")
 emit("request", kind="approval", id=7, text="Proceed?")

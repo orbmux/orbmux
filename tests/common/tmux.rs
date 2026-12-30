@@ -52,6 +52,15 @@ impl Tmux {
         self.run(&args)
     }
 
+    #[allow(dead_code)]
+    pub fn all_threads(&self, orb: &Orb, extra: &[&str]) -> String {
+        let pane = self.dashboard(orb, extra);
+        self.shows(&pane, "Active sessions");
+        self.keys(&pane, &["Escape"]);
+        self.shows(&pane, "s sessions");
+        pane
+    }
+
     pub fn keys(&self, pane: &str, keys: &[&str]) {
         let mut cmd = vec!["send-keys", "-t", pane];
         cmd.extend_from_slice(keys);

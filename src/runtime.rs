@@ -1,7 +1,7 @@
 //! The execution orb owns each provider from the durable claim through cleanup.
 use crate::{
     config::Config,
-    model::lifecycle::{PendingRequest, RequestId},
+    model::lifecycle::RequestId,
     model::{Control, ProviderEvent, Report, State, TeammateReport, now},
     provider::{OperatorReply, Provider, Request},
     questions::Question,
@@ -24,6 +24,7 @@ use uuid::Uuid;
 pub struct Runtime {
     pub config: Config,
     pub hosts: crate::hosts::HostTree,
+    pub(crate) events: Arc<crate::events::Events>,
     pub(crate) placement_joins: crate::a2a::status::PlacementJoins,
     pub(crate) command_cache: crate::provider::commands::CommandCache,
     threads: Mutex<Threads>,
@@ -131,16 +132,22 @@ impl Threads {
             .and_then(|turn| turn.replies.clone())
     }
 
-    pub fn questions(&self, key: &str, request: &PendingRequest) -> Option<&Vec<Question>> {
+    pub fn questions(&self, key: &str) -> Vec<(RequestId, Vec<Question>)> {
         self.active
             .get(key)
-            .filter(|turn| turn.id == request.turn_id)?
-            .questions
-            .get(&request.id)
+            .into_iter()
+            .flat_map(|turn| &turn.questions)
+            .map(|(id, questions)| (id.clone(), questions.clone()))
+            .collect()
     }
 
     pub fn control(&mut self, key: &str, action: Control) -> Result<Option<watch::Sender<bool>>> {
         match &action {
+            Control::RenameThread { name } => {
+                self.store
+                    .edit(|catalog| catalog.rename_thread(key, name))?;
+                Ok(None)
+            }
             Control::Accept { result_id }
                 if self.store.data.thread(key)?.accepted_current_result() == Some(*result_id) =>
             {
@@ -210,13 +217,12 @@ impl Threads {
         if let ProviderEvent::PeerMessage { message, .. } = &event {
             crate::a2a::test_requests::check_target(&self.store.data, &request.thread, message)?;
         }
-        let request_id = match &event {
-            ProviderEvent::Request { id, .. }
-            | ProviderEvent::AsyncQuestion { id, .. }
-            | ProviderEvent::RequestResolved { id, .. } => Some(id.clone()),
-            _ => None,
-        };
-        let result = self.store.edit_thread(&request.thread, |s| {
+        if matches!(
+            event,
+            ProviderEvent::TextDelta { .. }
+                | ProviderEvent::Activity { .. }
+                | ProviderEvent::Readings(_)
+        ) {
             // Keep the command in local history. Only the label belongs in
             // the composer and the activity broadcast to other threads.
             if request.provider == Provider::Codex
@@ -224,15 +230,27 @@ impl Threads {
                 && text.starts_with("Shell command (")
                 && let Some((label, command)) = text.split_once('\n')
             {
-                let result = s.apply(
+                self.store.progress(
+                    &request.thread,
                     &request.turn_id,
                     ProviderEvent::Activity { text: label.into() },
+                    Some(command),
                 )?;
-                s.event("command_detail", command);
-                return Ok(result);
+            } else {
+                self.store
+                    .progress(&request.thread, &request.turn_id, event, None)?;
             }
-            s.apply(&request.turn_id, event)
-        })?;
+            return Ok(None);
+        }
+        let request_id = match &event {
+            ProviderEvent::Request { id, .. }
+            | ProviderEvent::AsyncQuestion { id, .. }
+            | ProviderEvent::RequestResolved { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+        let result = self
+            .store
+            .edit_thread(&request.thread, |s| s.apply(&request.turn_id, event))?;
         if let Some(id) = request_id {
             if questions.is_empty() {
                 turn.questions.remove(&id);
@@ -377,7 +395,8 @@ impl Runtime {
             eprintln!("cleaning up interrupted teammate test directories: {error:#}");
         }
         Ok(Self {
-            hosts: crate::hosts::HostTree::open(&config)?,
+            hosts: crate::hosts::HostTree::open(&config, store.events.clone())?,
+            events: store.events.clone(),
             placement_joins: Default::default(),
             command_cache: Default::default(),
             deletion_prompts: Default::default(),
@@ -531,6 +550,170 @@ mod tests {
     use super::*;
     use crate::model::ThreadContext;
     use std::fs;
+
+    fn test_runtime(root: &std::path::Path) -> Result<Runtime> {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "thread": "host/a", "listen": "127.0.0.1:7700", "control_token": "unused",
+            "workspace": root, "worker": ["true"]
+        }))?;
+        config.directory = root.into();
+        Runtime::open(config)
+    }
+
+    #[test]
+    fn streamed_output_survives_a_crash_without_rewriting_the_catalog() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = test_runtime(root.path())?;
+        let key = "host/a";
+        let path = root.path().join("state.json");
+        let mut threads = runtime.lock();
+        threads.control(key, Control::Say { text: "go".into() })?;
+        let launch = threads.claim(key, Provider::Codex)?.unwrap();
+        let checkpoint = fs::read(&path)?;
+        for event in [
+            ProviderEvent::TextDelta {
+                text: "part 1".into(),
+            },
+            ProviderEvent::Activity {
+                text: "Shell command (started)\npwd".into(),
+            },
+            ProviderEvent::TextDelta {
+                text: " + part 2".into(),
+            },
+            serde_json::from_str(r#"{"event":"readings","context_used":123}"#)?,
+        ] {
+            threads.observe(&launch.request, event, &[])?;
+        }
+        let thread = threads.store.data.thread(key)?;
+        let history = serde_json::to_value(&thread.history)?;
+        let reports = thread.teammate_replay((0, 0), (1, u64::MAX), key);
+        assert!(
+            fs::read(&path)? == checkpoint,
+            "streaming rewrote state.json"
+        );
+        drop(threads);
+        drop(runtime);
+        let reopened = test_runtime(root.path())?;
+        let threads = reopened.lock();
+        let thread = threads.store.data.thread(key)?;
+        assert_eq!(thread.turns[0].reply, "part 1 + part 2");
+        assert_eq!(serde_json::to_value(thread.summary())?["context_used"], 123);
+        assert_eq!(
+            serde_json::to_value(&thread.history[..history.as_array().unwrap().len()])?,
+            history
+        );
+        assert_eq!(
+            &thread.teammate_replay((0, 0), (1, u64::MAX), key)[..reports.len()],
+            reports
+        );
+        assert!(thread.active.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_feature_delivers_one_activity_to_all_members_without_resaving_history()
+    -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Arc::new(test_runtime(root.path())?);
+        let path = root.path().join("state.json");
+        runtime.lock().store.edit(|catalog| {
+            for key in ["host/b", "host/c", "host/d"] {
+                let context = catalog.thread("host/a")?.context.clone();
+                catalog
+                    .threads
+                    .insert(key.into(), State::new(key.into(), None, context));
+            }
+            Ok(())
+        })?;
+        runtime.lock().store.edit_thread("host/a", |thread| {
+            thread.apply(
+                "task",
+                ProviderEvent::Started {
+                    provider: None,
+                    provider_thread_id: None,
+                },
+            )
+        })?;
+        let checkpoint = fs::read(&path)?;
+        let host = runtime.clone();
+        let relay = tokio::spawn(async move { host.run_teammate_status().await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if runtime
+                    .lock()
+                    .store
+                    .data
+                    .threads
+                    .values()
+                    .filter(|s| s.teammate_status.contains_key("host/a"))
+                    .count()
+                    == 3
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        relay.abort();
+        let _ = relay.await;
+        assert!(
+            fs::read(&path)? == checkpoint,
+            "teammate delivery rewrote state.json"
+        );
+        // All recipients must be part of the same durable record.
+        let wal = fs::read_to_string(root.path().join("state.wal"))?;
+        let batches: Vec<_> = wal.lines().filter(|line| line.contains("host/b")).collect();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].contains("host/c") && batches[0].contains("host/d"));
+        drop(runtime);
+        let reopened = test_runtime(root.path())?;
+        for key in ["host/b", "host/c", "host/d"] {
+            assert_eq!(
+                reopened.lock().store.data.thread(key)?.teammate_status["host/a"].task_id,
+                "task"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_reconnect_finishes_the_previous_task_before_the_replacement() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let runtime = Arc::new(test_runtime(root.path())?);
+        let mut reader = {
+            let mut threads = runtime.lock();
+            threads.store.edit(|catalog| {
+                let sender = catalog.thread_mut("host/a")?;
+                let start = || ProviderEvent::Started {
+                    provider: None,
+                    provider_thread_id: None,
+                };
+                sender.apply("first", start())?;
+                sender.journal_teammate_activity();
+                let mut reader = State::new("host/b".into(), None, sender.context.clone());
+                let report = sender.teammate_replay((0, 0), (1, 0), "host/a").remove(0);
+                reader.teammate_status.insert("host/a".into(), report);
+                sender.apply("first", ProviderEvent::Completed)?;
+                sender.journal_teammate_activity();
+                sender.apply("second", start())?;
+                sender.journal_teammate_activity();
+                catalog.threads.insert("host/b".into(), reader);
+                Ok(())
+            })?;
+            threads.control("host/b", Control::Say { text: "go".into() })?;
+            threads.claim("host/b", Provider::Command)?.unwrap()
+        };
+        let host = runtime.clone();
+        let relay = tokio::spawn(async move { host.run_teammate_status().await });
+        let old = tokio::time::timeout(Duration::from_secs(2), reader.status.recv()).await??;
+        assert_eq!(old.task_id, "first");
+        assert!(old.terminal());
+        let new = tokio::time::timeout(Duration::from_secs(2), reader.status.recv()).await??;
+        assert_eq!(new.task_id, "second");
+        relay.abort();
+        Ok(())
+    }
 
     #[test]
     fn a_resume_identity_belongs_to_its_adapter_even_with_a_shared_display_name() {

@@ -1,17 +1,32 @@
-use crate::{a2a::tasks::Task, catalog::Catalog, config::Config, model::State};
-use anyhow::{Context, Result};
+mod journal;
+
+use crate::{
+    a2a::tasks::Task,
+    catalog::Catalog,
+    config::Config,
+    events::Events,
+    model::{ProviderEvent, State, TeammateReport},
+};
+use anyhow::{Context, Result, ensure};
+use journal::{Change, Journal};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{BufWriter, ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+use uuid::Uuid;
 
 pub struct Store {
     pub data: Catalog,
+    pub(crate) events: Arc<Events>,
     path: PathBuf,
     directory: File,
+    journal: Journal,
     lock: File,
+    reader_revisions: HashMap<String, Uuid>,
     task_updates: tokio::sync::broadcast::Sender<Task>,
 }
 
@@ -28,20 +43,33 @@ impl Store {
         lock.try_lock()
             .context("another orb may already own this state directory")?;
         let path = config.directory.join("state.json");
+        let journal = Journal::new(&path);
         let (data, changed) = match fs::read(&path) {
-            Ok(bytes) => Catalog::load(&bytes, config).context("reading saved threads")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Catalog::new(config)?, true),
+            Ok(bytes) => Catalog::load_with(&bytes, config, |data| journal.replay(data))
+                .context("reading saved threads")?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                ensure!(
+                    !path.with_extension("wal").try_exists()?,
+                    "state.wal exists without state.json, restore the matching snapshot"
+                );
+                (Catalog::new(config)?, true)
+            }
             Err(e) => return Err(e.into()),
         };
-        let store = Self {
+        let mut store = Self {
+            events: Arc::new(Events::new(config.host(), &data)),
             data,
             path,
             directory,
+            journal,
             lock,
+            reader_revisions: HashMap::new(),
             task_updates: tokio::sync::broadcast::channel(128).0,
         };
         if changed {
-            store.save(&store.data)?;
+            store
+                .journal
+                .checkpoint(&store.path, &store.directory, &mut store.data)?;
         } else {
             // A previous process could have died between rename and directory fsync.
             // Make the visible snapshot durable before returning any saved receipt.
@@ -50,12 +78,25 @@ impl Store {
         Ok(store)
     }
 
+    // Scoped to one thread and one daemon lifetime. Only readers that have
+    // requested a snapshot need a token, and a restart always forces a reload.
+    pub fn reader_revision(&mut self, key: &str) -> Result<Uuid> {
+        let thread = self.data.thread(key)?;
+        Ok(*self
+            .reader_revisions
+            .entry(thread.thread.clone())
+            .or_insert_with(Uuid::new_v4))
+    }
+
     // Commit each change before acknowledging it or exposing it to another task.
     pub fn edit<T>(&mut self, change: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         let mut next = self.data.clone();
         let result = change(&mut next)?;
-        self.save(&next)?;
+        self.journal
+            .checkpoint(&self.path, &self.directory, &mut next)?;
         self.data = next;
+        self.reader_revisions.clear();
+        self.events.catalog(&self.data);
         Ok(result)
     }
 
@@ -65,18 +106,212 @@ impl Store {
         change: impl FnOnce(&mut State) -> Result<T>,
     ) -> Result<T> {
         let before = self.watched_task(key);
-        let result = self.edit(|catalog| {
-            let thread = catalog.thread_mut(key)?;
-            let result = change(thread)?;
-            thread.journal_teammate_activity();
-            Ok(result)
+        let mut next = self.data.thread(key)?.clone();
+        let result = change(&mut next)?;
+        next.journal_teammate_activity();
+        // A control checkpoint still covers all threads, but its undo point
+        // only needs the thread being changed.
+        let previous = std::mem::replace(self.data.thread_mut(key)?, next);
+        if let Err(error) = self
+            .journal
+            .checkpoint(&self.path, &self.directory, &mut self.data)
+        {
+            *self.data.thread_mut(key)? = previous;
+            return Err(error);
+        }
+        self.events.thread(&self.data, key);
+        self.thread_changed(key, before);
+        Ok(result)
+    }
+
+    /// Binding changes do not modify any thread, reader or event cursor.
+    pub(crate) fn save_binding(&mut self, project: String, pin: Option<String>) -> Result<()> {
+        let previous = self.data.bindings.clone();
+        self.data.bindings.update(project, pin);
+        if let Err(error) = self.data.bindings.validate().and_then(|_| {
+            self.journal
+                .checkpoint(&self.path, &self.directory, &mut self.data)
+        }) {
+            self.data.bindings = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Checkpoint queue metadata independently of thread events and readers.
+    pub(crate) fn save_queue_entry(
+        &mut self,
+        id: Uuid,
+        entry: crate::offline::Entry,
+    ) -> Result<()> {
+        self.save_queue_entries(vec![(id, entry)])
+    }
+
+    /// Expiring a batch of prompts requires only one catalog checkpoint.
+    pub(crate) fn save_queue_entries(
+        &mut self,
+        updates: Vec<(Uuid, crate::offline::Entry)>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        for (id, entry) in &updates {
+            entry.validate(*id)?;
+        }
+        let previous: Vec<_> = updates
+            .into_iter()
+            .map(|(id, entry)| (id, self.data.offline_queue.insert(id, entry)))
+            .collect();
+        if let Err(error) = self
+            .journal
+            .checkpoint(&self.path, &self.directory, &mut self.data)
+        {
+            for (id, old) in previous.into_iter().rev() {
+                if let Some(entry) = old {
+                    self.data.offline_queue.insert(id, entry);
+                } else {
+                    self.data.offline_queue.remove(&id);
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Reserve an operation at a relay before attempting delivery. There is
+    /// no local thread mutation or reader invalidation for a remote request.
+    pub(crate) fn bind_prompt(&mut self, id: Uuid, fingerprint: [u8; 32]) -> Result<()> {
+        self.with_prompt_binding(id, fingerprint, |store| {
+            store
+                .journal
+                .checkpoint(&store.path, &store.directory, &mut store.data)
+        })
+    }
+
+    /// At execution, the receipt and thread mutation share a single checkpoint.
+    pub(crate) fn edit_prompt<T>(
+        &mut self,
+        key: &str,
+        id: Uuid,
+        fingerprint: [u8; 32],
+        change: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
+        self.with_prompt_binding(id, fingerprint, |store| store.edit_thread(key, change))
+    }
+
+    fn with_prompt_binding<T>(
+        &mut self,
+        id: Uuid,
+        fingerprint: [u8; 32],
+        commit: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(!id.is_nil(), "missing prompt operation ID");
+        ensure!(
+            !self.data.prompt_operations.contains_key(&id),
+            "prompt ID already bound"
+        );
+        self.data.prompt_operations.insert(id, fingerprint);
+        let result = commit(self);
+        if result.is_err() {
+            self.data.prompt_operations.remove(&id);
+        }
+        result
+    }
+
+    // The core only changes the last turn, readings and appended history for
+    // these three events. Keep an undo point while the thread lock is held.
+    pub fn progress(
+        &mut self,
+        key: &str,
+        turn: &str,
+        event: ProviderEvent,
+        detail: Option<&str>,
+    ) -> Result<()> {
+        let readings = matches!(event, ProviderEvent::Readings(_));
+        ensure!(
+            readings
+                || matches!(
+                    event,
+                    ProviderEvent::TextDelta { .. } | ProviderEvent::Activity { .. }
+                ),
+            "expected stream progress"
+        );
+        self.journal
+            .prepare(&self.path, &self.directory, &mut self.data)?;
+        let before = self.watched_task(key);
+        let state = self.data.thread_mut(key)?;
+        let last = state
+            .turns
+            .last()
+            .filter(|t| t.id == turn)
+            .context("unexpected turn for stream progress")?
+            .clone();
+        let previous = state.readings.clone();
+        let start = state.history.len();
+        let saved = state.apply(turn, event).and_then(|_| {
+            if let Some(command) = detail {
+                state.event("command_detail", command);
+            }
+            if readings {
+                if state.readings == previous {
+                    return Ok(());
+                }
+                self.journal.append(&Change::Readings {
+                    thread: key.into(),
+                    readings: state.readings.clone(),
+                })
+            } else {
+                let current = state.turns.last().expect("current turn");
+                self.journal.append(&Change::Progress {
+                    thread: key.into(),
+                    turn: turn.into(),
+                    activity_at: current.activity_at,
+                    revision: current.activity_revision,
+                    events: state.history[start..].to_vec(),
+                })
+            }
+        });
+        if let Err(error) = saved {
+            *state.turns.last_mut().expect("current turn") = last;
+            state.readings = previous;
+            state.history.truncate(start);
+            return Err(error);
+        }
+        state.journal_teammate_activity();
+        self.thread_changed(key, before);
+        Ok(())
+    }
+
+    pub fn record_teammates(
+        &mut self,
+        recipients: &[String],
+        report: &TeammateReport,
+    ) -> Result<()> {
+        for key in recipients {
+            self.data.thread(key)?;
+        }
+        self.journal
+            .prepare(&self.path, &self.directory, &mut self.data)?;
+        self.journal.append(&Change::Teammates {
+            recipients: recipients.to_vec(),
+            report: report.clone(),
         })?;
+        for key in recipients {
+            self.data
+                .thread_mut(key)?
+                .teammate_status
+                .insert(report.sender.clone(), report.clone());
+        }
+        Ok(())
+    }
+
+    fn thread_changed(&mut self, key: &str, before: Option<Task>) {
+        self.reader_revisions.remove(key);
         if let Some(task) = self.watched_task(key)
             && before.as_ref() != Some(&task)
         {
             let _ = self.task_updates.send(task);
         }
-        Ok(result)
     }
 
     fn watched_task(&self, key: &str) -> Option<Task> {
@@ -89,10 +324,6 @@ impl Store {
 
     pub fn subscribe_tasks(&self) -> tokio::sync::broadcast::Receiver<Task> {
         self.task_updates.subscribe()
-    }
-
-    fn save(&self, next: &Catalog) -> Result<()> {
-        write_snapshot(&self.path, &self.directory, next)
     }
 }
 
@@ -147,6 +378,330 @@ mod tests {
         }))?;
         config.directory = root;
         Ok(config)
+    }
+
+    fn streaming_store(config: &Config) -> Result<Store> {
+        let mut store = Store::open(config)?;
+        store.edit_thread(&config.thread, |s| {
+            s.apply(
+                "running",
+                ProviderEvent::Started {
+                    provider: None,
+                    provider_thread_id: None,
+                },
+            )
+        })?;
+        store.progress(
+            &config.thread,
+            "running",
+            ProviderEvent::TextDelta {
+                text: "saved".into(),
+            },
+            None,
+        )?;
+        Ok(store)
+    }
+
+    #[test]
+    fn upgrade_replays_journals_and_keeps_receipts_and_queue_entries() -> Result<()> {
+        for version in [10, 11, 12] {
+            let config = fixture()?;
+            drop(streaming_store(&config)?);
+            let path = config.directory.join("state.json");
+            let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            old["version"] = serde_json::json!(version);
+            old.as_object_mut().unwrap().remove("bindings");
+            let prompt = Uuid::new_v4();
+            if version >= 11 {
+                old["prompt_operations"][prompt.to_string()] = serde_json::to_value([1u8; 32])?;
+            }
+            let queued = Uuid::new_v4();
+            if version == 12 {
+                old["offline_queue"][queued.to_string()] =
+                    serde_json::to_value(crate::offline::tests::example())?;
+            }
+            fs::write(&path, serde_json::to_vec(&old)?)?;
+            let store = Store::open(&config)?;
+            assert_eq!(store.data.thread(&config.thread)?.turns[0].reply, "saved");
+            if version >= 11 {
+                assert_eq!(store.data.prompt_operations[&prompt], [1; 32]);
+            }
+            if version == 12 {
+                assert!(store.data.offline_queue.contains_key(&queued));
+            }
+            store.data.bindings.validate()?;
+            let upgraded: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            drop(store);
+            fs::remove_dir_all(config.directory)?;
+            assert_eq!(upgraded["version"], 13);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn binding_checkpoint_is_atomic_and_ambiguous_mappings_fail_closed() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let project = "a".repeat(64);
+        let pin = store
+            .data
+            .bindings
+            .pin(&config, &config.thread, &config.thread, None);
+        let before = store.reader_revision(&config.thread)?;
+        let wake = store.events.watch();
+        store.save_binding(project.clone(), Some(pin.clone()))?;
+        assert_eq!(store.reader_revision(&config.thread)?, before);
+        assert!(!wake.has_changed()?);
+        let scratch = config.directory.join("state.json.tmp");
+        fs::create_dir(&scratch)?;
+        assert!(store.save_binding(project.clone(), None).is_err());
+        assert_eq!(store.data.bindings.get(&project), Some(pin.as_str()));
+        fs::remove_dir(&scratch)?;
+        let path = store.path.clone();
+        drop(store);
+        let store = Store::open(&config)?;
+        assert_eq!(store.data.bindings.get(&project), Some(pin.as_str()));
+        drop(store);
+        let mut catalog: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let entries = catalog["bindings"]["projects"].as_array_mut().unwrap();
+        entries.push(entries[0].clone());
+        fs::write(&path, serde_json::to_vec(&catalog)?)?;
+        assert!(Store::open(&config).is_err());
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn queue_updates_roll_back_without_changing_readers_and_recover_after_restart() -> Result<()> {
+        use crate::offline::{State as QueueState, tests::example};
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let before = store.reader_revision(&config.thread)?;
+        let wake = store.events.watch();
+        let id = Uuid::new_v4();
+        let scratch = config.directory.join("state.json.tmp");
+        let mut entry = example();
+        fs::create_dir(&scratch)?;
+        assert!(store.save_queue_entry(id, entry.clone()).is_err());
+        assert!(store.data.offline_queue.is_empty());
+        fs::remove_dir(&scratch)?;
+        store.save_queue_entry(id, entry.clone())?;
+        let snapshot = fs::read(&store.path)?;
+        entry.state = QueueState::Sending;
+        fs::create_dir(&scratch)?;
+        assert!(store.save_queue_entry(id, entry.clone()).is_err());
+        assert_eq!(store.data.offline_queue[&id].state, QueueState::Pending);
+        assert_eq!(fs::read(&store.path)?, snapshot);
+        fs::remove_dir(&scratch)?;
+        store.save_queue_entry(id, entry.clone())?;
+        let held_id = Uuid::new_v4();
+        store.save_queue_entry(held_id, example())?;
+        assert_eq!(store.reader_revision(&config.thread)?, before);
+        assert!(!wake.has_changed()?);
+        drop(store);
+
+        let store = Store::open(&config)?;
+        let durable: Catalog = serde_json::from_slice(&fs::read(&store.path)?)?;
+        for catalog in [&store.data, &durable] {
+            let uncertain = &catalog.offline_queue[&id];
+            assert_eq!(uncertain.state, QueueState::Uncertain);
+            assert_eq!(uncertain.text, entry.text);
+            assert_eq!(uncertain.destination_id, entry.destination_id);
+            assert_eq!(catalog.offline_queue[&held_id].state, QueueState::Held);
+        }
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_receipts_and_thread_changes_commit_or_roll_back_together() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let key = &config.thread;
+        let id = Uuid::new_v4();
+        let submit = |s: &mut State| {
+            s.control(Control::FollowUp {
+                text: "once".into(),
+            })
+        };
+        let initial = store.reader_revision(key)?;
+        let before = fs::read(&store.path)?;
+        let wake = store.events.watch();
+        assert!(
+            store
+                .edit_prompt::<()>(key, id, [1; 32], |s| {
+                    s.draft = Some("uncommitted".into());
+                    anyhow::bail!("reject edit")
+                })
+                .is_err()
+        );
+        assert!(store.data.thread(key)?.draft.is_none());
+        assert!(!store.data.prompt_operations.contains_key(&id));
+
+        let scratch = config.directory.join("state.json.tmp");
+        fs::create_dir(&scratch)?;
+        assert!(store.edit_prompt(key, id, [1; 32], submit).is_err());
+        assert!(!store.data.prompt_operations.contains_key(&id));
+        assert!(store.data.thread(key)?.inbox.is_empty());
+        assert_eq!(store.reader_revision(key)?, initial);
+        assert_eq!(fs::read(&store.path)?, before);
+        assert!(!wake.has_changed()?);
+        fs::remove_dir(&scratch)?;
+
+        store.edit_prompt(key, id, [1; 32], submit)?;
+        assert_ne!(store.reader_revision(key)?, initial);
+        drop(store);
+        let mut store = Store::open(&config)?;
+        assert_eq!(store.data.prompt_operations[&id], [1; 32]);
+        assert_eq!(store.data.thread(key)?.inbox.len(), 1);
+        assert_eq!(store.data.thread(key)?.inbox[0].text, "once");
+        assert!(
+            store
+                .edit_prompt::<()>(key, id, [2; 32], |_| panic!("duplicate edit"))
+                .is_err()
+        );
+        assert_eq!(store.data.prompt_operations[&id], [1; 32]);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_receipt_recovers_with_the_draft_after_a_failed_directory_sync() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let key = &config.thread;
+        let id = Uuid::new_v4();
+        // The atomic rename succeeded, but the caller never saw a receipt.
+        let (pipe, _writer) = std::io::pipe()?;
+        store.directory = OwnedFd::from(pipe).into();
+        let save = |state: &mut State| {
+            state.draft = Some("private".into());
+            Ok(())
+        };
+        assert!(store.edit_prompt(key, id, [2; 32], save).is_err());
+        assert!(store.data.thread(key)?.draft.is_none());
+        assert!(!store.data.prompt_operations.contains_key(&id));
+        drop(store);
+
+        let store = Store::open(&config)?;
+        assert_eq!(store.data.thread(key)?.draft.as_deref(), Some("private"));
+        assert_eq!(store.data.prompt_operations[&id], [2; 32]);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn prompt_bindings_survive_restart_without_editing_local_threads() -> Result<()> {
+        let config = fixture()?;
+        let mut store = Store::open(&config)?;
+        let initial = store.reader_revision(&config.thread)?;
+        let wake = store.events.watch();
+        let id = Uuid::new_v4();
+        let scratch = config.directory.join("state.json.tmp");
+        fs::create_dir(&scratch)?;
+        assert!(store.bind_prompt(id, [3; 32]).is_err());
+        assert!(store.data.prompt_operations.is_empty());
+        fs::remove_dir(&scratch)?;
+        assert!(store.bind_prompt(Uuid::nil(), [3; 32]).is_err());
+        store.bind_prompt(id, [3; 32])?;
+        assert_eq!(store.reader_revision(&config.thread)?, initial);
+        assert!(!wake.has_changed()?);
+        drop(store);
+        let mut store = Store::open(&config)?;
+        assert!(store.bind_prompt(id, [4; 32]).is_err());
+        assert_eq!(store.data.prompt_operations[&id], [3; 32]);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reader_revisions_follow_committed_stream_and_catalog_changes() -> Result<()> {
+        let config = fixture()?;
+        let mut store = streaming_store(&config)?;
+        let key = &config.thread;
+        let initial = store.reader_revision(key)?;
+        let delta = || ProviderEvent::TextDelta {
+            text: "more".into(),
+        };
+        assert!(store.progress(key, "wrong", delta(), None).is_err());
+        assert_eq!(store.reader_revision(key)?, initial);
+        store.progress(key, "running", delta(), None)?;
+        let streamed = store.reader_revision(key)?;
+        assert_ne!(streamed, initial);
+        store.edit(|catalog| {
+            catalog.thread_mut(key)?.context.thread_name = "New name".into();
+            Ok(())
+        })?;
+        assert_ne!(store.reader_revision(key)?, streamed);
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_ignores_only_a_torn_tail_and_never_reapplies_a_retired_log() -> Result<()> {
+        let config = fixture()?;
+        let path = config.directory.join("state.wal");
+        drop(streaming_store(&config)?);
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        let original = fs::read(&path)?;
+        OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"partial-record")?;
+        let store = Store::open(&config)?;
+        assert_eq!(store.data.thread(&config.thread)?.turns[0].reply, "saved");
+        drop(store);
+        // Simulate a crash after a durable snapshot but before journal unlink.
+        fs::write(&path, original)?;
+        let store = Store::open(&config)?;
+        assert_eq!(store.data.thread(&config.thread)?.turns[0].reply, "saved");
+        assert_eq!(
+            store
+                .data
+                .thread(&config.thread)?
+                .history
+                .iter()
+                .filter(|e| e.kind == "agent_delta")
+                .count(),
+            1
+        );
+        drop(store);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_corrupt_complete_record_preserves_both_files_for_recovery() -> Result<()> {
+        let config = fixture()?;
+        let path = config.directory.join("state.wal");
+        let snapshot = config.directory.join("state.json");
+        drop(streaming_store(&config)?);
+        let checkpoint = fs::read(&snapshot)?;
+        let corrupted = fs::read_to_string(&path)?.replace("saved", "wrong");
+        fs::write(&path, &corrupted)?;
+        assert!(Store::open(&config).is_err());
+        assert_eq!(fs::read(&snapshot)?, checkpoint);
+        assert_eq!(fs::read_to_string(&path)?, corrupted);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn missing_snapshot_does_not_destroy_a_surviving_journal() -> Result<()> {
+        let config = fixture()?;
+        let path = config.directory.join("state.wal");
+        drop(streaming_store(&config)?);
+        let journal = fs::read(&path)?;
+        fs::remove_file(config.directory.join("state.json"))?;
+        assert!(Store::open(&config).is_err());
+        assert_eq!(fs::read(&path)?, journal);
+        fs::remove_dir_all(config.directory)?;
+        Ok(())
     }
 
     #[test]

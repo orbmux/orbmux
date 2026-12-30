@@ -1,0 +1,67 @@
+{
+  "width": 120,
+  "height": 24,
+  "previews": true,
+  "threads": [
+    {
+      "execution_host": "laptop",
+      "thread_id": "review",
+      "thread_name": "Check release notes",
+      "workspace_name": "Studio",
+      "session_name": "Launch",
+      "status": "working",
+      "provider": "codex"
+    },
+    {
+      "execution_host": "devbox",
+      "thread_id": "review",
+      "thread_name": "OAuth callback",
+      "workspace_name": "Studio",
+      "session_name": "Launch",
+      "status": "waiting_for_you",
+      "pending_request": "approval",
+      "provider": "codex",
+      "last_user_message": "Run the redirect checks.",
+      "last_agent_message": "The staging URL changed."
+    },
+    {
+      "execution_host": "builder",
+      "thread_id": "linux",
+      "thread_name": "Build Linux packages",
+      "status": "working",
+      "provider": "pi"
+    },
+    {
+      "execution_host": "devbox",
+      "thread_id": "locales",
+      "thread_name": "Translate 東京 guide",
+      "status": "working",
+      "provider": "codex"
+    },
+    {
+      "execution_host": "laptop",
+      "thread_id": "colors",
+      "thread_name": "Terminal palette",
+      "status": "ready_for_review"
+    },
+    {
+      "execution_host": "builder",
+      "thread_id": "cache",
+      "thread_name": "Dependency cache",
+      "status": "ready_for_review"
+    },
+    {
+      "execution_host": "laptop",
+      "thread_id": "docs",
+      "thread_name": "Update examples",
+      "status": "parked"
+    },
+    {
+      "execution_host": "relay",
+      "thread_id": "deploy",
+      "thread_name": "Deploy sandbox",
+      "status": "working",
+      "online": false
+    }
+  ]
+}

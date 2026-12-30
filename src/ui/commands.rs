@@ -1,21 +1,25 @@
 use super::layout::{self, Theme};
 use crate::{
     api,
-    provider::commands::{Command, Invocation, Menu, valid_name},
+    model::Provider,
+    provider::commands::{Command, Invocation, Menu, directory_command, valid_name},
 };
 use anyhow::{Context, Result, bail};
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use reqwest::RequestBuilder;
 use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
-pub(super) fn command_text(text: &str) -> bool {
+pub(super) fn command_text(text: &str, agent_commands: bool) -> bool {
     let Some(tail) = text.strip_prefix('/') else {
         return false;
     };
-    tail.is_empty()
-        || tail.split_whitespace().next().is_some_and(valid_name)
-            && !tail.starts_with(char::is_whitespace)
+    if tail.is_empty() || tail == "commands" {
+        return true;
+    }
+    let name = tail.split(char::is_whitespace).next().unwrap_or_default();
+    // Workers without a command catalog can still receive ordinary slash-prefixed prompts.
+    directory_command(name) || (agent_commands && valid_name(name))
 }
 
 enum Lookup {
@@ -32,6 +36,9 @@ pub(super) struct Picker {
 }
 
 pub(super) enum Choice {
+    Ignore,
+    Handled,
+    Refresh,
     Edit(String),
     Run(Invocation),
 }
@@ -116,12 +123,10 @@ impl Picker {
         if let Lookup::Loading(job) = &self.lookup {
             job.abort();
         }
-        if self
-            .menu
-            .as_ref()
-            .is_some_and(|m| m.provider != crate::model::Provider::Codex)
+        if let Some(menu) = &mut self.menu
+            && menu.provider != crate::model::Provider::Codex
         {
-            self.menu = None;
+            menu.commands.retain(|c| directory_command(&c.name));
         }
         self.requested_at = Instant::now();
         self.lookup = Lookup::Loading(tokio::spawn(api::json(request)));
@@ -139,6 +144,19 @@ impl Picker {
 
     pub fn loading(&self) -> bool {
         matches!(self.lookup, Lookup::Loading(_))
+    }
+
+    // Drop a provider-specific search when switching agents. Preserve shared
+    // commands, ordinary slash text, and any arguments the operator has typed.
+    pub fn stale_filter(&self, text: &str, provider: Option<Provider>) -> bool {
+        let query = text.trim_end();
+        self.menu
+            .as_ref()
+            .is_some_and(|m| Some(m.provider) != provider)
+            && query.starts_with('/')
+            && !query.contains(char::is_whitespace)
+            && !command_text(query, false)
+            && !self.entries(query).is_empty()
     }
 
     pub async fn update(&mut self, text: &str, wait: bool) {
@@ -200,7 +218,26 @@ impl Picker {
             .collect()
     }
 
-    pub fn move_by(&mut self, text: &str, delta: isize) {
+    pub async fn key(&mut self, text: &str, key: KeyEvent) -> Result<Choice> {
+        match key.code {
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok(Choice::Refresh);
+            }
+            KeyCode::Up => self.move_by(text, -1),
+            KeyCode::Down => self.move_by(text, 1),
+            KeyCode::Enter | KeyCode::Tab => {
+                return self.choose(text, key.code == KeyCode::Tab).await;
+            }
+            KeyCode::F(4 | 5) => {}
+            _ => {
+                self.reset();
+                return Ok(Choice::Ignore);
+            }
+        }
+        Ok(Choice::Handled)
+    }
+
+    fn move_by(&mut self, text: &str, delta: isize) {
         self.selected = self
             .selected
             .saturating_add_signed(delta)
@@ -285,7 +322,7 @@ impl Picker {
         rows
     }
 
-    pub async fn choose(&mut self, text: &str, complete: bool) -> Result<Choice> {
+    async fn choose(&mut self, text: &str, complete: bool) -> Result<Choice> {
         if text.trim_end() == "/commands" {
             self.reset();
             return Ok(Choice::Edit("/".into()));
@@ -310,6 +347,7 @@ impl Picker {
             })?;
         if (arg.is_none()
             && (cmd.choices.is_some()
+                || cmd.name == "cd"
                 || (menu.provider == crate::model::Provider::Codex && cmd.name == "rename")))
             || complete
         {

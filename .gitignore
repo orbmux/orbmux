@@ -34,5 +34,6 @@ go.work.sum
 /target/
 
 # Editor/IDE
+/nvim.log
 # .idea/
 # .vscode/

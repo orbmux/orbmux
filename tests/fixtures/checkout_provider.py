@@ -29,6 +29,7 @@ else:
     result(opening, {"thread": {"id": thread}})
     turn = receive()
     assert turn["params"]["threadId"] == thread
+    assert turn["params"]["cwd"] == str(Path.cwd())
     result(turn, {"turn": {"id": "t"}})
     notify("item/agentMessage/delta", threadId=thread, turnId="t", itemId="m",
            delta=inspect(turn["params"]["input"][0]["text"]))

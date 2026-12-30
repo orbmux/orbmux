@@ -1,0 +1,23 @@
+name: Verify Daily
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: daily
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: orbmux/orbmux
+          ref: ca4b385dbb4a45f1cbbdf364f688387f6cdcef61
+          path: host
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - run: cargo build --locked --release --manifest-path host/Cargo.toml
+      - run: PATH="$PWD/host/target/release:$PATH" python3 daily/tests/verify.py --tmux-plugin host/orbmux.tmux

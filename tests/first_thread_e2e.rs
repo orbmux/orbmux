@@ -27,9 +27,9 @@ struct Dashboards<'a> {
 
 impl<'a> Dashboards<'a> {
     fn open(terminal: &'a Tmux, build: &Orb, dev: &Orb) -> Self {
-        let session = terminal.dashboard(build, &[]);
+        let session = terminal.all_threads(build, &[]);
         let host_panel = |orb| {
-            let pane = terminal.dashboard(orb, &[]);
+            let pane = terminal.all_threads(orb, &[]);
             terminal.shows(&pane, "Tab host");
             terminal.keys(&pane, &["Tab"]);
             terminal.shows(&pane, "Host devbox");
@@ -58,12 +58,9 @@ impl<'a> Dashboards<'a> {
                         .take_while(|line| !line.trim().is_empty())
                         .any(|line| {
                             let row = tmux::table_text(line);
-                            row.split_once("] ")
-                                .and_then(|(_, cells)| cells.strip_prefix(TITLE))
-                                .and_then(|rest| rest.trim_start().split_once(' '))
-                                .is_some_and(|(_, fields)| {
-                                    fields == status || fields.starts_with(&format!("{status} "))
-                                })
+                            row.split_once("] ").is_some_and(|(_, cells)| {
+                                cells.starts_with(&format!("{TITLE} {status} "))
+                            })
                         })
                 },
             );
@@ -143,8 +140,8 @@ fn buildbox_editor_follows_one_devbox_thread_from_draft_to_acceptance() {
     let client = rig.attach("plain");
     rig.install_thread_tabs();
     client.keys(&["C-b", "a"]);
-    client.shows("Enter open");
-    client.keys(&["s", "n"]);
+    client.shows("Active sessions");
+    client.keys(&["n"]);
     client.shows("Session name");
     client.text(FEATURE);
     client.keys(&["Enter"]);
@@ -307,6 +304,9 @@ fn buildbox_editor_follows_one_devbox_thread_from_draft_to_acceptance() {
     client.shows("12.5% used");
     assert_eq!(rig.windows("plain"), 1);
     client.shows("Callback route found");
+    client.keys(&["i"]);
+    client.shows("› unsent question");
+    client.keys(&["C-u", "Escape"]);
     reply(&client, "Run the callback check");
     client.shows("Preparing the check");
     client.keys(&["C-b", "a"]);

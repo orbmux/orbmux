@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "plugins": {
+    "find": {
+      "source": "https://github.com/orbmux/find.orbmux.git",
+      "requested": "HEAD",
+      "commit": "2155a68fe91dcbe8c5ef356e1aad7e4c27708395"
+    },
+    "home": {
+      "source": "https://github.com/orbmux/home.orbmux.git",
+      "requested": "HEAD",
+      "commit": "d96e4512470d5ae3ee056beb2939a877ed2bbfdf"
+    },
+    "kanban": {
+      "source": "https://github.com/orbmux/kanban.orbmux.git",
+      "requested": "HEAD",
+      "commit": "ec5fe1f5ad70d239221ec60af019ed2e9b32034c"
+    }
+  }
+}

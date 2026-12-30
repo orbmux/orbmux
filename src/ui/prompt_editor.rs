@@ -67,24 +67,58 @@ impl Prompt<'_> {
 }
 
 fn run_editor(path: &Path, draft_line: usize, origin: Option<&Origin>) -> Result<()> {
-    let setting = ["EDITOR", "VISUAL"]
-        .iter()
-        .filter_map(|name| env::var(name).ok())
-        .find(|value| !value.trim().is_empty())
-        .or_else(|| origin.and_then(Origin::editor));
-    let status = if let Some(setting) = setting {
-        let words = shlex::split(&setting).context("invalid quoting in editor command")?;
-        let (program, args) = words.split_first().context("empty editor command")?;
+    let status = configured(origin, |program, args| {
         launch(program, args, path, draft_line)
-            .with_context(|| format!("could not open editor {program}"))?
-    } else {
-        default_editor(|program| launch(program, &[], path, draft_line))?
-    };
+    })?;
     ensure!(
         status.success(),
         "Editor exited with {status}. Your original draft was kept."
     );
     Ok(())
+}
+
+/// Source navigation never passes through the temporary prompt document.
+pub(super) fn open_source(path: &Path, line: usize, origin: Option<&Origin>) -> Result<()> {
+    ensure!(path.is_absolute() && line > 0, "Invalid source location");
+    let status = configured(origin, |program, args| {
+        let mut command = Command::new(program);
+        command.args(args);
+        let name = Path::new(program).file_name().and_then(|n| n.to_str());
+        match name {
+            Some("code" | "code-insiders" | "codium") => {
+                command
+                    .arg("--goto")
+                    .arg(format!("{}:{line}", path.display()));
+            }
+            Some("subl" | "sublime_text") => {
+                command.arg(format!("{}:{line}", path.display()));
+            }
+            _ => {
+                command.arg(format!("+{line}")).arg(path);
+            }
+        }
+        command.status()
+    })?;
+    ensure!(status.success(), "Editor exited with {status}");
+    Ok(())
+}
+
+fn configured(
+    origin: Option<&Origin>,
+    mut start: impl FnMut(&str, &[String]) -> io::Result<ExitStatus>,
+) -> Result<ExitStatus> {
+    let setting = ["EDITOR", "VISUAL"]
+        .iter()
+        .filter_map(|name| env::var(name).ok())
+        .find(|value| !value.trim().is_empty())
+        .or_else(|| origin.and_then(Origin::editor));
+    if let Some(setting) = setting {
+        let words = shlex::split(&setting).context("invalid quoting in editor command")?;
+        let (program, args) = words.split_first().context("empty editor command")?;
+        start(program, args).with_context(|| format!("could not open editor {program}"))
+    } else {
+        default_editor(|program| start(program, &[]))
+    }
 }
 
 fn default_editor(mut start: impl FnMut(&str) -> io::Result<ExitStatus>) -> Result<ExitStatus> {

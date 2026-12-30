@@ -17,35 +17,134 @@ pub struct ThreadCheckout {
 pub enum Binding {
     Directory(PathBuf),
     Git(ThreadCheckout),
+    Explicit(ThreadDirectory),
+    Saved(ThreadDirectory),
 }
 
-impl Binding {
-    pub fn from_start(path: &Path) -> Result<Self> {
+/// An explicit /cd keeps the requested subdirectory, even inside a worktree.
+pub struct ThreadDirectory {
+    pub path: PathBuf,
+    pub checkout: Option<ThreadCheckout>,
+}
+
+impl ThreadDirectory {
+    pub async fn resolve_async(base: &Path, path: &Path) -> Result<Self> {
+        let (base, path) = (base.to_owned(), path.to_owned());
+        tokio::task::spawn_blocking(move || Self::resolve(&base, &path))
+            .await?
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+    }
+
+    pub fn resolve(base: &Path, path: &Path) -> Result<Self> {
+        let path = if let Ok(relative) = path
+            .strip_prefix("~")
+            .or_else(|_| path.strip_prefix("$HOME"))
+        {
+            let home = std::env::var_os("HOME")
+                .filter(|h| Path::new(h).is_absolute())
+                .context("HOME is unavailable on the execution host")?;
+            PathBuf::from(home).join(relative)
+        } else {
+            base.join(path)
+        };
+        Self::open(&path)
+    }
+
+    fn open(path: &Path) -> Result<Self> {
         let directory = path
             .canonicalize()
             .map_err(|e| anyhow::anyhow!("cannot open thread directory {}: {e}", path.display()))?;
         ensure!(directory.is_dir(), "thread directory must be a directory");
-        Ok(match git::discover(&directory)? {
-            Some(checkout) => Self::Git(ThreadCheckout {
-                root: checkout.root,
-                private: false,
-            }),
-            None => Self::Directory(directory),
+        let checkout = git::discover(&directory)?.map(|checkout| ThreadCheckout {
+            root: checkout.root,
+            private: false,
+        });
+        Ok(Self {
+            path: directory,
+            checkout,
         })
     }
 
-    pub fn for_draft(workspace: &Path, draft: &ParkDraft, shared: Option<&Path>) -> Result<Self> {
+    pub fn check_private(
+        &self,
+        threads: &BTreeMap<String, ThreadCheckout>,
+        key: Option<&str>,
+    ) -> Result<()> {
+        if let Some(checkout) = &self.checkout {
+            ensure!(
+                !threads.iter().any(|(owner, tree)| {
+                    Some(owner.as_str()) != key && tree.private && tree.root == checkout.root
+                }),
+                "checkout {} is private to another thread",
+                checkout.root.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Keep a private reservation while moving within the same checkout.
+    pub fn bind(
+        self,
+        threads: &mut BTreeMap<String, ThreadCheckout>,
+        key: &str,
+    ) -> Result<PathBuf> {
+        self.check_private(threads, Some(key))?;
+        if let Some(mut checkout) = self.checkout {
+            checkout.private = threads
+                .get(key)
+                .is_some_and(|old| old.private && old.root == checkout.root);
+            threads.insert(key.into(), checkout);
+        } else {
+            threads.remove(key);
+        }
+        Ok(self.path)
+    }
+}
+
+impl Binding {
+    pub fn from_start(path: &Path) -> Result<Self> {
+        let directory = ThreadDirectory::open(path)?;
+        Ok(match directory.checkout {
+            Some(checkout) => Self::Git(checkout),
+            None => Self::Directory(directory.path),
+        })
+    }
+
+    pub fn for_draft(
+        workspace: &Path,
+        draft: &ParkDraft,
+        host: &str,
+        session: Option<&Session>,
+        explicit_directory: bool,
+    ) -> Result<Self> {
         if let Some(private) = &draft.private_checkout {
             return Ok(Self::Git(ThreadCheckout {
                 root: git::reuse(&workspace.join(private))?.root,
                 private: true,
             }));
         }
-        if let Some(root) = shared {
-            return Ok(Self::Git(ThreadCheckout {
-                root: saved_checkout(root, root)?.root,
-                private: false,
-            }));
+        let start = session.and_then(|s| s.starting_directory(host));
+        // An explicit /cd can recover even when the saved path is gone.
+        if explicit_directory && let Some(path) = &draft.directory {
+            return Ok(Self::Explicit(ThreadDirectory::resolve(
+                start.map_or(workspace, PathBuf::as_path),
+                path,
+            )?));
+        }
+        if let Some(path) = start {
+            let directory = if let Some(root) = session.and_then(|s| s.checkouts.get(host)) {
+                saved_checkout(path, root)?;
+                ThreadDirectory {
+                    path: path.clone(),
+                    checkout: Some(ThreadCheckout {
+                        root: root.clone(),
+                        private: false,
+                    }),
+                }
+            } else {
+                ThreadDirectory::open(path)?
+            };
+            return Ok(Self::Saved(directory));
         }
         match &draft.directory {
             Some(path) => Self::from_start(&workspace.join(path)),
@@ -63,6 +162,24 @@ impl Binding {
         key: &str,
     ) -> Result<PathBuf> {
         let checkout = match (self, session.checkouts.get(host)) {
+            (Self::Explicit(directory), _) => return directory.bind(threads, key),
+            (Self::Saved(directory), root) => {
+                ensure!(
+                    session.starting_directory(host) == Some(&directory.path)
+                        && root.is_none_or(|root| directory
+                            .checkout
+                            .as_ref()
+                            .is_some_and(|t| t.root == *root)),
+                    "session directory changed, retry creating the thread"
+                );
+                // A plain project can have gained a Git checkout since /cd.
+                if root.is_none()
+                    && let Some(tree) = &directory.checkout
+                {
+                    session.checkouts.insert(host.into(), tree.root.clone());
+                }
+                return directory.bind(threads, key);
+            }
             (Self::Git(tree), _) if tree.private => {
                 ensure!(
                     !threads.values().any(|t| t.root == tree.root),
@@ -70,6 +187,14 @@ impl Binding {
                     tree.root.display()
                 );
                 tree
+            }
+            (_, root)
+                if session
+                    .directories
+                    .get(host)
+                    .is_some_and(|p| Some(p) != root) =>
+            {
+                anyhow::bail!("session directory changed, retry creating the thread")
             }
             (_, Some(root)) => ThreadCheckout {
                 root: root.clone(),

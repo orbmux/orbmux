@@ -1,6 +1,6 @@
-use super::{Connection, CommandContext, Invocation};
+use super::{CommandContext, Connection, Invocation};
 use crate::{
-    model::{CodexCommand, Control, Provider, ReviewTarget, UserCommand},
+    model::{CodexCommand, Provider, ReviewTarget, UserCommand},
     runtime::Runtime,
     worktrees::git,
 };
@@ -36,8 +36,6 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "Ask Codex to create or update this project’s AGENTS.md",
     ),
     ("rename", "Rename this Orbmux thread"),
-    ("pwd", "Show the working directory on the execution host"),
-    ("cwd", "Show the working directory (alias for /pwd)"),
     (
         "native",
         "Show how to open this session in Codex’s full terminal menu",
@@ -54,15 +52,13 @@ impl Runtime {
         let name = invocation.name.as_str();
         let args = invocation.arguments.trim();
         match name {
-            "status" | "diff" | "pwd" | "cwd" | "init" | "compact" | "plugins" | "apps"
-            | "native" => {
+            "status" | "diff" | "init" | "compact" | "plugins" | "apps" | "native" => {
                 ensure!(args.is_empty(), "/{name} takes no arguments");
             }
             "mcp" => ensure!(matches!(args, "" | "verbose"), "use /mcp or /mcp verbose"),
             _ => {}
         }
         match name {
-            "pwd" | "cwd" => return Ok(context.directory.display().to_string()),
             "native" => {
                 let threads = self.lock();
                 let state = threads.store.data.thread(key)?;
@@ -133,17 +129,18 @@ impl Runtime {
             _ => {}
         }
 
-        self.lock().store.edit_thread(key, |state| {
-            ensure!(
-                CommandContext::new(state, self.config.provider) == *context,
-                "reopen /commands to use the updated thread settings"
-            );
+        let store = &mut self.lock().store;
+        ensure!(
+            CommandContext::new(store.data.thread(key)?, self.config.provider) == *context,
+            "reopen /commands to use the updated thread settings"
+        );
+        if name == "rename" {
+            ensure!(!args.is_empty(), "enter /rename followed by a thread name");
+            store.edit(|catalog| catalog.rename_thread(key, args))?;
+            return Ok(format!("Renamed thread to {args}"));
+        }
+        store.edit_thread(key, |state| {
             let command = match name {
-                "rename" => {
-                    ensure!(!args.is_empty(), "enter /rename followed by a thread name");
-                    state.control(Control::RenameThread { name: args.into() })?;
-                    return Ok(format!("Renamed thread to {args}"));
-                }
                 "plan" => {
                     let enabled = args != "off";
                     state.codex_plan_mode = Some(enabled);

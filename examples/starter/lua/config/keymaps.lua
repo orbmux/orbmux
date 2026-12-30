@@ -1,0 +1,3 @@
+-- Personal prefix mappings. See :help orb.keymap.set and :Inspect.
+-- Uncomment to open an empty prompt with the prefix followed by N.
+-- orb.keymap.set("<prefix>N", orb.thread.compose, { desc = "New thread" })

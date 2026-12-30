@@ -6,7 +6,7 @@ The execution orb owns thread state and the provider process. A feature session 
 
 ## Assignment queue
 
-Each row is one assignment. Dependencies refer to a **finished, tested brief** in this table. Suffixes split a backlog item so an agent can begin before the whole feature is integrated. `default` uses the coding session’s usual reasoning effort. Set Codex effort to **`ultra`** for the five rows marked below. These settings apply to the implementers.
+Each row is one assignment. Dependencies refer to a **finished, tested brief** in this table. Suffixes split a backlog item so an agent can begin before the whole feature is integrated. `default` uses the coding session’s usual reasoning effort. Set Codex effort to **`ultra`** for the rows marked below. These settings apply to the implementers.
 
 | Brief | Deliverable | Start after | Codex effort |
 | --- | --- | --- | --- |
@@ -33,6 +33,31 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 | [ORB-16b](#orb-16b) | Automatic teammate status and reconnect | ORB-10, ORB-16a | `ultra` |
 | [ORB-17](#orb-17) | Reproducible teammate test requests and reports | ORB-11, ORB-13b, ORB-16b | `default` |
 | [ORB-18](#orb-18) | Bounded automatic repair and retest | ORB-17 | `ultra` |
+| [ORB-19](#orb-19) | Implement Plug, the built-in Lua plugin manager | ORB-12 | `ultra` |
+| [ORB-20](../../tasks/programmable-orbmux.md#thread-navigation) | Jump to the next thread waiting for input | ORB-19 | `default` |
+| [ORB-21](../../tasks/programmable-orbmux.md#thread-navigation) | Expose thread navigation to Lua | ORB-20 | `ultra` |
+| [ORB-22](../../tasks/programmable-orbmux.md#thread-navigation) | Search built-in and plugin commands | ORB-20 | `default` |
+| [ORB-23](../../tasks/programmable-orbmux.md#from-navigation-to-orchestration) | Open the composer from a command or Lua | ORB-21, ORB-22 | `default` |
+| [ORB-24](../../tasks/programmable-orbmux.md#from-navigation-to-orchestration) | Preview a developer and reviewer team | ORB-23 | `ultra` |
+| [ORB-25](../../tasks/programmable-orbmux.md#next-direction) | Test three plugin ideas and choose the next development direction | ORB-24 | `ultra` |
+| [ORB-26](../../tasks/programmable-orbmux.md#next-milestone) | Show per-pane counts from Lua while reading a thread | ORB-25 | `ultra` |
+| [ORB-27](../../tasks/programmable-orbmux.md#next-milestone) | Keep callback errors available in Plug health | ORB-26 | `default` |
+| [ORB-28](../../tasks/programmable-orbmux.md#next-milestone) | Test a plugin with fixtures and no daemon | ORB-26, ORB-27 | `ultra` |
+| [ORB-29](../../tasks/programmable-orbmux.md#next-milestone) | Search offline author help from the client | ORB-28 | `default` |
+| [ORB-30](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Native Rust buffer, grapheme movement and reversible edits | ORB-29 | `ultra` |
+| [ORB-31](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Vim modes, motions and operators | ORB-30 | `ultra` |
+| [ORB-32](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Undo, redo, registers and selections | ORB-31 | `ultra` |
+| [ORB-33](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Multiline viewport for plugin buffers and Ctrl+G for private drafts | ORB-32 | `ultra` |
+| [ORB-34](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Lua buffers, local mappings and scratchpad | ORB-33 | `ultra` |
+| [ORB-35](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Canvas and named highlights | ORB-34 | `ultra` |
+| [ORB-36](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | User-controlled placement | ORB-35 | `ultra` |
+| [ORB-37](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Test author workflows in tmux and document the examples | ORB-36 | `default` |
+
+The assignment queue continues with [interactive plugin views](../../tasks/programmable-orbmux.md#interactive-plugin-views) for ORB-38 through ORB-42, [public protocol and CLI](../../tasks/programmable-orbmux.md#public-protocol-and-cli) for ORB-43 through ORB-51, [replaceable interfaces](../../tasks/replaceable-interfaces.md) for ORB-52 through ORB-64 and [plugin development and storage](../../tasks/plugin-development.md) for ORB-65 through ORB-80. The roadmaps list dependencies and effort for each brief.
+
+For ORB-81 through ORB-91, see [community plugins and distributions](../../tasks/community-plugins.md). Start with a portable Lua declaration in ORB-81. The independent author trial can continue separately.
+
+For ORB-92 through ORB-98, see the [daily Lua workspace](../../tasks/daily-workspace.md). The [verified v0.0.1 candidate](../../decisions/daily-workspace.md) covers Phase 10 only.
 
 **Copy into an agent session**, substituting any ready brief ID for ORB-01a.
 
@@ -219,6 +244,20 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 **Own** new `src/a2a/repair.rs` and `tests/repair_retest.rs`. A new failure for the current attempt queues one repair on the requesting orb. Reuse the original request, check and expectation, assign a new attempt, and publish the revised commit and artifacts for the tester. Persist the report, attempt transition and queued work consistently. Enforce peer bounds on both hosts and charge each participating thread’s turns against its active Autopilot allowance when present.
 
 - [x] Fail revision A, automatically fix on buildbox, retest revision B on devbox, pass and submit the completed task for review. Replay A’s failure and B’s success across a restart and observe zero extra turns. Race duplicate failures against manual takeover. Cover exhausted budget, pending approval and no progress, retaining the last failure and stop reason on existing rows. Only accepting the submitted result shows `Done`. Run `cargo test --locked --test repair_retest`. **`ultra`** covers stale evidence, racing deliveries and bounded retries across both orbs.
+
+## Client plugins
+
+### ORB-19
+
+**Own** the client-side Lua runtime, Git manager, `:Plug` screen and `orbmux plug` commands. Use Codex effort **`ultra`**. Follow the [Plug design](../specs/2026-12-14-plugin-manager-design.md) and all four milestones in the [implementation plan](2026-12-14-plugin-manager.md). Keep provider `/plugins`, the reviewer API and remote orbs unchanged.
+
+- [x] Use two fresh configurations to share the one-file `:Waiting` command through Git. Verify local reload, one-line installation, lazy activation and workspace filtering without losing an unsent draft.
+- [x] Verify revision review, exact lockfile restore, rollback, cleanup with two clients, restricted Lua access and `orbmux --clean` recovery. Ship the tested example and author guide.
+- [x] Run `cargo test --locked --test plug_cli --test plug_client --test plug_sharing`, `cargo fmt --check`, `cargo test --locked` and `git diff --check`. Report the changed paths, results and any remaining limitations.
+
+The [programmable Orbmux backlog](../../tasks/programmable-orbmux.md) holds the briefs for ORB-20 through ORB-29. The [ORB-25 experiments](../../decisions/plugin-authoring.md) led to a [Lua status line](../../plugins.md#show-counts-while-reading), [callback diagnostics](../../plugins.md#debug-a-callback), [fixture tests](../../plugins.md#test-a-local-plugin-without-a-daemon) and [searchable offline help](../../plugins.md#find-help-offline) in ORB-26 through ORB-29.
+
+For ORB-30 onward, use the [phase roadmap](../../tasks/programmable-orbmux.md#roadmap) to find the active OpenSpec change. Follow its proposal, spec, design and task list. Record implementation progress in that change.
 
 ## Review focus
 

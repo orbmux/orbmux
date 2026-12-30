@@ -213,9 +213,9 @@ async fn update_cache(
                 if acknowledged(&panel.info.host) {
                     panel.threads.retain(|t| {
                         if t.session_host == owner && t.session_id == id {
-                            panel
-                                .task_refs
-                                .remove(&format!("{}/{}", t.execution_host, t.thread_id));
+                            let key = format!("{}/{}", t.execution_host, t.thread_id);
+                            panel.task_refs.remove(&key);
+                            panel.public_thread_names.remove(&key);
                             false
                         } else {
                             true

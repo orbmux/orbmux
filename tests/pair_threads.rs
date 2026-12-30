@@ -95,7 +95,7 @@ fn dashboard_pairs_across_features_and_both_agents_finish_the_exchange_with_the_
         "36",
         "sleep 60",
     ]);
-    let board = tm.dashboard(&build, &[]);
+    let board = tm.all_threads(&build, &[]);
     tm.shows(&board, "p pairs");
     tm.keys(&board, &["p"]);
     tm.shows(&board, BUILD);
@@ -159,7 +159,7 @@ fn dashboard_pairs_across_features_and_both_agents_finish_the_exchange_with_the_
     );
     tm.keys(&a, &["q"]);
     tm.keys(&b, &["q"]);
-    let board = tm.dashboard(&build, &[]);
+    let board = tm.all_threads(&build, &[]);
     tm.shows(&board, "p pairs");
     tm.keys(&board, &["p"]);
     tm.shows(&board, "unpair");

@@ -8,9 +8,116 @@ use crate::model::{
     lifecycle::{PendingRequest, RequestKind, Status},
     review::Finding,
 };
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet};
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
+
+pub(super) const COMMAND_HINT: &str =
+    "↑/↓ choose | Tab complete | Enter select | Ctrl+R refresh | Esc cancel";
+
+/// Rows above and below the mandatory, expanding host transcript.
+#[derive(Clone, Default)]
+pub struct ReaderLayout {
+    pub above: Vec<Region>,
+    pub below: Vec<Region>,
+}
+
+#[derive(Clone)]
+pub enum Region {
+    Header,
+    Divider,
+    Text(String),
+    Status,
+}
+
+/// A composer can arrange decorations and host hints around exactly one
+/// private editor. No part of the layout carries the document or its cursor.
+#[derive(Clone)]
+pub struct ComposerLayout {
+    pub rows: Vec<ComposerRow>,
+    pub vim: bool,
+}
+
+impl Default for ComposerLayout {
+    fn default() -> Self {
+        Self {
+            rows: vec![ComposerRow::Editor, ComposerRow::Controls],
+            vim: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum ComposerRow {
+    Editor,
+    Controls,
+    Text(String),
+    Control(&'static str),
+}
+
+impl ComposerLayout {
+    /// Resolve standard hints in the host, leaving room for at least one
+    /// caret row. The mode stays visible even in a layout without controls.
+    pub fn surround(
+        &self,
+        controls: &[String],
+        mode: Option<&str>,
+        width: usize,
+        budget: usize,
+        provider: bool,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut above = Vec::new();
+        let mut below = Vec::new();
+        let mode = mode.filter(|_| self.vim);
+        let mut remaining = budget;
+        if let Some(mode) = mode
+            && remaining > 0
+        {
+            below.push(muted(&clip(
+                match mode {
+                    "INSERT" => "INSERT · Enter newline · Esc normal",
+                    "VISUAL" => "VISUAL · Esc normal",
+                    _ => "NORMAL · i insert",
+                },
+                width,
+            )));
+            remaining -= 1;
+        }
+        let mut before = true;
+        for row in &self.rows {
+            if remaining == 0 {
+                break;
+            }
+            let lines = if before { &mut above } else { &mut below };
+            match row {
+                ComposerRow::Editor => before = false,
+                ComposerRow::Controls => {
+                    let count = remaining.min(controls.len());
+                    lines.extend_from_slice(&controls[..count]);
+                    remaining -= count;
+                }
+                ComposerRow::Text(text) => {
+                    lines.push(clip(text, width));
+                    remaining -= 1;
+                }
+                ComposerRow::Control(key) => {
+                    let label = match *key {
+                        "send" if mode.is_none() || mode == Some("NORMAL") => "Enter send",
+                        "draft" => "F5 draft",
+                        "provider" if provider => "F2 provider",
+                        "commands" => "Ctrl+O commands",
+                        "external" => "Ctrl+G editor",
+                        "close" if mode.is_none() || mode == Some("NORMAL") => "Esc keep",
+                        _ => continue,
+                    };
+                    lines.push(muted(&clip(label, width)));
+                    remaining -= 1;
+                }
+            }
+        }
+        (above, below)
+    }
+}
 
 /// Entries are in display order. A streaming provider can extend the last agent entry.
 pub enum Entry {
@@ -33,6 +140,7 @@ pub enum Entry {
     Interrupted(String),
 }
 
+#[derive(Clone)]
 pub enum Anchor {
     Latest,
     Offscreen,
@@ -42,6 +150,8 @@ pub enum Anchor {
 
 pub struct ThreadFrame {
     pub lines: Vec<String>,
+    /// Unused rows after the visible transcript and status, before the footer.
+    padding: std::ops::Range<usize>,
     /// Zero-based terminal row and column, when composing.
     pub cursor: Option<(usize, usize)>,
     /// The action shown in this viewport, including its original request or result ID.
@@ -49,19 +159,34 @@ pub struct ThreadFrame {
     top: usize,
     max_top: usize,
     pub page_rows: usize,
-    blocks: Vec<Block>,
+    transcript: Option<Box<Transcript>>,
 }
 
 impl ThreadFrame {
+    pub fn paint_padding(&mut self, width: usize, paint: impl FnOnce(&mut [String], usize)) {
+        let margin = gutter(width);
+        let lines = &mut self.lines[self.padding.clone()];
+        paint(lines, width - 2 * margin);
+        inset(lines, margin);
+    }
+
+    pub fn at_bottom(&self) -> bool {
+        self.top == self.max_top
+    }
+
+    fn blocks(&self) -> &[Block] {
+        self.transcript.as_ref().map_or(&[], |body| &body.blocks)
+    }
+
     /// Prefer the activity group at the top of the reader, then the next group.
     pub fn nearest_tools(&self, entries: &[Entry]) -> Option<usize> {
-        let first = self
-            .blocks
+        let blocks = self.blocks();
+        let first = blocks
             .partition_point(|b| b.row <= self.top)
             .saturating_sub(1);
-        self.blocks[first..]
+        blocks[first..]
             .iter()
-            .chain(self.blocks[..first].iter().rev())
+            .chain(blocks[..first].iter().rev())
             .find(|b| matches!(entries.get(b.entry), Some(Entry::Tool { .. })))
             .map(|b| b.entry)
     }
@@ -84,24 +209,81 @@ enum Position {
     Bottom,
 }
 
+/// New activity follows the thread setting unless a group was toggled individually.
+#[derive(Clone, Default, PartialEq)]
+struct ToolExpansion {
+    default_open: bool,
+    exceptions: HashSet<usize>,
+}
+
 /// Keep one view per thread and viewing client. New snapshots can reuse its draft and scroll.
 #[derive(Default)]
 pub struct ThreadView {
-    pub answers: Option<Answers>,
+    pub answers: Vec<Answers>,
+    pub composer: ComposerLayout,
+    pub can_configure: bool,
+    pub mode: Option<&'static str>,
     pub draft: Option<String>,
+    pub draft_caret: Option<usize>,
+    pub draft_selection: std::ops::Range<usize>,
     pub reply_parked: bool,
     pub selecting_command: bool,
+    pub selecting_file: bool,
     pub first_prompt: bool,
     pub reply_key: Option<char>,
+    pub question_position: Option<(usize, usize)>,
     position: Position,
-    expanded: HashSet<usize>,
+    expansion: ToolExpansion,
 }
 
 impl ThreadView {
+    pub fn answers_for(&self, summary: &ThreadSummary) -> Option<&Answers> {
+        let request = summary.pending_request.as_ref()?;
+        self.answers.iter().find(|a| a.request == *request)
+    }
+
+    fn answer_position(&self, summary: &ThreadSummary) -> Option<(usize, usize)> {
+        self.answers_for(summary)
+            .map(|a| a.position(self.draft.is_some()))
+    }
+
+    /// Deliberate scroll positions stay on their entry across stream edits.
+    pub fn scroll_anchor(&self) -> Option<(usize, usize)> {
+        match self.position {
+            Position::At { entry, line } => Some((entry, line)),
+            _ => None,
+        }
+    }
+
+    pub fn remap(&mut self, moved: impl Fn(usize) -> Option<usize>) {
+        if let Position::At { entry, .. } = &mut self.position
+            && let Some(next) = moved(*entry)
+        {
+            *entry = next;
+        }
+        self.expansion.exceptions = self
+            .expansion
+            .exceptions
+            .iter()
+            .copied()
+            .filter_map(moved)
+            .collect();
+    }
+
+    /// Expand every group if any are closed, otherwise collapse them all.
+    pub fn toggle_all_tools(&mut self, frame: &ThreadFrame) {
+        if let Some(body) = &frame.transcript
+            && body.has_tools
+        {
+            self.expansion.default_open = body.has_collapsed_tools;
+            self.expansion.exceptions.clear();
+        }
+    }
+
     /// Toggle the run of consecutive tools starting at this transcript entry.
     pub fn toggle_tools(&mut self, first_entry: usize) {
-        if !self.expanded.insert(first_entry) {
-            self.expanded.remove(&first_entry);
+        if !self.expansion.exceptions.insert(first_entry) {
+            self.expansion.exceptions.remove(&first_entry);
         }
     }
 
@@ -117,13 +299,16 @@ impl ThreadView {
         }
     }
 
+    pub fn scroll_to_bottom(&mut self) {
+        self.position = Position::Bottom;
+    }
+
     pub fn scroll_by(&mut self, frame: &ThreadFrame, delta: isize) {
         let top = frame.top.saturating_add_signed(delta);
+        let blocks = frame.blocks();
         if top >= frame.max_top {
-            self.position = Position::Bottom;
-        } else if let Some(b) =
-            frame.blocks[..frame.blocks.partition_point(|b| b.row <= top)].last()
-        {
+            self.scroll_to_bottom();
+        } else if let Some(b) = blocks[..blocks.partition_point(|b| b.row <= top)].last() {
             self.position = Position::At {
                 entry: b.entry,
                 line: top - b.row,
@@ -140,18 +325,82 @@ impl ThreadView {
         theme: Theme,
         keys: &[String],
     ) -> ThreadFrame {
+        let body = (width > 0 && height > 0)
+            .then(|| Box::new(self.transcript(summary, entries, width - 2 * gutter(width), theme)));
+        self.viewport(summary, body, (width, height), theme, keys, None)
+    }
+
+    /// Only pass a previous frame from the same conversation snapshot. The
+    /// composer and scrolling change the viewport without rewrapping history.
+    pub fn render_cached(
+        &self,
+        summary: &ThreadSummary,
+        entries: &[Entry],
+        (width, height): (usize, usize),
+        theme: Theme,
+        keys: &[String],
+        previous: Option<ThreadFrame>,
+    ) -> ThreadFrame {
+        self.render_layout(
+            summary,
+            entries,
+            (width, height),
+            theme,
+            keys,
+            (previous, None),
+        )
+    }
+
+    pub fn render_layout(
+        &self,
+        summary: &ThreadSummary,
+        entries: &[Entry],
+        (width, height): (usize, usize),
+        theme: Theme,
+        keys: &[String],
+        (previous, layout): (Option<ThreadFrame>, Option<&ReaderLayout>),
+    ) -> ThreadFrame {
+        if width > 0
+            && height > 0
+            && let Some(body) = previous.and_then(|frame| frame.transcript)
+            && body.width == width - 2 * gutter(width)
+            && body.theme == theme
+            && body.expansion == self.expansion
+            && body.question_position == self.question_position
+            && body.answer_position == self.answer_position(summary)
+        {
+            return self.viewport(summary, Some(body), (width, height), theme, keys, layout);
+        }
+        if layout.is_none() {
+            return self.render(summary, entries, width, height, theme, keys);
+        }
+        let body = (width > 0 && height > 0)
+            .then(|| Box::new(self.transcript(summary, entries, width - 2 * gutter(width), theme)));
+        self.viewport(summary, body, (width, height), theme, keys, layout)
+    }
+
+    fn viewport(
+        &self,
+        summary: &ThreadSummary,
+        body: Option<Box<Transcript>>,
+        (width, height): (usize, usize),
+        theme: Theme,
+        keys: &[String],
+        layout: Option<&ReaderLayout>,
+    ) -> ThreadFrame {
         let mut frame = ThreadFrame {
             lines: Vec::new(),
+            padding: 0..0,
             cursor: None,
             anchor: Anchor::Latest,
             top: 0,
             max_top: 0,
             page_rows: 0,
-            blocks: Vec::new(),
+            transcript: body,
         };
-        if width == 0 || height == 0 {
+        let Some(transcript) = frame.transcript.as_deref() else {
             return frame;
-        }
+        };
         let margin = gutter(width);
         let inner = width - 2 * margin;
         let mut name = inline(&summary.thread_name);
@@ -176,27 +425,90 @@ impl ThreadView {
         } else {
             paint(&left, theme.active_label.bold())
         };
-        let mut header = vec![format!(
-            "{}{label}{gap}{}",
-            " ".repeat(margin),
-            muted(&host)
-        )];
-        if height >= 17 {
-            header.push(muted(&"─".repeat(width)));
+        let title = format!("{}{label}{gap}{}", " ".repeat(margin), muted(&host));
+        let default;
+        let layout = match layout {
+            Some(layout) => layout,
+            None => {
+                let mut above = vec![Region::Header];
+                if height >= 17 {
+                    above.push(Region::Divider);
+                }
+                default = ReaderLayout {
+                    above,
+                    below: vec![Region::Status],
+                };
+                &default
+            }
+        };
+        let row = |region: &Region, anchor: &Anchor| match region {
+            Region::Header => title.clone(),
+            Region::Divider => muted(&"─".repeat(width)),
+            Region::Text(text) => format!("{}{}", " ".repeat(margin), clip(text, inner)),
+            Region::Status => {
+                let status = match (anchor, &summary.pending_request) {
+                    (Anchor::Offscreen, Some(request)) if request.kind == RequestKind::Question => {
+                        let title = request.text.lines().next().unwrap_or_default();
+                        clip(&format!("{} · {title}", summary.status.label()), inner)
+                    }
+                    _ => clip(summary.status.label(), inner),
+                };
+                format!("{}{}", " ".repeat(margin), paint(&status, theme.prompt))
+            }
+        };
+        // Preserve the host question, choices and key hints even if the
+        // provider asks for more decoration than this pane can hold.
+        let reserve = match transcript.anchor {
+            Anchor::Request(_) => 4,
+            Anchor::Review(_) => 3,
+            _ => 1,
+        };
+        let limit = if reserve > 1 {
+            height.saturating_sub(reserve + 3)
+        } else {
+            height.saturating_sub(1)
+        };
+        let writing = self.draft_caret.is_some() && self.draft.is_some() && !self.reply_parked;
+        // A custom reader may omit its header. While composing the host
+        // always identifies the recipient, even when decorations are clipped.
+        let mut header: Vec<_> = layout
+            .above
+            .iter()
+            .filter(|r| !writing || !matches!(r, Region::Header))
+            .take(if writing {
+                limit.saturating_sub(1)
+            } else {
+                limit
+            })
+            .map(|r| row(r, &transcript.anchor))
+            .collect();
+        if writing && height >= 2 {
+            header.insert(0, title.clone());
         }
-        let transcript = self.transcript(summary, entries, inner, theme);
         let (footer, cursor) = self.footer(
             summary,
-            &transcript,
+            transcript,
             inner,
             height.saturating_sub(header.len()).max(1),
             theme,
             keys,
         );
-        header.truncate(height - footer.len());
-        let remaining = height - header.len() - footer.len();
-        let show_status = remaining >= 2 && !matches!(transcript.anchor, Anchor::Review(_));
-        let mut available = remaining - usize::from(show_status);
+        // Decorations yield to the host controls and a visible transcript row.
+        let room = height
+            .saturating_sub(footer.len() + reserve)
+            .max(usize::from(writing && height >= 2));
+        header.truncate(room);
+        let below: Vec<_> = layout
+            .below
+            .iter()
+            .filter(|r| {
+                (!writing || !matches!(r, Region::Header))
+                    && (!matches!(r, Region::Status)
+                        || !matches!(transcript.anchor, Anchor::Review(_)))
+            })
+            .take(room - header.len())
+            .collect();
+        let mut available = height - header.len() - footer.len() - below.len();
         if height >= 22 && transcript.lines.len() < available {
             header.insert(0, String::new());
             available -= 1;
@@ -215,36 +527,40 @@ impl ThreadView {
         }
         .min(frame.max_top);
         frame.anchor = if transcript.anchor_visible(frame.top, available) {
-            transcript.anchor
+            transcript.anchor.clone()
         } else {
             Anchor::Offscreen
         };
-        frame.blocks = transcript.blocks;
         let header_rows = header.len();
         frame.lines = header;
-        frame
-            .lines
-            .extend(transcript.lines.into_iter().skip(frame.top).take(available));
+        frame.lines.extend(
+            transcript
+                .lines
+                .iter()
+                .skip(frame.top)
+                .take(available)
+                .cloned(),
+        );
         let footer_row = height - footer.len();
         let outcome_visible = transcript
             .outcome_row
             .is_some_and(|row| (frame.top..frame.top + available).contains(&row));
-        if show_status && !outcome_visible {
-            if frame.lines.len() + 1 < footer_row {
-                frame.lines.push(String::new());
-            }
-            let status = match (&frame.anchor, &summary.pending_request) {
-                (Anchor::Offscreen, Some(request)) if request.kind == RequestKind::Question => {
-                    let title = request.text.lines().next().unwrap_or_default();
-                    clip(&format!("{} · {title}", summary.status.label()), inner)
+        inset(&mut frame.lines[header_rows..], margin);
+        for (index, region) in below.iter().enumerate() {
+            if matches!(region, Region::Status) {
+                if outcome_visible {
+                    continue;
                 }
-                _ => clip(summary.status.label(), inner),
-            };
-            frame.lines.push(paint(&status, theme.prompt));
+                if frame.lines.len() + below.len() - index < footer_row {
+                    frame.lines.push(String::new());
+                }
+            }
+            frame.lines.push(row(region, &frame.anchor));
         }
+        frame.padding = frame.lines.len()..footer_row;
         frame.lines.resize(footer_row, String::new());
         frame.lines.extend(footer);
-        inset(&mut frame.lines[header_rows..], margin);
+        inset(&mut frame.lines[footer_row..], margin);
         frame.cursor = cursor.map(|(row, col)| (footer_row + row, col + margin));
         frame
     }
@@ -257,13 +573,20 @@ impl ThreadView {
         theme: Theme,
     ) -> Transcript {
         let mut body = Transcript {
+            width,
+            theme,
+            expansion: self.expansion.clone(),
+            question_position: self.question_position,
+            answer_position: self.answer_position(s),
+            selection: None,
             lines: Vec::new(),
             blocks: Vec::new(),
             anchor: Anchor::Latest,
             anchor_row: None,
-            selection: None,
+            heading_rows: 1,
             outcome_row: None,
             has_tools: false,
+            has_collapsed_tools: false,
             parked_draft: false,
         };
         let speaker = s
@@ -317,10 +640,13 @@ impl ThreadView {
                         .iter()
                         .take_while(|e| matches!(e, Entry::Tool { .. }))
                         .count();
+                    let expanded =
+                        self.expansion.default_open != self.expansion.exceptions.contains(&i);
                     body.has_tools = true;
+                    body.has_collapsed_tools |= !expanded;
                     let rows = tools(
                         &entries[i..i + count],
-                        self.expanded.contains(&i),
+                        expanded,
                         width.saturating_sub(2).max(1),
                     );
                     body.lines.extend(
@@ -335,10 +661,11 @@ impl ThreadView {
                         r.turn_id == request.turn_id && r.id == request.id && r.kind == request.kind
                     });
                     if let Some(r) = current {
-                        self.pending(&mut body, r, &s.execution_host, width, theme);
+                        self.pending(&mut body, s, r);
                     } else {
-                        body.lines
-                            .extend(request_lines(request, false, &s.execution_host, width));
+                        let (rows, _) =
+                            request_lines(request, false, None, &s.execution_host, width);
+                        body.lines.extend(rows);
                     }
                 }
                 Entry::Result { id, text, findings } => {
@@ -392,7 +719,7 @@ impl ThreadView {
             && body.anchor_row.is_none()
         {
             body.begin_entry(entries.len());
-            self.pending(&mut body, pending, &s.execution_host, width, theme);
+            self.pending(&mut body, s, pending);
         } else if ((entries.is_empty() && s.status != Status::Working)
             || (s.status == Status::Failed && !matches!(entries.last(), Some(Entry::Failed(_))))
             || (s.status == Status::Interrupted
@@ -405,22 +732,27 @@ impl ThreadView {
         body
     }
 
-    fn pending(
-        &self,
-        body: &mut Transcript,
-        request: &PendingRequest,
-        host: &str,
-        width: usize,
-        theme: Theme,
-    ) {
+    fn pending(&self, body: &mut Transcript, summary: &ThreadSummary, request: &PendingRequest) {
         body.focus(Anchor::Request(request.clone()));
-        if let Some(answers) = &self.answers
-            && answers.request == *request
-        {
-            body.selection =
-                Some(answers.render(&mut body.lines, host, width, theme, self.draft.is_some()));
+        if let Some(answers) = self.answers_for(summary) {
+            body.selection = Some(answers.render(
+                &mut body.lines,
+                &summary.execution_host,
+                self.question_position,
+                body.width,
+                body.theme,
+                self.draft.is_some(),
+            ));
         } else {
-            body.lines.extend(request_lines(request, true, host, width));
+            let (rows, heading) = request_lines(
+                request,
+                true,
+                self.question_position,
+                &summary.execution_host,
+                body.width,
+            );
+            body.heading_rows = heading;
+            body.lines.extend(rows);
         }
     }
 
@@ -434,20 +766,30 @@ impl ThreadView {
         keys: &[String],
     ) -> (Vec<String>, Option<(usize, usize)>) {
         let writing = self.draft.is_some() && !self.reply_parked;
-        let (prompt, hint) = match (&self.draft, &body.anchor) {
-            (Some(text), _) if self.selecting_command => (
-                text.clone(),
-                "↑/↓ choose | Tab complete | Enter select | Ctrl+R refresh | Esc cancel",
-            ),
+        if self.selecting_file
+            && let (Some(text), Some(caret)) = (&self.draft, self.draft_caret)
+        {
+            return super::layout::prompt_band_selected(
+                text,
+                caret,
+                self.draft_selection.clone(),
+                width,
+                height.saturating_sub(4).max(1),
+                theme,
+            );
+        }
+        let (prompt, hint): (Cow<'_, str>, _) = match (self.draft.as_deref(), &body.anchor) {
+            (Some(text), _) if self.selecting_command => (text.into(), COMMAND_HINT),
             (Some(text), _) if self.reply_parked => {
-                (text.clone(), "i edit | Local draft | Enter send")
+                (text.into(), "i edit | Local draft | Enter send")
             }
-            (Some(text), _)
-                if body.selection.is_some() && self.answers.as_ref().is_some_and(|a| !a.last()) =>
-            {
-                (text.clone(), "Enter next | F5 draft | Esc cancel")
+            (Some(text), _) if matches!(self.mode, Some("INSERT" | "VISUAL")) => {
+                (text.into(), "F5 draft")
             }
-            (Some(text), _) => (text.clone(), "Enter send | F5 draft | Esc cancel"),
+            (Some(text), _) if self.answers_for(s).is_some_and(|a| !a.last()) => {
+                (text.into(), "Enter next | F5 draft | Esc keep")
+            }
+            (Some(text), _) => (text.into(), "Enter send | F5 draft | Esc keep"),
             (_, Anchor::Request(r)) if r.kind == RequestKind::Approval => {
                 let hint = match (r.approval_choices.allow, r.approval_choices.decline) {
                     (true, true) => "1 allow once | 2 decline",
@@ -457,7 +799,7 @@ impl ThreadView {
                 };
                 ("Answer the request above".into(), hint)
             }
-            (_, Anchor::Request(_)) => ("Answer the question…".into(), "i answer"),
+            (_, Anchor::Request(_)) => ("Answer the question…".into(), "i or Enter to answer"),
             _ if body.parked_draft => ("Saved draft".into(), "Enter send draft"),
             _ if s.status == Status::Parked => ("Write a prompt…".into(), "i compose"),
             _ => {
@@ -471,7 +813,12 @@ impl ThreadView {
                         inline(s.provider.as_deref().unwrap_or("agent"))
                     )
                 });
-                (prompt, "i reply")
+                let hint = if s.status == Status::TurnFinished {
+                    "i or Enter to reply"
+                } else {
+                    "i reply"
+                };
+                (prompt.into(), hint)
             }
         };
         let hint = match (self.reply_key, hint.strip_prefix("i ")) {
@@ -479,9 +826,8 @@ impl ThreadView {
             _ => hint.into(),
         };
         let mut hints = vec![hint];
-        if body.selection.is_some()
-            && self.draft.is_none()
-            && let Some(answers) = &self.answers
+        if self.draft.is_none()
+            && let Some(answers) = self.answers_for(s)
         {
             let action = if answers.choice().is_none() {
                 "write"
@@ -504,12 +850,17 @@ impl ThreadView {
         }
         if writing {
             hints.push("Ctrl+G editor".into());
+            hints.push("Ctrl+O commands".into());
         }
         if matches!(body.anchor, Anchor::Review(_)) && self.draft.is_none() && !body.parked_draft {
             hints.push("Enter accept".into());
         }
         if body.has_tools && !writing {
-            hints.push("o activity".into());
+            hints.push(if body.has_collapsed_tools {
+                "o expand all".into()
+            } else {
+                "o collapse all".into()
+            });
         }
         hints.extend_from_slice(keys);
         let mut tail = if s.status == Status::Parked && s.readings == Readings::default() {
@@ -540,22 +891,59 @@ impl ThreadView {
         tail.extend(hints.iter().map(|line| muted(line)));
         // Give short panes to the exchange first. Long drafts scroll inside
         // their band, leaving space for the last reply and the turn status.
-        let room = height.saturating_sub(tail.len() + reserve).max(1);
-        let (mut footer, cursor) = prompt_band(&prompt, writing, width, room, theme);
-        footer.extend(tail);
+        let (mut footer, below) = if writing && self.draft_caret.is_some() {
+            if self.selecting_command {
+                (vec![], tail)
+            } else {
+                self.composer.surround(
+                    &tail,
+                    self.mode,
+                    width,
+                    height.saturating_sub(if request { reserve } else { 1 }),
+                    self.can_configure,
+                )
+            }
+        } else {
+            (vec![], tail)
+        };
+        let room = height
+            .saturating_sub(footer.len() + below.len() + reserve)
+            .max(1);
+        let (band, cursor) = if writing && let Some(byte) = self.draft_caret {
+            super::layout::prompt_band_selected(
+                &prompt,
+                byte,
+                self.draft_selection.clone(),
+                width,
+                room,
+                theme,
+            )
+        } else {
+            prompt_band(&prompt, writing, width, room, theme)
+        };
+        let cursor = cursor.map(|(row, col)| (row + footer.len(), col));
+        footer.extend(band);
+        footer.extend(below);
         footer.truncate(height);
         (footer, cursor)
     }
 }
 
 struct Transcript {
+    width: usize,
+    theme: Theme,
+    expansion: ToolExpansion,
+    question_position: Option<(usize, usize)>,
+    answer_position: Option<(usize, usize)>,
+    selection: Option<std::ops::Range<usize>>,
     lines: Vec<String>,
     blocks: Vec<Block>,
     anchor: Anchor,
     anchor_row: Option<usize>,
-    selection: Option<std::ops::Range<usize>>,
+    heading_rows: usize,
     outcome_row: Option<usize>,
     has_tools: bool,
+    has_collapsed_tools: bool,
     parked_draft: bool,
 }
 
@@ -590,8 +978,9 @@ impl Transcript {
         if let Some(rows) = &self.selection {
             return (top..top + available).contains(&rows.start);
         }
-        self.anchor_rows()
-            .is_none_or(|rows| available > 0 && rows.start < top + available && top < rows.end)
+        self.anchor_rows().is_none_or(|rows| {
+            available > 0 && rows.start + self.heading_rows < top + available && top < rows.end
+        })
     }
 
     fn focus(&mut self, anchor: Anchor) {
@@ -600,15 +989,24 @@ impl Transcript {
     }
 }
 
-fn request_lines(request: &PendingRequest, current: bool, host: &str, width: usize) -> Vec<String> {
-    let label = match request.kind {
-        RequestKind::Question => "Question",
-        RequestKind::Approval => "Permission requested",
+fn request_lines(
+    request: &PendingRequest,
+    current: bool,
+    position: Option<(usize, usize)>,
+    host: &str,
+    width: usize,
+) -> (Vec<String>, usize) {
+    let label = match (request.kind, current, position) {
+        (RequestKind::Question, true, Some((i, n))) if n > 1 => format!("→ Question {i}/{n}"),
+        (RequestKind::Question, true, _) => "→ Question".into(),
+        (RequestKind::Question, false, _) => "Question".into(),
+        (RequestKind::Approval, _, _) => "Permission requested".into(),
     };
     let mut lines: Vec<_> = wrap(&format!("{label} on {}", inline(host)), width)
         .iter()
         .map(|line| paint(line, clap::builder::styling::Style::new().bold()))
         .collect();
+    let heading = lines.len();
     let text = command_prompt(request).unwrap_or_else(|| request.text.clone());
     lines.extend(wrap(&text, width));
     if current && request.kind == RequestKind::Approval {
@@ -619,7 +1017,7 @@ fn request_lines(request: &PendingRequest, current: bool, host: &str, width: usi
         ];
         lines.extend(fields(labels.into_iter().flatten(), width));
     }
-    lines
+    (lines, heading)
 }
 
 /// Render the simple Codex command envelope as the question, reason, command

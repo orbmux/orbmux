@@ -1,0 +1,15 @@
+{
+  "dashboard_key": "n",
+  "dashboard": {
+    "hosts": [
+      { "host": "buildbox", "online": true },
+      { "host": "devbox", "online": true }
+    ],
+    "workspaces": [{ "name": "" }],
+    "sessions": [{
+      "session_host": "devbox", "session_id": "empty", "session_name": "Planning",
+      "workspace_name": "", "online": true
+    }],
+    "threads": []
+  }
+}

@@ -115,7 +115,7 @@ impl Viewer {
             "-t",
             &self.pane,
             "-T",
-            "Orbmux",
+            crate::CLIENT_LABEL,
             "-w",
             "70%",
             "-h",
@@ -343,6 +343,8 @@ async fn picker(api: &Api<'_>, config: &Config, local: &Path, viewer: &Viewer) -
                     host: Some(host.clone()),
                     empty_thread_id: Some(id),
                     request_id: None,
+                    for_command: false,
+                    public_name: true,
                 })
                 .json(&draft),
         )
@@ -378,7 +380,7 @@ pub async fn run(action: Action, api: &Api<'_>, config: &Config, local: &Path) -
         Action::Picker(viewer) => picker(api, config, &local, &viewer).await,
         Action::Read { address, compose } => {
             address_parts(&address)?;
-            client::run_view(api, config, Some(address), None, Some(compose), None)
+            client::run_view(api, config, Some(address), None, Some(compose), None, false)
                 .await
                 .map(|_| ())
         }

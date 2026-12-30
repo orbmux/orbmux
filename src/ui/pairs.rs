@@ -14,6 +14,13 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    pub fn replace_choices(&mut self, mut updated: Self) {
+        if updated.choices.iter().any(|(key, _)| key == &self.selected) {
+            updated.selected = std::mem::take(&mut self.selected);
+        }
+        *self = updated;
+    }
+
     pub async fn open(api: &Api<'_>, source: String) -> Result<Self> {
         let mut picker = Self {
             source,
@@ -48,6 +55,20 @@ impl Picker {
                 .unwrap_or_default();
         }
         Ok(())
+    }
+
+    pub fn restrict(&mut self, peers: &[crate::plugins::runtime::Summary]) {
+        self.choices
+            .retain(|(key, _)| peers.iter().any(|t| t.address() == *key));
+        self.selected = self
+            .choices
+            .first()
+            .map(|(key, _)| key.clone())
+            .unwrap_or_default();
+    }
+
+    pub fn selected(&self) -> &str {
+        &self.selected
     }
 
     fn index(&self) -> Option<usize> {

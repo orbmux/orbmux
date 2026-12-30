@@ -73,8 +73,12 @@ impl CommandContext {
         self.model.is_none() || self.effort.is_none() || self.service_tier.is_none()
     }
 
-    pub(crate) fn codex_builtins(&self) -> Option<Menu> {
-        (self.provider == Provider::Codex).then(|| Models::default().menu(self))
+    pub(crate) fn builtins(&self, available: bool) -> Menu {
+        if available && self.provider == Provider::Codex {
+            Models::default().menu(self)
+        } else {
+            Menu::directory_only(self.provider)
+        }
     }
 }
 
@@ -231,11 +235,6 @@ impl Models {
                 .into()
             }),
         }));
-        Menu {
-            provider: Provider::Codex,
-            commands,
-            cache_for_ms: 0,
-            fast_tier,
-        }
+        Menu::new(Provider::Codex, commands, fast_tier)
     }
 }

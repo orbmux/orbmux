@@ -35,6 +35,15 @@ impl Answers {
         self.completed.len() + 1 == self.questions.len()
     }
 
+    pub fn position(&self, editing: bool) -> (usize, usize) {
+        let row = if editing {
+            self.current().options.len()
+        } else {
+            self.selected
+        };
+        (self.completed.len(), row)
+    }
+
     pub fn move_by(&mut self, delta: isize) {
         // The last row opens the normal text composer.
         self.selected = self
@@ -85,11 +94,15 @@ impl Answers {
         &self,
         lines: &mut Vec<String>,
         host: &str,
+        position: Option<(usize, usize)>,
         width: usize,
         theme: Theme,
         editing: bool,
     ) -> Range<usize> {
-        let mut heading = format!("Question on {}", inline(host));
+        let mut heading = match position {
+            Some((i, n)) if n > 1 => format!("→ Question {i}/{n} on {}", inline(host)),
+            _ => format!("→ Question on {}", inline(host)),
+        };
         if self.questions.len() > 1 {
             heading.push_str(&format!(
                 " · {}/{}",
@@ -123,11 +136,7 @@ impl Answers {
         lines.extend(wrap(&title, width));
         let mut selection = 0..0;
         for i in 0..=q.options.len() {
-            let selected = if editing {
-                i == q.options.len()
-            } else {
-                i == self.selected
-            };
+            let selected = i == self.position(editing).1;
             let start = lines.len();
             let marker = if selected { "›" } else { "-" };
             let label = match q.options.get(i) {

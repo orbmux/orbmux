@@ -1,13 +1,16 @@
+pub(crate) mod excerpts;
+mod public_protocol;
+
 use crate::{
     a2a::{pairs, status_remote, test_requests, transport},
     catalog::{ParkDraft, Session, SessionName},
-    config::Config,
+    config::{Config, address_parts},
     hosts::{self, Placement},
-    model::{Control, State as ThreadState, ThreadSummary},
+    model::{Control, State as ThreadState, ThreadSummary, lifecycle::RequestId},
     provider::{Decision, OperatorReply, RequestReply, commands},
     questions::Question,
     runtime::{Runtime, storage_error},
-    sessions::{archive, delete},
+    sessions::{archive, delete, directory},
     worktrees::{
         feature::{Binding, CheckoutCommand, saved_checkout},
         git::{self, Checkout},
@@ -18,6 +21,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, State},
     http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use reqwest::Client;
@@ -67,21 +71,16 @@ struct Selection {
     thread: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct StatusQuery {
-    thread: Option<String>,
-    #[serde(default)]
-    command_menu: bool,
-}
-
 #[derive(Serialize)]
 struct ThreadView {
     #[serde(flatten)]
-    thread: ThreadState,
+    thread: Option<ThreadState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reader_revision: Option<uuid::Uuid>,
     peers: Vec<String>,
     summary: ThreadSummary,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pending_questions: Vec<Question>,
+    pending_questions: Vec<(RequestId, Vec<Question>)>,
     default_provider: crate::model::Provider,
     #[serde(skip_serializing_if = "Option::is_none")]
     command_menu: Option<commands::Menu>,
@@ -126,43 +125,71 @@ pub(crate) async fn checkout_context(
 
 async fn status(
     State(host): State<Arc<Runtime>>,
-    Query(selection): Query<StatusQuery>,
+    Query(selection): Query<hosts::ThreadTarget>,
 ) -> std::result::Result<Json<ThreadView>, HttpError> {
     let key = selection.thread.as_ref().unwrap_or(&host.config.thread);
-    let (mut thread, root, summary, pending_questions) = {
-        let threads = host.lock();
-        let catalog = &threads.store.data;
-        let thread = catalog.thread(key).map_err(http_error)?;
-        let summary = thread.summary();
-        let questions = summary
-            .pending_request
-            .as_ref()
-            .and_then(|r| threads.questions(key, r))
-            .cloned()
-            .unwrap_or_default();
+    let (mut thread, reader_revision, summary, peers, directory, root, pending_questions) = {
+        let mut threads = host.lock();
+        let store = &mut threads.store;
+        let revision = selection
+            .reader
+            .then(|| store.reader_revision(key))
+            .transpose()
+            .map_err(http_error)?;
+        let changed = selection.command_menu || revision.is_none() || revision != selection.since;
+        let current = store.data.thread(key).map_err(http_error)?;
         (
-            thread.clone(),
-            catalog.checkout_root(key).cloned(),
-            summary,
-            questions,
+            changed.then(|| current.clone()),
+            revision,
+            crate::catalog::operator_summary(current),
+            current.peers(),
+            current.context.directory.clone(),
+            store.data.checkout_root(key).cloned(),
+            if changed && selection.reader {
+                threads.questions(key)
+            } else {
+                Vec::new()
+            },
         )
     };
-    let peers = thread.peers();
-    thread.pair_grants.clear(); // Credentials stay in the execution orb's private store.
-    thread.clear_replay_journal();
+    if let Some(thread) = &mut thread {
+        thread.pair_grants.clear(); // Credentials stay in the execution orb's private store.
+        thread.clear_replay_journal();
+        if selection.reader {
+            // Background teammate reports do not change the reader's transcript.
+            thread.teammate_status.clear();
+            // The reader displays each run as one message. Keep activity and
+            // request boundaries, and leave the durable log and CLI untouched.
+            thread.history.dedup_by(|next, previous| {
+                if next.kind == "agent_delta"
+                    && previous.kind == "agent_delta"
+                    && next.turn_id == previous.turn_id
+                    // A leading double newline on a single chunk separates
+                    // Codex text items. Don't create one across a chunk boundary.
+                    && !matches!(previous.text.as_str(), "" | "\n")
+                {
+                    previous.text.push_str(&next.text);
+                    return true;
+                }
+                false
+            });
+        }
+    }
     let status_label = summary.status.label();
-    let location = checkout_context(thread.context.directory.clone(), root).await?;
-    let command_menu = if selection.command_menu && location.checkout_error.is_none() {
-        host.command_cache
-            .codex_snapshot(&commands::CommandContext::new(
-                &thread,
+    // The branch can change outside the daemon, even on an idle thread.
+    let location = checkout_context(directory, root).await?;
+    let command_menu = selection.command_menu.then(|| {
+        host.command_cache.snapshot(
+            &commands::CommandContext::new(
+                thread.as_ref().expect("menu snapshot"),
                 host.config.provider,
-            ))
-    } else {
-        None
-    };
+            ),
+            location.checkout_error.is_none(),
+        )
+    });
     Ok(Json(ThreadView {
         thread,
+        reader_revision,
         peers,
         summary,
         pending_questions,
@@ -192,19 +219,74 @@ async fn control(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn refresh_commands(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim().eq_ignore_ascii_case("no-cache"))
+}
+
 async fn commands(
     State(host): State<Arc<Runtime>>,
     Query(selection): Query<Selection>,
     headers: HeaderMap,
 ) -> Result<Json<commands::Menu>, HttpError> {
     let key = selection.thread.as_ref().unwrap_or(&host.config.thread);
-    let refresh = headers
-        .get_all(header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|value| value.trim().eq_ignore_ascii_case("no-cache"));
-    host.list_commands(key, refresh)
+    host.list_commands(key, refresh_commands(&headers))
+        .await
+        .map(Json)
+        .map_err(http_error)
+}
+
+// A new composer has no thread address yet. Resolve the same execution host,
+// checkout and worker as placement, without binding a checkout or saving a row.
+async fn preview_commands(
+    State(host): State<Arc<Runtime>>,
+    Query(placement): Query<Placement>,
+    headers: HeaderMap,
+    Json(draft): Json<ParkDraft>,
+) -> Result<Json<commands::Menu>, HttpError> {
+    placement.validate(&host.config, &headers)?;
+    let refresh = refresh_commands(&headers);
+    if let Some(target) = &placement.host
+        && target != host.config.host()
+    {
+        let (child, _) = host.route(target, None).await?;
+        let mut request = host
+            .hosts
+            .request(
+                &host.config,
+                child,
+                reqwest::Method::POST,
+                commands::PREVIEW_PATH,
+            )
+            .query(&placement)
+            .json(&draft)
+            .timeout(commands::TIMEOUT + Duration::from_secs(5));
+        if refresh {
+            request = request.header(header::CACHE_CONTROL, "no-cache");
+        }
+        let (_, bytes) = hosts::exchange(request, target).await?;
+        return serde_json::from_slice(&bytes)
+            .map(Json)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid command menu".into()));
+    }
+    let execution = host.clone();
+    let context = blocking(move || {
+        let binding = draft_binding(&execution, &draft, false)?;
+        let directory = execution.lock().store.data.preview_directory(binding)?;
+        let settings = execution.config.thread_provider(draft.provider_settings)?;
+        Ok(commands::CommandContext::draft(
+            settings.provider.unwrap_or(execution.config.provider),
+            directory,
+            settings.model,
+        ))
+    })
+    .await?
+    .map_err(http_error)?;
+    host.command_menu(&context, refresh)
         .await
         .map(Json)
         .map_err(http_error)
@@ -275,12 +357,28 @@ async fn list(
 ) -> std::result::Result<Json<Vec<ThreadSummary>>, HttpError> {
     authenticate(&headers, &host.config.control_token)?;
     Ok(Json(
-        host.host_panels(hosts::DISCOVERY_TIME)
+        host.host_summaries(hosts::DISCOVERY_TIME)
             .await?
             .into_iter()
             .flat_map(|p| p.threads)
             .collect(),
     ))
+}
+
+fn draft_binding(host: &Runtime, draft: &ParkDraft, explicit_directory: bool) -> Result<Binding> {
+    let session = {
+        let threads = host.lock();
+        let catalog = &threads.store.data;
+        catalog.allow_placement(&draft.session)?;
+        catalog.session(&draft.session).ok().cloned()
+    };
+    Binding::for_draft(
+        &host.config.workspace,
+        draft,
+        host.config.host(),
+        session.as_ref(),
+        explicit_directory,
+    )
 }
 
 async fn park(
@@ -307,18 +405,14 @@ async fn park(
     let row = if let Some(row) = existing {
         row
     } else {
-        let shared = host
-            .lock()
-            .store
-            .data
-            .session(&draft.session)
-            .ok()
-            .and_then(|s| s.checkouts.get(host.config.host()).cloned());
         let execution = host.clone();
         blocking(move || {
-            let candidate =
-                Binding::for_draft(&execution.config.workspace, &draft, shared.as_deref())
-                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            let candidate = draft_binding(
+                &execution,
+                &draft,
+                draft.text.is_empty() && !placement.for_command,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             execution
                 .lock()
                 .store
@@ -370,7 +464,7 @@ async fn list_sessions(
 ) -> std::result::Result<Json<Vec<Session>>, HttpError> {
     authenticate(&headers, &host.config.control_token)?;
     if !host.lock().store.data.pending_tmux_imports.is_empty() {
-        host.host_panels(hosts::DISCOVERY_TIME).await?;
+        host.host_summaries(hosts::DISCOVERY_TIME).await?;
     }
     let mut sessions: Vec<_> = host.lock().store.data.sessions().cloned().collect();
     host.hosts.apply_archive_flags(&mut sessions)?;
@@ -414,17 +508,38 @@ async fn create_session(
     Ok(Json(session))
 }
 
+pub(crate) const RENAME_SESSION_PATH: &str = "/sessions/rename";
+
 async fn rename_session(
     State(host): State<Arc<Runtime>>,
     headers: HeaderMap,
     Json(rename): Json<SessionName>,
-) -> std::result::Result<StatusCode, HttpError> {
-    authenticate(&headers, &host.config.control_token)?;
-    host.lock()
-        .store
-        .edit(|catalog| catalog.rename_session(&rename.session, &rename.name))
-        .map_err(http_error)?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Response, HttpError> {
+    hosts::operator(&host.config, &headers)?;
+    let (owner, _) = address_parts(&rename.session).map_err(http_error)?;
+    // Standalone catalogs have always allowed arbitrary host/id labels.
+    // In a tree, an execution-local reference must never shadow the owner.
+    let standalone = host.config.parent.is_none() && host.config.children.is_empty();
+    let session = if owner != host.config.host() && !standalone {
+        host.forward_rename(owner, &rename).await?
+    } else {
+        if !standalone && host.lock().store.data.session(&rename.session).is_err() {
+            host.host_panels(hosts::DISCOVERY_TIME).await?;
+        }
+        host.lock()
+            .store
+            .edit(|catalog| {
+                catalog.rename_session(&rename.session, &rename.name)?;
+                catalog.session(&rename.session).cloned()
+            })
+            .map_err(http_error)?
+    };
+    // Only the forwarding hop needs the committed record for its cache.
+    Ok(if hosts::from_parent(&headers) {
+        Json(session).into_response()
+    } else {
+        StatusCode::NO_CONTENT.into_response()
+    })
 }
 
 pub async fn serve(config: Config) -> Result<()> {
@@ -441,6 +556,7 @@ pub async fn serve(config: Config) -> Result<()> {
     );
     let app = Router::new()
         .route("/status", get(status))
+        .route(excerpts::PATH, get(excerpts::read))
         .route(commands::PATH, get(commands).post(invoke_command))
         .route("/control", post(control))
         .route("/control/respond", post(respond))
@@ -464,26 +580,32 @@ pub async fn serve(config: Config) -> Result<()> {
             hosts::route_thread,
         ))
         .route("/threads", get(list).post(park))
+        .route(commands::PREVIEW_PATH, post(preview_commands))
         .route("/pairs", post(pairs::change))
         .route("/hosts", get(hosts::panels))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/sessions/lookup", get(lookup_session))
-        .route("/sessions/rename", post(rename_session))
+        .route(RENAME_SESSION_PATH, post(rename_session))
+        .route(directory::PATH, post(directory::apply))
         .route(archive::PATH, post(archive::apply))
         .route("/sessions/delete", post(delete::endpoint))
         .route(delete::PATH, post(delete::endpoint))
         .route(delete::STEP_PATH, post(delete::members))
         .merge(transport::routes())
+        .nest("/api/v1", public_protocol::routes(host.clone()))
         .nest(
             "/plugins/review/v1",
             crate::plugins::review::routes(host.clone()),
         )
         .layer(DefaultBodyLimit::max(hosts::BODY_LIMIT))
         .with_state(host.clone());
+    let run_queue = host.config.mesh.is_some() || !host.lock().store.data.offline_queue.is_empty();
     tokio::select! {
         served = axum::serve(listener, app).into_future() => served?,
         result = host.clone().run_turns() => result?,
         () = host.poll_hosts(), if !host.config.children.is_empty() => anyhow::bail!("host discovery stopped"),
+        () = public_protocol::queue_worker(host.clone()), if run_queue => anyhow::bail!("queue worker stopped"),
+        () = crate::mesh::poll(&host), if host.config.mesh.as_ref().is_some_and(|m| !m.links.is_empty()) => anyhow::bail!("mesh discovery stopped"),
         () = host.deliver(client) => anyhow::bail!("peer delivery stopped"),
         () = async {
             if let Some(peer) = &host.config.peer {

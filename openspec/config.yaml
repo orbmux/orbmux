@@ -1,0 +1,10 @@
+schema: spec-driven
+
+context: |
+  Orbmux is a keyboard-driven agent workspace for tmux and Neovim users.
+  Plugins define their interface, users choose placement, and Orbmux owns terminal rendering and lifecycle.
+rules:
+  tasks:
+    - Keep the existing ORB task ID when a change comes from the backlog.
+    - Mark each task with a maximum effort recommendation, Yes (ultra) or No (default).
+    - Include a concrete verification step for the behavior being changed.
