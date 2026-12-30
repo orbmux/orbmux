@@ -497,6 +497,13 @@ async fn run_codex<F: Future<Output = Result<Option<Uuid>>>>(
                 let questions = events.questions_for(&event);
                 save(event, questions).await?;
             }
+            Some(Incoming::CompactionStarted) => {
+                observe(events::clear_occupancy()).await?;
+                observe(ProviderEvent::Activity {
+                    text: events::COMPACTING.into(),
+                })
+                .await?;
+            }
             Some(Incoming::Finished { remaining, outcome }) => {
                 for event in remaining {
                     let questions = events.questions_for(&event);
