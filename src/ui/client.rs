@@ -136,7 +136,7 @@ impl Conversation {
         }
         let Snapshot {
             state,
-            summary,
+            mut summary,
             default_provider,
             command_menu,
             checkout,
@@ -158,12 +158,12 @@ impl Conversation {
             (_, Some(error)) => format!("{} · {error}", state.context.directory.display()),
             _ => state.context.directory.display().to_string(),
         };
+        let command_context =
+            agent_commands::CommandContext::new(&state, default_provider.unwrap_or_default());
+        command_context.apply_codex_settings(&mut summary.readings);
         Ok((
             Self {
-                command_context: agent_commands::CommandContext::new(
-                    &state,
-                    default_provider.unwrap_or_default(),
-                ),
+                command_context,
                 autopilot: PilotDetails::from_thread(&state, &summary),
                 summary,
                 entries: live::transcript(&state),
@@ -280,9 +280,10 @@ impl Reader {
                             .timeout(agent_commands::TIMEOUT + Duration::from_secs(5)),
                     )
                     .await?;
+                    // The footer already confirms Codex effort. A notice would move it up a row.
                     if output.contains('\n') {
                         self.command_output = Some(commands::Output::new(&command.name, output));
-                    } else {
+                    } else if command.provider != Provider::Codex || command.name != "effort" {
                         *notice = output;
                     }
                     self.view.draft = None;
