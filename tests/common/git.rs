@@ -50,14 +50,18 @@ esac
             .env("GIT_CONFIG_VALUE_0", "https://github.com/");
     }
 
-    pub fn git(&self, args: &[&str]) -> String {
-        let output = Command::new("git")
+    pub fn command(&self) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", self.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(self.path())
-            .args(args)
-            .output()
-            .unwrap();
+            .current_dir(self.path());
+        cmd
+    }
+
+    pub fn git(&self, args: &[&str]) -> String {
+        let output = self.command().args(args).output().unwrap();
         assert!(output.status.success(), "git {args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap().trim().into()
     }
