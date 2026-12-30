@@ -65,7 +65,9 @@ The plugin builds the client with Cargo. It requires Rust 1.89+ and tmux with `d
 
 Press `F5` to keep a follow-up draft in the current client until you close it. Press `i` to resume editing or `Enter` to send it.
 
-When Codex asks a question, the dashboard shows **Waiting for you** and a preview. Open the thread to see the question and its suggested answers. Press `i`, type your answer, then press `Enter`. Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
+When Codex asks a question, the dashboard shows **Waiting for you** and a preview. Open the thread and use `j`/`k` or `↓`/`↑` to highlight a suggested answer. Press `Enter` to confirm. To write your own answer, press `i` or choose **Write your own…**, type your reply, and press `Enter`. While typing, `Esc` returns to the choices. If Codex asks several questions together, Orbmux sends the answers together when you confirm the last one.
+
+Codex can keep working while you answer an asynchronous question. If the turn finishes first, the question stays in the transcript and you can reply with a follow-up.
 
 Press `Ctrl+G` to write a new prompt or reply in `$EDITOR`. It opens with your current draft. For a reply, the previous agent message and any question you’re answering appear above a divider. Save and close the editor to review your draft in Orbmux before sending. Orbmux checks `$EDITOR` and then `$VISUAL` in the client environment. If both are unset or blank, the plugin checks the same variables in tmux. With no configured editor, Orbmux tries `vi`, `vim`, `nvim`, and `nano` in order. Editor commands can include arguments such as `code --wait`. [Troubleshoot Ctrl+G](#ctrlg-opens-the-wrong-editor-or-cannot-find-vi).
 
