@@ -272,3 +272,39 @@ fn a_lossy_lua_chunk_label_cannot_redirect_a_registration() -> Result<()> {
     assert!(worker.verify_location(&location).is_err());
     Ok(())
 }
+
+#[test]
+fn modular_profile_reports_the_actual_keymap_file_and_independent_identity() -> Result<()> {
+    let (_home, mut worker) = fixture()?;
+    let config = worker.roots.config.join("lua/config");
+    fs::create_dir_all(&config)?;
+    let keys = config.join("keymaps.lua");
+    fs::write(&keys, "orb.keymap.set('<prefix>r', function() end)")?;
+    fs::write(
+        worker.roots.config.join("plugin/keymaps.lua"),
+        "orb.command('Other', function() end)",
+    )?;
+    worker.dispatch(Job::Reload);
+    let owner = "config.keymaps";
+    let plugin = worker.callbacks(owner)?.plugin;
+    let location = worker
+        .location(
+            owner,
+            plugin.registrations.keys["<prefix>r"].0.registration(),
+        )
+        .context("missing keymap location")?;
+    assert_eq!(location.label, "lua/config/keymaps.lua:1");
+    assert_eq!(worker.verify_location(&location)?, (keys.clone(), 1));
+    let identity = crate::plugins::runtime::storage::identity::lookup;
+    assert_ne!(
+        identity(&worker.roots, owner)?,
+        identity(&worker.roots, "keymaps.lua")?
+    );
+    let (sources, labels) = worker.instances.draft_sources(owner)?;
+    assert!(labels[0].contains("lua/config/keymaps.lua"));
+    let entry = &worker.instances.entries[owner];
+    let frozen = super::super::api::Plugin::load(&entry.node, sources, 1)?;
+    assert!(frozen.registrations.keys.contains_key("<prefix>r"));
+    assert!(frozen.registrations.commands.is_empty());
+    Ok(())
+}

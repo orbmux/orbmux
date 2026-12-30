@@ -62,6 +62,18 @@ fn default_main(base: &str) -> String {
 }
 
 impl Node {
+    // Use the same logical name for execution, grants and storage even if
+    // the profile directory itself was reached through a symlink.
+    pub(super) fn personal_entry(&self) -> PathBuf {
+        super::config::PROFILE_SCRIPTS
+            .iter()
+            .find(|(owner, _)| *owner == self.name)
+            .map_or_else(
+                || PathBuf::from("plugin").join(&self.name),
+                |(_, file)| PathBuf::from(file),
+            )
+    }
+
     pub(super) fn new(name: String, source: Source, origin: PathBuf) -> Self {
         Self {
             main: default_main(&name),

@@ -22,12 +22,7 @@ impl Access {
     pub(super) fn new(node: &Node, root: &SourceRoot) -> Self {
         let label = match &node.source {
             Source::Bundled => node.name.clone(),
-            Source::Personal(_) => root
-                .path
-                .join("plugin")
-                .join(&node.name)
-                .display()
-                .to_string(),
+            Source::Personal(_) => root.path.join(node.personal_entry()).display().to_string(),
             Source::Local(_) => root.path.display().to_string(),
             Source::Git(url) => format!("{url} {}", root.commit.as_deref().unwrap_or_default()),
             Source::Script { source, path } => format!(

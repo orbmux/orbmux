@@ -2752,3 +2752,65 @@ fn placement_changes_only_after_a_successful_configuration_reload() -> Result<()
     assert!(registry(&rt).placements.is_empty());
     Ok(())
 }
+
+#[test]
+fn modular_profile_runs_keymaps_and_autocmds_only_in_normal_clients() -> Result<()> {
+    let (_home, roots) = fixture()?;
+    let dir = roots.config.join("lua/config");
+    fs::create_dir_all(&dir)?;
+    fs::write(roots.config.join("init.lua"), "")?;
+    fs::write(
+        roots.config.join("plugin/keymaps.lua"),
+        "orb.command('Legacy', function() end)",
+    )?;
+    fs::write(
+        dir.join("keymaps.lua"),
+        r#"
+        assert(not orb_seen and not os)
+        orb_seen = true
+        orb.keymap.set("<prefix>L", "<cmd>LastEvent<cr>")
+    "#,
+    )?;
+    fs::write(
+        dir.join("autocmds.lua"),
+        r#"
+        assert(not orb_seen)
+        local count = 0
+        orb.on("DashboardEnter", function() count = count + 1 end)
+        orb.command("LastEvent", function()
+          orb.ui.threads({title="Visits " .. count, filter=function() return true end})
+        end)
+    "#,
+    )?;
+    let rt = Runtime::start(roots.clone(), false);
+    let initial = registry(&rt);
+    assert!(initial.diagnostics.is_empty(), "{:?}", initial.diagnostics);
+    assert_eq!(initial.keys["<prefix>L"].owner, "config.keymaps");
+    assert_eq!(initial.commands["LastEvent"].owner, "config.autocmds");
+    assert_eq!(initial.commands["Legacy"].owner, "keymaps.lua");
+    rt.submit(Job::Event(Event::DashboardEnter))?;
+    rt.submit(Job::Key(ROUTE, "<prefix>L".into()))?;
+    assert!(matches!(receive(&rt), Reply::Open(ROUTE, _, title, _) if title == "Visits 1"));
+
+    let clean = registry(&Runtime::start(roots.clone(), true));
+    assert!(clean.keys.is_empty() && clean.commands.is_empty() && clean.diagnostics.is_empty());
+
+    fs::write(dir.join("options.lua"), "error('bad option')")?;
+    rt.submit(Job::Reload)?;
+    let failed = registry(&rt);
+    assert_eq!(failed.generation, initial.generation);
+    assert!(failed.keys.contains_key("<prefix>L"));
+    assert!(
+        failed
+            .diagnostics
+            .iter()
+            .any(|d| d.contains("lua/config/options.lua") && !d.contains("bad option"))
+    );
+    fs::remove_file(dir.join("options.lua"))?;
+    fs::remove_file(dir.join("keymaps.lua"))?;
+    rt.submit(Job::Reload)?;
+    let updated = registry(&rt);
+    assert!(!updated.keys.contains_key("<prefix>L"));
+    assert!(updated.commands.contains_key("LastEvent"));
+    Ok(())
+}

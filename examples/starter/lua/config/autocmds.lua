@@ -1,0 +1,5 @@
+-- Personal event handlers. See :help orb.on.
+-- Uncomment to show the number of thread visits in this client's status line.
+-- local visits = 0
+-- orb.on("ThreadEnter", function() visits = visits + 1 end)
+-- orb.ui.statusline(function() return "Visits " .. visits end)

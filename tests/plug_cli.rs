@@ -145,6 +145,13 @@ fn clean_skips_config() {
         tm.keys(&pane, &["Escape"]);
         tm.shows(&pane, "[0] default");
     }
+    tm.command(&pane, "help config");
+    tm.shows(&pane, "orbmux plug init");
+    tm.shows(&pane, "lua/config/options.lua");
+    tm.keys(&pane, &["e"]);
+    tm.shows(&pane, "orb.thread.compose");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "[0] default");
     tm.command(&pane, "help resolution");
     tm.shows(&pane, "resolve = true");
     tm.shows(&pane, "orbmux --clean");
@@ -167,4 +174,107 @@ fn clean_skips_config() {
     assert!(!tm.capture(&pane).contains("bad config"));
     tm.keys(&pane, &["q"]);
     tm.keys(&pane, &["q"]);
+}
+
+#[test]
+fn init_adds_a_working_profile_without_overwriting_existing_dotfiles() {
+    let orb = Orb::new();
+    let dir = orb.dir.join("config/orbmux");
+    fs::create_dir_all(dir.join("lua/plugins")).unwrap();
+    let existing = dir.join("lua/plugins/mine.lua");
+    let declaration = "return {'alice/mine'}";
+    fs::write(&existing, declaration).unwrap();
+    fs::write(dir.join("orb.json"), "private").unwrap();
+    let run = |action| {
+        let out = plug::shell(&orb).args(["plug", action]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("init");
+    for name in [
+        "init.lua",
+        "lua/config/lazy.lua",
+        "lua/config/options.lua",
+        "lua/config/keymaps.lua",
+        "lua/config/autocmds.lua",
+        "lua/plugins/example.lua",
+    ] {
+        assert_eq!(
+            fs::read(dir.join(name)).unwrap(),
+            fs::read(format!("examples/starter/{name}")).unwrap()
+        );
+    }
+    let report = run("health");
+    for expected in ["mine ·", "config.keymaps ·", "config.autocmds ·"] {
+        assert!(report.contains(expected), "{report}");
+    }
+    assert!(!report.contains("Config error"), "{report}");
+    fs::write(dir.join("init.lua"), "require('plug').setup({'bob/only'})").unwrap();
+    fs::write(
+        dir.join("lua/config/options.lua"),
+        "require('plug').reader(false)",
+    )
+    .unwrap();
+    assert!(!run("init").contains("Created"));
+    let report = run("health");
+    assert!(
+        report.contains("only ·") && !report.contains("mine ·"),
+        "{report}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("lua/config/options.lua")).unwrap(),
+        "require('plug').reader(false)"
+    );
+    assert_eq!(fs::read_to_string(existing).unwrap(), declaration);
+    assert_eq!(fs::read_to_string(dir.join("orb.json")).unwrap(), "private");
+    assert!(!dir.join("plug-lock.json").exists());
+}
+
+#[test]
+fn init_refuses_linked_lua_directories_and_dangling_files() {
+    use std::os::unix::fs::symlink;
+    let orb = Orb::new();
+    let dir = orb.dir.join("config/orbmux");
+    fs::create_dir_all(dir.join("lua")).unwrap();
+    let outside = orb.dir.join("work");
+    symlink(&outside, dir.join("lua/config")).unwrap();
+    let init = || plug::shell(&orb).args(["plug", "init"]).output().unwrap();
+    assert!(!init().status.success());
+    assert!(!outside.join("options.lua").exists());
+    fs::remove_file(dir.join("lua/config")).unwrap();
+    symlink(outside.join("missing"), dir.join("init.lua")).unwrap();
+    assert!(!init().status.success());
+    assert!(!outside.join("missing").exists());
+    assert!(!dir.join("lua/config/options.lua").exists());
+}
+
+#[test]
+fn starter_examples_work_after_reload_in_a_fresh_client() {
+    let mut orb = Orb::new();
+    let init = plug::shell(&orb).args(["plug", "init"]).output().unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let dir = orb.dir.join("config/orbmux/lua/config");
+    orb.start();
+    let tm = plug::client(&orb, &orb.dir);
+    tm.run(&["set", "-g", "prefix", "C-a"]);
+    let pane = tm.dashboard(&orb, &[]);
+    tm.shows(&pane, "default");
+    for name in ["options", "keymaps", "autocmds"] {
+        let path = dir.join(format!("{name}.lua"));
+        let source = fs::read_to_string(&path).unwrap();
+        let enabled = source
+            .lines()
+            .skip(2)
+            .map(|line| line.strip_prefix("-- ").unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(path, enabled).unwrap();
+    }
+    tm.command(&pane, "Plug reload");
+    tm.shows(&pane, "Reloaded");
+    tm.shows(&pane, "Visits 0");
+    tm.keys(&pane, &["C-a", "N"]);
+    tm.shows(&pane, "New thread / default");
+    let reader = tm.dashboard(&orb, &["--thread", "devbox/default"]);
+    tm.shows(&reader, "Visits 1");
 }

@@ -417,6 +417,7 @@ impl ManagerView {
                 if self.rows.is_empty() {
                     let mut empty = vec![
                         format!("Config  {}", self.init.display()),
+                        "Run orbmux plug init in a shell for starter files · :help config".into(),
                         r#"require("plug").setup({ "alice/waiting.orbmux" })"#.into(),
                     ];
                     empty.extend(self.diagnostics.clone());

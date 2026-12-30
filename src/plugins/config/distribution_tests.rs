@@ -427,3 +427,29 @@ fn combined_key_maps_still_obey_the_host_key_limit() {
     let error = format!("{:#}", result.unwrap_err());
     assert!(error.contains("too many local keys"), "{error}");
 }
+
+#[test]
+fn config_modules_in_distributions_use_only_explicit_verified_sources() -> Result<()> {
+    let root = ("init.lua", "require('config.lazy')");
+    let setup = (
+        "lua/config/lazy.lua",
+        "require('plug').setup({'team/tool'})",
+    );
+    let input = parse(&[
+        root,
+        setup,
+        ("lua/config/options.lua", "error('personal discovery only')"),
+        (
+            "lua/config/keymaps.lua",
+            "error('not a distribution script')",
+        ),
+        (
+            "lua/config/autocmds.lua",
+            "error('not a distribution script')",
+        ),
+    ])?;
+    assert_eq!(input.specs.len(), 1);
+    assert_eq!(input.specs[0].origin, input.root.join(setup.0));
+    assert!(parse(&[root]).is_err());
+    Ok(())
+}

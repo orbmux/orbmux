@@ -83,6 +83,12 @@ The layout belongs to this client and survives switching to tmux and back. Dedic
 
 Run `:Tab new review` to open a second layout inside Orbmux. Use `:Tab prev` to return to your original selection and `:Tab next` to switch back. Each tab keeps its own splits, filters and zoom. Closing a tab with `:Tab close` and `y` leaves agents running and tmux windows unchanged. See [Switch client tabs](docs/plugins.md#switch-client-tabs) or run `:help tabs` for prefix mappings.
 
+## Customize your client
+
+Run `orbmux plug init` to create [a starter configuration](examples/starter) in `~/.config/orbmux` or your XDG config directory. It adds missing files and preserves existing ones. Edit `lua/config/options.lua` for the interface, `keymaps.lua` for shortcuts and `autocmds.lua` for event handlers. The starter loads plugin declarations from `lua/plugins/` through `lua/config/lazy.lua`.
+
+Run `:Plug reload` to apply changes. See [Organize your dotfiles](docs/plugins.md#organize-your-dotfiles) or `:help config` for examples and how to keep your existing `init.lua`.
+
 ## Add a client command with Plug
 
 Run [`:help`](docs/plugins.md#find-help-offline) to search the plugin API offline. Try `:help statusline` or `:help literal search`, press `e` to read the bundled example and Esc to return to your draft. Help works with `orbmux --clean`.

@@ -68,7 +68,7 @@ impl Declaration {
         let Some(style) = styles.home(slot).filter(|s| !s.keys.is_empty()) else {
             return Ok(self);
         };
-        let origin = || format!("init.lua plug.style {} keys", slot.unwrap_or("dashboard"));
+        let origin = || format!("plug.style {} keys", slot.unwrap_or("dashboard"));
         if let Some(panels) = &mut self.panels {
             panels.remap(&style.keys).with_context(origin)?;
         } else {

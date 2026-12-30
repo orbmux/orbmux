@@ -1,0 +1,5 @@
+-- Orbmux reads these settings before plugin setup. See :help bindings.
+-- Uncomment this example to change the bundled dashboard title color.
+-- require("plug").style({
+--   dashboard = { highlights = { Title = "fg=cyan,bold" } },
+-- })

@@ -13,6 +13,7 @@ In the dashboard or a reader in navigation mode, run `:help` and type a few word
 | Try | What you’ll find |
 | --- | --- |
 | `:help getting-started` | [Your first command](#try-a-personal-command) |
+| `:help config` | [Organize your dotfiles](#organize-your-dotfiles) |
 | `:help portable` | [Install from one copied Lua file](#install-from-one-copied-lua-file) |
 | `:help explain` | [Trace a setting to its file and compare the client with disk](#explain-plugin-settings) |
 | `:help distributions` | [Install a Git configuration and keep personal overrides](#install-a-git-configuration) |
@@ -99,6 +100,42 @@ For example, Alice supplies columns and a preview setting, Bob chooses the sort 
 | Requires API 2, client provides API 1 | Choose a compatible plugin release or client. See `:help resolution`. |
 | Dependency disabled | Follow the dependency names to the file setting `enabled`. Enable that plugin or remove the requirement. |
 
+## Organize your dotfiles
+
+Run `orbmux plug init` in a shell to add the [starter files](../examples/starter) to `$XDG_CONFIG_HOME/orbmux` (normally `~/.config/orbmux`). Run `orbmux plug health` to see the resolved directory. The starter needs no daemon or network. It creates missing files, skips existing regular files and refuses symlinks at the profile, Lua directories or starter files. You can also create just the files you want.
+
+```text
+~/.config/orbmux/
+├── init.lua
+└── lua/
+    ├── config/
+    │   ├── options.lua
+    │   ├── lazy.lua
+    │   ├── keymaps.lua
+    │   └── autocmds.lua
+    └── plugins/
+        └── example.lua
+```
+
+**Try a shortcut.** Uncomment the mapping in [keymaps.lua](../examples/starter/lua/config/keymaps.lua), run `:Plug reload` and press your prefix followed by `N` to open an empty prompt. Use `:Inspect` to locate the active mapping. To try the [event handler](../examples/starter/lua/config/autocmds.lua), uncomment the last three lines of `autocmds.lua` and reload. The status line will count thread visits in this client.
+
+| File | What to put there |
+| --- | --- |
+| [lua/config/options.lua](../examples/starter/lua/config/options.lua) | Orbmux reads this first. Use `require("plug")` for [colors and dashboard keys](#customize-a-view), [layout](#arrange-windows), tab bindings, placements and provider choices. |
+| [init.lua](../examples/starter/init.lua) | The starter calls `require("config.lazy")`. A pre-existing root keeps control of plugin setup, even when empty. |
+| [lua/config/lazy.lua](../examples/starter/lua/config/lazy.lua) | Keep the single `plug.setup` call here, including distributions and the import of `plugins`. With no root, Orbmux loads this file automatically if present. |
+| [lua/plugins/*.lua](../examples/starter/lua/plugins/example.lua) | Return a list of [plugin declarations](#install-from-one-copied-lua-file). Without a root or a setup call, Orbmux imports this directory automatically. |
+| [lua/config/keymaps.lua](../examples/starter/lua/config/keymaps.lua) | Define personal prefix mappings with `orb.keymap.set`. |
+| [lua/config/autocmds.lua](../examples/starter/lua/config/autocmds.lua) | Subscribe to client events such as `ThreadEnter` with `orb.on`. |
+
+**Split settings further.** In `options.lua`, `init.lua`, `lazy.lua` or a plugin declaration, use `require("config.ui.theme")` to load `lua/config/ui/theme.lua`. A module can return values or call Plug directly. Each module runs once per profile read. The configuration interpreter has no `orb` callbacks or unrestricted file access. Keep one call per Plug setting across these files.
+
+**Already have plugins?** The starter imports your existing `lua/plugins/` files. If you have your own `init.lua`, keep your current `plug.setup` there or move it to `lua/config/lazy.lua` and replace the old call with `require("config.lazy")`. An existing `lazy.lua` without a root stays the entry point when you run `orbmux plug init`.
+
+**Runtime scripts.** Review any code before copying it into `plugin/`, `keymaps.lua` or `autocmds.lua`. The client runs personal scripts under `plugin/` in filename order, then loads the two config scripts as separate owners named `config.keymaps` and `config.autocmds`. Each has its own globals and module cache. They load automatically, so leave them out of your setup imports. These automatic entry points apply to personal profiles. A Git distribution can require configuration helpers from its own snapshot and supplies executable scripts under `plugin/`.
+
+Use `:Plug reload` after edits and `:Plug health` to diagnose a broken file. Start with `orbmux --clean` to skip user Lua. When sharing dotfiles, copy just the Lua files you intend to share and optionally `plug-lock.json`. Keep `orb.json`, credentials, drafts, logs and state private.
+
 ## Try a personal command
 
 1. Run `orbmux plug health` to find your config directory. It defaults to `~/.config/orbmux` and follows `XDG_CONFIG_HOME`. Changing the daemon’s `-c` file or opening another checkout leaves this directory unchanged.
@@ -121,7 +158,7 @@ Tab completes a command and Esc cancels it. While typing a prompt or using Inser
 
 ## Install from one copied Lua file
 
-Run `orbmux plug health` to find your configuration directory. Save a trusted plugin declaration as `lua/plugins/kanban.lua` under that directory. With no root `init.lua`, Plug discovers it automatically. Each file returns a **list** of plugin declarations. Keep executable personal scripts in the separate `plugin/` directory.
+Run `orbmux plug health` to find your configuration directory. Save a trusted plugin declaration as `lua/plugins/kanban.lua` under that directory. With no root `init.lua` or explicit setup call, Plug discovers it automatically. Each file returns a **list** of plugin declarations. Keep executable personal scripts in the separate `plugin/` directory.
 
 To try this with the [local Kanban example](../examples/kanban.orbmux), put its directory at `~/src/kanban.orbmux` or change `dir` to your checkout's absolute path. Save these lines in `lua/plugins/kanban.lua`.
 
@@ -894,7 +931,7 @@ The first matching command, key or event loads dependencies first, activates the
 | `keys` | List prefix chords, command targets and optional descriptions as above. |
 | `opts`, `main` | Pass a data table to the module’s `setup` function. Use `main` to override the module name. |
 
-You can [keep each declaration in its own file](#install-from-one-copied-lua-file). Plug discovers `lua/plugins/` automatically when the profile has no root `init.lua`. With a root file, use `require("plug").setup("plugins")` or include `{ import = "plugins" }` in an inline list.
+You can [keep each declaration in its own file](#install-from-one-copied-lua-file). Plug discovers `lua/plugins/` automatically when the profile has no root `init.lua` or explicit setup call. With a root file, use `require("plug").setup("plugins")` or include `{ import = "plugins" }` in an inline list.
 
 ```lua
 -- lua/plugins/waiting.lua

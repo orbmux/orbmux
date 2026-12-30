@@ -838,7 +838,9 @@ impl Client {
     pub fn configured(&self) -> bool {
         !self.clean
             && self.roots.as_ref().is_ok_and(|r| {
-                r.config.join("init.lua").exists() || r.config.join("plugin").exists()
+                ["init.lua", "plugin", "lua/config", "lua/plugins"]
+                    .iter()
+                    .any(|entry| r.config.join(entry).exists())
             })
     }
     pub fn leave_panel(&self, app: &mut ClientWindow) {

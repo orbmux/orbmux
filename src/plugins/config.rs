@@ -4,6 +4,7 @@ mod attachment;
 mod connections;
 mod interfaces;
 mod layout;
+mod modules;
 mod style;
 mod tab;
 mod window;
@@ -26,6 +27,7 @@ use super::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use mlua::{Lua, Table, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -230,13 +232,22 @@ fn git_ref(t: &Table) -> Result<Option<String>> {
     Ok(requested)
 }
 
-struct Reader<'a> {
+// A nested require can read another source while Lua is evaluating the
+// caller. Borrow only for compilation, never across a Lua invocation.
+struct Inputs<'a> {
+    root: &'a Path,
     snapshot: Option<&'a BTreeMap<PathBuf, Vec<u8>>>,
+    files: BTreeMap<PathBuf, (PathBuf, Vec<u8>)>,
     remaining_files: usize,
+    remaining: usize,
+}
+
+struct Reader<'a> {
+    sources: &'a RefCell<Inputs<'a>>,
+    snapshot: Option<&'a BTreeMap<PathBuf, Vec<u8>>>,
     lua: Lua,
     input: Declarations,
     imports: Vec<PathBuf>,
-    remaining: usize,
 }
 
 // Lua can throw an arbitrary string and a JSON type error can quote the
@@ -292,7 +303,8 @@ pub(super) fn downloaded(source: &str, files: &BTreeMap<PathBuf, Vec<u8>>) -> Re
             portable |= path.parent() == Some(Path::new("lua/plugins"));
         }
     }
-    let mut reader = Reader::new(Path::new(source), Some(files))?;
+    let sources = RefCell::new(Inputs::new(Path::new(source), Some(files)));
+    let mut reader = Reader::new(&sources)?;
     if files.contains_key(Path::new("init.lua")) {
         reader
             .init(Some(&reader.input.root.join("init.lua")))
@@ -313,7 +325,8 @@ pub(super) fn personal(roots: &Roots) -> Result<Declarations> {
     if !roots.config.try_exists()? {
         return Ok(Declarations::default());
     }
-    let mut reader = Reader::new(&roots.config, None)?;
+    let sources = RefCell::new(Inputs::new(&roots.config, None));
+    let mut reader = Reader::new(&sources)?;
     // Keep an attempted home selection visible to the client even if
     // a later step, such as enumerating personal plugins, fails.
     if let Err(error) = reader.read_files() {
@@ -322,47 +335,79 @@ pub(super) fn personal(roots: &Roots) -> Result<Declarations> {
         }
         return Err(error);
     }
-    Ok(reader.input)
+    let mut input = reader.input;
+    input.files = std::mem::take(&mut sources.borrow_mut().files);
+    Ok(input)
 }
 
 impl<'a> Reader<'a> {
-    fn new(root: &Path, snapshot: Option<&'a BTreeMap<PathBuf, Vec<u8>>>) -> Result<Self> {
+    fn new(sources: &'a RefCell<Inputs<'a>>) -> Result<Self> {
+        let inputs = sources.borrow();
         Ok(Self {
-            snapshot,
-            remaining_files: MAX_DISTRIBUTION_FILES,
+            sources,
+            snapshot: inputs.snapshot,
             lua: lua::restricted()?,
             input: Declarations {
-                root: root.to_owned(),
+                root: inputs.root.to_owned(),
                 ..Declarations::default()
             },
             imports: vec![],
-            remaining: 16 * 1024 * 1024,
         })
     }
 
     fn read_files(&mut self) -> Result<()> {
         let init = self.input.root.join("init.lua");
-        // A broken root symlink is an explicit setup error, not permission
-        // to switch to automatic discovery.
-        if init.try_exists()? || init.is_symlink() {
+        if present(&init)? {
             self.init(Some(&init))
                 .with_context(|| init.display().to_string())?;
-        } else if self.input.root.join("lua/plugins").try_exists()? {
+        } else {
             self.init(None)?;
         }
+
         let scripts = self.input.root.join("plugin");
-        if !scripts.try_exists()? {
-            return Ok(());
-        }
-        for path in self.list(&scripts)? {
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            let mut node = Spec::new(name, Source::Personal(path.clone()), path.clone());
-            if let Err(error) = self.source(&path) {
-                node.error = Some(format!("{}: {error:#}", path.display()));
+        if scripts.try_exists()? {
+            for path in self.list(&scripts)? {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                self.script(name, path);
             }
-            self.input.specs.push(node);
+        }
+        for (name, relative) in PROFILE_SCRIPTS {
+            let path = self.input.root.join(relative);
+            if present(&path)? {
+                self.script(name.into(), path);
+            }
         }
         Ok(())
+    }
+
+    fn script(&mut self, name: String, path: PathBuf) {
+        let mut node = Spec::new(name, Source::Personal(path.clone()), path.clone());
+        if let Err(error) = self.sources.borrow_mut().source(&path) {
+            node.error = Some(format!("{}: {error:#}", path.display()));
+        }
+        self.input.specs.push(node);
+    }
+}
+
+// Treat a dangling symlink as a broken explicit choice.
+fn present(path: &Path) -> Result<bool> {
+    Ok(path.try_exists()? || path.is_symlink())
+}
+
+pub(super) const PROFILE_SCRIPTS: [(&str, &str); 2] = [
+    ("config.keymaps", "lua/config/keymaps.lua"),
+    ("config.autocmds", "lua/config/autocmds.lua"),
+];
+
+impl<'a> Inputs<'a> {
+    fn new(root: &'a Path, snapshot: Option<&'a BTreeMap<PathBuf, Vec<u8>>>) -> Self {
+        Self {
+            root,
+            snapshot,
+            files: BTreeMap::new(),
+            remaining_files: MAX_DISTRIBUTION_FILES,
+            remaining: 16 * 1024 * 1024,
+        }
     }
 
     fn confined(&self, path: &Path) -> Result<PathBuf> {
@@ -373,7 +418,7 @@ impl<'a> Reader<'a> {
             .canonicalize()
             .with_context(|| path.display().to_string())?;
         ensure!(
-            target.starts_with(self.input.root.canonicalize()?),
+            target.starts_with(self.root.canonicalize()?),
             "{} escapes config root",
             path.display()
         );
@@ -382,7 +427,7 @@ impl<'a> Reader<'a> {
 
     fn source(&mut self, path: &Path) -> Result<&[u8]> {
         let target = self.confined(path)?;
-        let file = path.strip_prefix(&self.input.root)?;
+        let file = path.strip_prefix(self.root)?;
         let location = || file.display().to_string();
         if let Some(snapshot) = self.snapshot {
             let bytes = snapshot.get(file).with_context(location)?;
@@ -403,19 +448,21 @@ impl<'a> Reader<'a> {
             "invalid or oversized Lua file: {}",
             path.display()
         );
-        let bytes = fs::read(&target).with_context(location)?;
+        let bytes =
+            super::store::read_bounded(&target, self.remaining as u64).with_context(location)?;
         self.remaining = self
             .remaining
             .checked_sub(bytes.len())
             .context("Lua inputs exceed 16 MiB")?;
         Ok(&self
-            .input
             .files
             .entry(path.to_owned())
             .or_insert((target, bytes))
             .1)
     }
+}
 
+impl Reader<'_> {
     fn list(&mut self, dir: &Path) -> Result<Vec<PathBuf>> {
         if let Some(snapshot) = self.snapshot {
             let relative = dir.strip_prefix(&self.input.root)?;
@@ -436,7 +483,7 @@ impl<'a> Reader<'a> {
                 .map(|p| self.input.root.join(p))
                 .collect());
         }
-        self.confined(dir)?;
+        self.sources.borrow().confined(dir)?;
         let mut files = vec![];
         for entry in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
             let path = entry?.path();
@@ -521,83 +568,82 @@ impl<'a> Reader<'a> {
                 if specs.is_nil() || !lua.named_registry_value::<Value>("specs")?.is_nil() {
                     return Err(mlua::Error::runtime("expected one setup(specs) call"));
                 }
+                interfaces::record(lua, "setup");
                 lua.set_named_registry_value("specs", specs)
             })?,
         )?;
         Self::interfaces(&lua, &plug)?;
         lua.set_app_data(interfaces::Origins::default());
-        lua.globals().set(
-            "require",
-            lua.create_function(move |_, name: String| {
-                if name != "plug" {
-                    return Err(mlua::Error::runtime("config can only require plug"));
-                }
-                Ok(plug.clone())
-            })?,
-        )?;
-        if let Some(init) = init {
-            interfaces::enter(&lua, init);
-            lua::load(&lua, self.source(init)?, init)
-                .exec()
-                .map_err(|e| lua_error(Path::new("init.lua"), &e))?;
-            match lua.named_registry_value::<Value>("specs")? {
-                Value::Nil => (),
-                Value::String(module) => self.import(&module.to_str()?)?,
-                specs => self.specs(specs, init)?,
-            }
-        } else {
-            // An implicit setup("plugins") also consumes the one setup call.
-            let module = "plugins";
-            lua.set_named_registry_value("specs", module)?;
-            self.import(module)?;
-        }
+        self.evaluate(init, plug)?;
         self.input.interface_files = lua.remove_app_data::<interfaces::Origins>().unwrap().files;
-        self.input.dashboard = ProviderChoice::read(&lua, "dashboard")?;
-        self.input.reader = ProviderChoice::read(&lua, "reader").context("plug.reader")?;
-        self.input.composer = ProviderChoice::read(&lua, "composer").context("plug.composer")?;
+        self.input.dashboard =
+            self.setting("dashboard", ProviderChoice::read(&lua, "dashboard"))?;
+        self.input.reader = self.setting("reader", ProviderChoice::read(&lua, "reader"))?;
+        self.input.composer = self.setting("composer", ProviderChoice::read(&lua, "composer"))?;
         if let Some(spec) = lua.named_registry_value::<Option<Table>>("layout")? {
-            self.input.layout = Some(Layout::parse(&spec)?);
+            self.input.layout = Some(self.setting("layout", Layout::parse(&spec))?);
         }
         if let Some(spec) = lua.named_registry_value::<Option<Table>>("tabs")? {
-            self.input.tabs = TabConfig::parse(&spec).context("plug.tabs")?;
+            self.input.tabs = self.setting("tabs", TabConfig::parse(&spec))?;
         }
         if let Some(spec) = lua.named_registry_value::<Option<Table>>("attach")? {
-            self.input.attachment = Some(Attachment::parse(&spec).context("plug.attach")?);
+            self.input.attachment = Some(self.setting("attach", Attachment::parse(&spec))?);
         }
         if let Some(spec) = lua.named_registry_value::<Option<Table>>("style")? {
-            self.input.styles = Styles::parse(&spec).context("init.lua plug.style")?;
+            self.input.styles = self.setting("style", Styles::parse(&spec))?;
         }
         if let Some(spec) = lua.named_registry_value::<Option<Table>>("connect")? {
-            self.input.connections = Some(Connections::parse(&spec).context("plug.connect")?);
+            self.input.connections = Some(self.setting("connect", Connections::parse(&spec))?);
         }
         if let Some(rules) = lua.named_registry_value::<Option<Table>>("placements")? {
-            for entry in rules.pairs::<Value, Value>() {
-                ensure!(
-                    self.input.placements.len() < 1024,
-                    "too many placement rules"
-                );
-                let (key, value) = entry?;
-                let name = text(&key).context("invalid placement key")?;
-                ensure!(valid_owner(&name), "invalid placement plugin name");
-                let placement = match text(&value)
-                    .with_context(|| format!("placement for {name}"))?
-                    .as_str()
-                {
-                    "current" => Placement::Current,
-                    "split" => Placement::Split,
-                    "vsplit" => Placement::Vsplit,
-                    "popup" => Placement::Popup,
-                    _ => bail!(
-                        "invalid placement for {name}, expected current, split, vsplit or popup"
-                    ),
-                };
-                self.input.placements.insert(name, placement);
-            }
+            self.input.placements = self.setting("place", Self::placements(rules))?;
         }
         if self.snapshot.is_none() && self.input.distributions.is_empty() {
             compose_interfaces(&mut self.input)?;
         }
         lua::check_budget(&lua)
+    }
+
+    // Validation happens after all modules have run. Attribute it to the
+    // file that issued the call, including when a helper declared the rule.
+    fn setting<T>(&self, name: &str, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            let slot = match name {
+                "dashboard" | "layout" => "home",
+                "place" => "placements",
+                _ => name,
+            };
+            let file = &self.input.interface_files[slot];
+            let file = file.strip_prefix(&self.input.root).unwrap_or(file);
+            if let Some(lua) = error.downcast_ref::<mlua::Error>() {
+                return lua_error(file, lua).context(format!("plug.{name}"));
+            }
+            error.context(format!("{} plug.{name}", file.display()))
+        })
+    }
+
+    fn placements(rules: Table) -> Result<BTreeMap<String, Placement>> {
+        let mut placements = BTreeMap::new();
+        for entry in rules.pairs::<Value, Value>() {
+            ensure!(placements.len() < 1024, "too many placement rules");
+            let (key, value) = entry?;
+            let name = text(&key).context("invalid placement key")?;
+            ensure!(valid_owner(&name), "invalid placement plugin name");
+            let placement = match text(&value)
+                .with_context(|| format!("placement for {name}"))?
+                .as_str()
+            {
+                "current" => Placement::Current,
+                "split" => Placement::Split,
+                "vsplit" => Placement::Vsplit,
+                "popup" => Placement::Popup,
+                _ => {
+                    bail!("invalid placement for {name}, expected current, split, vsplit or popup")
+                }
+            };
+            placements.insert(name, placement);
+        }
+        Ok(placements)
     }
 
     fn import(&mut self, module: &str) -> Result<()> {
@@ -610,7 +656,7 @@ impl<'a> Reader<'a> {
         let mut paths = self.list(&dir)?;
         paths.sort_by_key(|p| p.file_name().unwrap() != "init.lua");
         for path in paths {
-            let target = self.confined(&path)?;
+            let target = self.sources.borrow().confined(&path)?;
             if self.imports.contains(&target) {
                 let chain: Vec<_> = self
                     .imports
@@ -620,14 +666,7 @@ impl<'a> Reader<'a> {
                 bail!("import cycle: {} -> {}", chain.join(" -> "), path.display());
             }
             self.imports.push(target);
-            let lua = self.lua.clone();
-            interfaces::enter(&lua, &path);
-            let specs = lua::load(&lua, self.source(&path)?, &path)
-                .eval::<Value>()
-                .map_err(|e| {
-                    let file = path.strip_prefix(&self.input.root).unwrap_or(&path);
-                    lua_error(file, &e)
-                })?;
+            let specs = self.evaluate_file(&path)?;
             self.specs(specs, &path)
                 .with_context(|| path.display().to_string())?;
             self.imports.pop();
@@ -792,7 +831,8 @@ impl<'a> Reader<'a> {
                 "too many plugin triggers"
             );
             let bytes: usize = commands.iter().chain(events).map(String::len).sum();
-            self.remaining = self
+            let mut sources = self.sources.borrow_mut();
+            sources.remaining = sources
                 .remaining
                 .checked_sub(bytes)
                 .context("oversized triggers")?;
@@ -807,7 +847,7 @@ impl<'a> Reader<'a> {
                     let command = rhs(&target)?.to_owned();
                     let desc = field(keymap, "desc")?;
                     let bytes = lhs.len() + target.len() + desc.as_ref().map_or(0, String::len);
-                    self.remaining = self
+                    sources.remaining = sources
                         .remaining
                         .checked_sub(bytes)
                         .context("oversized keys")?;
@@ -818,8 +858,9 @@ impl<'a> Reader<'a> {
             let opts = t.raw_get::<Value>("opts")?;
             if !opts.is_nil() {
                 ensure!(opts.is_table(), "opts must be a data table");
-                node.opts = Some(data(opts, 0, &mut self.remaining)?);
+                node.opts = Some(data(opts, 0, &mut sources.remaining)?);
             }
+            drop(sources);
             if let Some(deps) = optional_list(&t, "dependencies")? {
                 let mut dependencies = vec![];
                 for dep in deps {
@@ -1585,3 +1626,6 @@ mod tests {
 
 #[cfg(test)]
 mod distribution_tests;
+
+#[cfg(test)]
+mod profile_tests;
