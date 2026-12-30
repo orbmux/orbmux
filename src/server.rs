@@ -219,19 +219,74 @@ async fn control(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn refresh_commands(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|value| value.trim().eq_ignore_ascii_case("no-cache"))
+}
+
 async fn commands(
     State(host): State<Arc<Runtime>>,
     Query(selection): Query<Selection>,
     headers: HeaderMap,
 ) -> Result<Json<commands::Menu>, HttpError> {
     let key = selection.thread.as_ref().unwrap_or(&host.config.thread);
-    let refresh = headers
-        .get_all(header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|value| value.trim().eq_ignore_ascii_case("no-cache"));
-    host.list_commands(key, refresh)
+    host.list_commands(key, refresh_commands(&headers))
+        .await
+        .map(Json)
+        .map_err(http_error)
+}
+
+// A new composer has no thread address yet. Resolve the same execution host,
+// checkout and worker as placement, without binding a checkout or saving a row.
+async fn preview_commands(
+    State(host): State<Arc<Runtime>>,
+    Query(placement): Query<Placement>,
+    headers: HeaderMap,
+    Json(draft): Json<ParkDraft>,
+) -> Result<Json<commands::Menu>, HttpError> {
+    placement.validate(&host.config, &headers)?;
+    let refresh = refresh_commands(&headers);
+    if let Some(target) = &placement.host
+        && target != host.config.host()
+    {
+        let (child, _) = host.route(target, None).await?;
+        let mut request = host
+            .hosts
+            .request(
+                &host.config,
+                child,
+                reqwest::Method::POST,
+                commands::PREVIEW_PATH,
+            )
+            .query(&placement)
+            .json(&draft)
+            .timeout(commands::TIMEOUT + Duration::from_secs(5));
+        if refresh {
+            request = request.header(header::CACHE_CONTROL, "no-cache");
+        }
+        let (_, bytes) = hosts::exchange(request, target).await?;
+        return serde_json::from_slice(&bytes)
+            .map(Json)
+            .map_err(|_| (StatusCode::BAD_GATEWAY, "invalid command menu".into()));
+    }
+    let execution = host.clone();
+    let context = blocking(move || {
+        let binding = draft_binding(&execution, &draft, false)?;
+        let directory = execution.lock().store.data.preview_directory(binding)?;
+        let settings = execution.config.thread_provider(draft.provider_settings)?;
+        Ok(commands::CommandContext::draft(
+            settings.provider.unwrap_or(execution.config.provider),
+            directory,
+            settings.model,
+        ))
+    })
+    .await?
+    .map_err(http_error)?;
+    host.command_menu(&context, refresh)
         .await
         .map(Json)
         .map_err(http_error)
@@ -310,6 +365,22 @@ async fn list(
     ))
 }
 
+fn draft_binding(host: &Runtime, draft: &ParkDraft, explicit_directory: bool) -> Result<Binding> {
+    let session = {
+        let threads = host.lock();
+        let catalog = &threads.store.data;
+        catalog.allow_placement(&draft.session)?;
+        catalog.session(&draft.session).ok().cloned()
+    };
+    Binding::for_draft(
+        &host.config.workspace,
+        draft,
+        host.config.host(),
+        session.as_ref(),
+        explicit_directory,
+    )
+}
+
 async fn park(
     State(host): State<Arc<Runtime>>,
     Query(mut placement): Query<Placement>,
@@ -334,13 +405,14 @@ async fn park(
     let row = if let Some(row) = existing {
         row
     } else {
-        let session = host.lock().store.data.session(&draft.session).ok().cloned();
         let execution = host.clone();
         blocking(move || {
-            let host = execution.config.host();
-            let candidate =
-                Binding::for_draft(&execution.config.workspace, &draft, host, session.as_ref())
-                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+            let candidate = draft_binding(
+                &execution,
+                &draft,
+                draft.text.is_empty() && !placement.for_command,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("{e:#}")))?;
             execution
                 .lock()
                 .store
@@ -508,6 +580,7 @@ pub async fn serve(config: Config) -> Result<()> {
             hosts::route_thread,
         ))
         .route("/threads", get(list).post(park))
+        .route(commands::PREVIEW_PATH, post(preview_commands))
         .route("/pairs", post(pairs::change))
         .route("/hosts", get(hosts::panels))
         .route("/sessions", get(list_sessions).post(create_session))

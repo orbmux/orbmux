@@ -283,6 +283,7 @@ async fn main() -> Result<()> {
                 host,
                 request_id,
                 empty_thread_id: None,
+                for_command: false,
                 public_name: true, // Explicit park --name.
             })
             .json(&draft),

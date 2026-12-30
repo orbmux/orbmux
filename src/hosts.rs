@@ -603,6 +603,9 @@ pub struct Placement {
     pub host: Option<String>,
     pub request_id: Option<Uuid>,
     pub empty_thread_id: Option<Uuid>,
+    /// An initial command uses the usual starting directory without implying /cd.
+    #[serde(default)]
+    pub for_command: bool,
     /// Old clients and draft-derived titles have no permission to publish the name.
     #[serde(default)]
     pub public_name: bool,

@@ -128,16 +128,19 @@ impl ClientWindow {
             return None;
         }
         let root = match &self.screen {
-            Screen::New { directory, .. }
-                if view
-                    .placement()
-                    .2
-                    .as_deref()
-                    .is_none_or(|host| host == config.host())
-                    && !view
-                        .text()
-                        .strip_prefix("/cd")
-                        .is_some_and(|s| s.starts_with(char::is_whitespace)) =>
+            Screen::New {
+                directory,
+                commands: None,
+                ..
+            } if view
+                .placement()
+                .2
+                .as_deref()
+                .is_none_or(|host| host == config.host())
+                && !view
+                    .text()
+                    .strip_prefix("/cd")
+                    .is_some_and(|s| s.starts_with(char::is_whitespace)) =>
             {
                 directory.as_path()
             }
