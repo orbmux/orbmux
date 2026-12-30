@@ -293,17 +293,39 @@
 ---@field last_user_message? string Tail of the last user prompt that started a turn. Requires :Plug previews and an online thread.
 ---@field last_agent_message? string Tail of an ordinary agent message from a completed turn. Same permission, at most 256 Unicode code points.
 
----@class OrbPickerRow
----@field index integer One-based index into the original threads array.
+---@class OrbPickerTab
+---@field id string Opaque ID in this client.
+---@field name string
+---@field workspace_name string Empty if unassigned or unavailable to the invoking pane.
+---@field session_name string Focused window's session, empty if unavailable to the invoking pane.
+---@field active boolean
+---@field windows integer Number of windows in this tab.
+
+---@class OrbPickerEntry
 ---@field label string
 ---@field highlights? integer[] One-based Unicode code point positions in the label.
----@field preview? string[] Up to 32 lines. Defaults to the thread address.
+---@field preview? string[] Up to 32 lines. A thread row defaults to the thread address.
 
----@class OrbThreadPicker
+---@class OrbPickerRow: OrbPickerEntry
+---@field index integer One-based index into the original threads or tabs array.
+
+---@class OrbPickerChoice: OrbPickerEntry
+---@field id string Stable, unique, nonblank UTF-8 string of up to 256 bytes without control characters.
+
+---@class OrbPickerOptions
 ---@field title string
 ---@field prompt? string Defaults to "> ".
 ---@field query? string Initial editable query, empty by default.
+
+---@class OrbThreadPicker: OrbPickerOptions
 ---@field items fun(threads: OrbPickerThread[], query: string): OrbPickerRow[]
+
+---@class OrbTabPicker: OrbPickerOptions
+---@field items fun(tabs: OrbPickerTab[], query: string): OrbPickerRow[]
+
+---@class OrbPicker: OrbPickerOptions
+---@field items fun(threads: OrbPickerThread[], query: string): OrbPickerChoice[] Up to 4096 choices.
+---@field on_select fun(id: string) Enter closes the picker and calls this once. A canceled picker skips it.
 
 ---Plain data copied between eligible instances during a named reload.
 ---@class OrbSnapshot
@@ -656,3 +678,13 @@ function orb.ui.statusline(formatter) end
 ---Check for this function before use on older v1 clients.
 ---@param panel OrbThreadPicker
 function orb.ui.thread_picker(panel) end
+
+---Search this client's open tabs. Enter switches to the layout at the original tab index.
+---Check for this function before use on older v1 clients.
+---@param panel OrbTabPicker
+function orb.ui.tab_picker(panel) end
+
+---Pick a plugin-defined choice. The selection callback can open another picker or view.
+---Check for this function before use on older v1 clients.
+---@param panel OrbPicker
+function orb.ui.picker(panel) end

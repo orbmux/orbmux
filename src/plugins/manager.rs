@@ -818,7 +818,7 @@ fn advance(roots: &Roots, mut plan: Plan) -> Result<Plan> {
     if plan.needs_confirmation() {
         plan.lines.insert(
             0,
-            "Access to thread summaries and panels. Commands and prefix keys can open threads, the empty composer or a read-only team preview. Events span visible panes. Pickers see workspace names and input in their own prompt. Status lines receive per-pane counts and width."
+            "Access to thread summaries and panels. Commands and prefix keys can open threads, the empty composer or a read-only team preview. Events span visible panes. Pickers see workspace names and input in their own prompt. Tab pickers can list open tabs and switch to your selection. Status lines receive per-pane counts and width."
                 .into(),
         );
     }

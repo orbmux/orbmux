@@ -37,7 +37,8 @@ use crate::plugins::{
     manager::{self, Action, Plan},
     paths::Roots,
     runtime::{
-        DashboardInput, Job, PickerRow, Registry, Reply, Route, Runtime, Summary, dashboard as data,
+        DashboardInput, Job, PickerKind, PickerRow, Registry, Reply, Route, Runtime, Summary,
+        dashboard as data,
     },
     store,
 };
@@ -46,7 +47,7 @@ use palette::Palette;
 use query::Query;
 use statusline::Statusline;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -99,6 +100,7 @@ struct Panel {
 
 #[derive(Default)]
 struct Picker {
+    kind: PickerKind,
     prompt: String,
     query: Query,
     rows: Vec<PickerRow>,
@@ -106,6 +108,16 @@ struct Picker {
 }
 
 impl Panel {
+    fn ignore_activation(&self, key: KeyEvent) -> bool {
+        key.code == Key::Enter
+            && self.kind() != PickerKind::Thread
+            && (!key.modifiers.is_empty() || key.kind != KeyEventKind::Press)
+    }
+
+    fn kind(&self) -> PickerKind {
+        self.picker.as_ref().map(|p| p.kind).unwrap_or_default()
+    }
+
     fn new(id: u64, owner: String, title: String, picker: Option<Picker>) -> Self {
         Self {
             id,
@@ -128,6 +140,32 @@ impl Panel {
             .unwrap_or_else(|| self.selected.min(rows.len().saturating_sub(1)));
         self.rows = rows;
         self.pending = false;
+    }
+
+    fn reset_query_results(&mut self) {
+        self.selected = 0;
+        self.awaiting_selection = false;
+        self.pending = true;
+        self.rows.clear();
+        if let Some(picker) = &mut self.picker {
+            picker.rows.clear();
+        }
+    }
+
+    fn update_picker(&mut self, rows: Vec<PickerRow>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        // Query edits select the top result. On a live refresh, never
+        // silently transfer Enter to a neighbor at the same rank.
+        if let Some(previous) = self.rows.get(self.selected)
+            && !rows.iter().any(|row| &row.address == previous)
+        {
+            self.awaiting_selection = true;
+        }
+        let addresses = rows.iter().map(|row| row.address.clone()).collect();
+        picker.rows = rows;
+        self.update(addresses);
     }
 
     fn frame(&self, visible: &[Summary], notice: &str, w: usize, h: usize, theme: Theme) -> Frame {
@@ -380,6 +418,7 @@ impl Pane {
 
     pub fn reconcile_panel(&mut self) {
         if let Some(panel) = &mut self.panel
+            && panel.kind() == PickerKind::Thread
             && let Some(address) = panel.rows.get(panel.selected)
             && !self.visible.iter().any(|row| row.address() == *address)
         {
@@ -451,12 +490,7 @@ impl Pane {
             && edit(picker)
         {
             self.revision += 1;
-            // An edit selects the new top result. A catalog refresh preserves
-            // the selected address, even when a plugin changes the order.
-            panel.selected = 0;
-            panel.awaiting_selection = false;
-            panel.pending = true;
-            panel.rows.clear();
+            panel.reset_query_results();
         }
     }
 
@@ -623,8 +657,9 @@ impl ClientWindow {
             Reply::Open(route, id, title, owner) => {
                 self.open_panel(route, Panel::new(id, owner, title, None))
             }
-            Reply::PickerOpen(route, id, title, prompt, query, owner) => {
+            Reply::PickerOpen(route, id, title, prompt, query, owner, kind) => {
                 let picker = Picker {
+                    kind,
                     prompt,
                     query: Query {
                         cursor: query.len(),
@@ -646,22 +681,13 @@ impl ClientWindow {
                 }
             }
             Reply::PickerRows(route, id, mut rows) if route == self.plug.route() => {
-                if let Some(panel) = self.plug.panel.as_mut().filter(|p| p.id == id)
-                    && let Some(picker) = &mut panel.picker
-                {
-                    let allowed: HashSet<_> =
-                        self.plug.visible.iter().map(Summary::address).collect();
-                    rows.retain(|row| allowed.contains(&row.address));
-                    // Query edits clear the old rows. A live refresh must never
-                    // silently transfer Enter to a neighbor at the same index.
-                    if let Some(previous) = panel.rows.get(panel.selected)
-                        && !rows.iter().any(|row| &row.address == previous)
-                    {
-                        panel.awaiting_selection = true;
+                if let Some(panel) = self.plug.panel.as_mut().filter(|p| p.id == id) {
+                    if panel.kind() == PickerKind::Thread {
+                        let allowed: HashSet<_> =
+                            self.plug.visible.iter().map(Summary::address).collect();
+                        rows.retain(|row| allowed.contains(&row.address));
                     }
-                    let addresses = rows.iter().map(|row| row.address.clone()).collect();
-                    picker.rows = rows;
-                    panel.update(addresses);
+                    panel.update_picker(rows);
                 }
             }
             Reply::Error(route, error) if route.is_none_or(|r| r == self.plug.route()) => {
@@ -698,7 +724,11 @@ impl ClientWindow {
                 panel.selected = (panel.selected + 1).min(panel.rows.len().saturating_sub(1))
             }
             Key::Enter if panel.awaiting_selection => {
-                self.notice = "Thread no longer visible · select a row".into();
+                self.notice = match panel.kind() {
+                    PickerKind::Thread => "Thread no longer visible · select a row",
+                    _ => "Result no longer visible · select a row",
+                }
+                .into();
             }
             Key::Enter if !panel.pending => {
                 let Some(addr) = panel.rows.get(panel.selected).cloned() else {
@@ -1374,6 +1404,19 @@ impl Client {
             self.next_watch = None;
         }
         self.publish_connections(tabs);
+        // Resolve names against the requesting pane, even if focus has moved.
+        let mut tab_rows: HashMap<_, _> = tabs
+            .active_panes()
+            .items
+            .iter()
+            .filter_map(|pane| {
+                let state = &pane.app.plug;
+                let panel = state.panel()?;
+                let picker = panel.picker.as_ref()?;
+                (panel.pending && picker.kind == PickerKind::Tab && picker.in_flight.is_none())
+                    .then(|| (state.id, tabs.picker_tabs(&state.visible)))
+            })
+            .collect();
         let closing = tabs.closing;
         let panes = tabs.panes();
         for (index, pane) in panes.items.iter_mut().enumerate() {
@@ -1466,18 +1509,20 @@ impl Client {
                     // Coalesce edits while a query is in flight. Only the
                     // latest reply clears pending, so stale replies and a
                     // full worker queue both retry without a catalog change.
-                    if panel.pending
-                        && picker.in_flight.is_none()
-                        && self
-                            .send(Job::Pick(
-                                route,
-                                panel.id,
-                                previews::rows(&state.previews, panel.id, &state.visible).to_vec(),
-                                picker.query.text.clone(),
-                            ))
-                            .is_ok()
-                    {
-                        picker.in_flight = Some(route);
+                    if panel.pending && picker.in_flight.is_none() {
+                        let query = picker.query.text.clone();
+                        let job = if picker.kind == PickerKind::Tab {
+                            let Some(rows) = tab_rows.remove(&state.id) else {
+                                continue;
+                            };
+                            Job::PickTabs(route, panel.id, rows, query)
+                        } else {
+                            let rows = previews::rows(&state.previews, panel.id, &state.visible);
+                            Job::Pick(route, panel.id, rows.to_vec(), query)
+                        };
+                        if self.send(job).is_ok() {
+                            picker.in_flight = Some(route);
+                        }
                     }
                 } else if changed {
                     state.changed = self
@@ -1892,12 +1937,39 @@ impl Client {
             }
             return Ok(true);
         }
-        if app.plug.panel().is_some_and(|p| p.picker.is_some()) {
+        if let Some(panel) = app.plug.panel().filter(|p| p.picker.is_some()) {
+            if panel.ignore_activation(key) {
+                return Ok(true);
+            }
             if query::cancel(key) {
                 self.leave_panel(app);
                 app.notice.clear();
             } else if let Some(key) = query::selection(key) {
-                app.panel_key(key, api, config).await?;
+                if key == Key::Enter
+                    && !panel.pending
+                    && !panel.awaiting_selection
+                    && panel.kind() != PickerKind::Thread
+                {
+                    let Some(id) = panel.rows.get(panel.selected).cloned() else {
+                        return Ok(true);
+                    };
+                    if panel.kind() == PickerKind::Tab {
+                        self.leave_panel(app);
+                        let name = tabs.picker_tab_name(&id).context("Tab no longer open")?;
+                        tabs.action(TabAction::Select(name), self, api, config)
+                            .await?;
+                    } else {
+                        // Hand the accepted query to the worker before closing it. The
+                        // callback may open a replacement view on this exact route.
+                        let owner = panel.owner.clone();
+                        self.send(Job::PickSelect(app.plug.route(), panel.id, id))?;
+                        app.plug.panel = None;
+                        app.plug.invoking = Some(owner);
+                        app.notice.clear();
+                    }
+                } else {
+                    app.panel_key(key, api, config).await?;
+                }
             } else {
                 app.notice.clear();
                 app.plug.edit_query(|picker| picker.query.edit(key));
@@ -2126,6 +2198,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_and_custom_pickers_require_a_plain_enter_press() {
+        for kind in [PickerKind::Tab, PickerKind::Custom] {
+            let picker = Picker {
+                kind,
+                ..Default::default()
+            };
+            let panel = Panel::new(1, String::new(), String::new(), Some(picker));
+            assert!(!panel.ignore_activation(KeyEvent::new(Key::Enter, KeyModifiers::NONE)));
+            assert!(panel.ignore_activation(KeyEvent::new(Key::Enter, KeyModifiers::ALT)));
+            assert!(panel.ignore_activation(KeyEvent::new_with_kind(
+                Key::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )));
+        }
+    }
+
+    #[test]
     fn picker_defers_selection_until_the_latest_query_and_snapshot_arrive() {
         let config: Config = serde_json::from_str(
             r#"{"thread":"devbox/default","listen":"127.0.0.1:1234","control_token":"fixture"}"#,
@@ -2152,6 +2242,7 @@ mod tests {
             "> ".into(),
             "".into(),
             "fixture.lua".into(),
+            PickerKind::Thread,
         ));
         app.plug.paste("current").unwrap();
         let edited = app.plug.route();

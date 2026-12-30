@@ -2,12 +2,16 @@
 //! input, catalog updates and drawing callbacks. Pane IDs are unique across
 //! every tab, independently of tab order and user-visible names.
 use super::{Api, Config, Frame, Panes, Rect, Result, Screen, Theme, layout, plug, refresh};
-use crate::plugins::config::TabAction;
+use crate::plugins::{
+    config::TabAction,
+    runtime::{PickerTab, Summary},
+};
 use anyhow::{Context, ensure};
 
 const MAX_TABS: usize = 16;
 
 struct Page {
+    id: String,
     name: String,
     panes: Panes,
     resume: Option<usize>,
@@ -15,21 +19,31 @@ struct Page {
 
 pub(super) struct Tabs {
     pages: Vec<Page>,
+    next_id: u64,
     current: usize,
     pub closing: bool,
 }
 
 impl Tabs {
     pub fn new(panes: Panes, name: String) -> Self {
-        Self {
-            pages: vec![Page {
-                name,
-                panes,
-                resume: None,
-            }],
+        let mut tabs = Self {
+            pages: Vec::new(),
+            next_id: 1,
             current: 0,
             closing: false,
-        }
+        };
+        tabs.push(name, panes, None);
+        tabs
+    }
+
+    fn push(&mut self, name: String, panes: Panes, resume: Option<usize>) {
+        self.pages.push(Page {
+            id: format!("tab-{}", self.next_id),
+            name,
+            panes,
+            resume,
+        });
+        self.next_id += 1;
     }
 
     pub fn panes(&mut self) -> &mut Panes {
@@ -46,6 +60,47 @@ impl Tabs {
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.pages.iter().map(|page| page.name.as_str())
+    }
+
+    pub(super) fn active_panes(&self) -> &Panes {
+        &self.pages[self.current].panes
+    }
+
+    pub(super) fn picker_tabs(&self, visible: &[Summary]) -> Vec<PickerTab> {
+        self.pages
+            .iter()
+            .enumerate()
+            .map(|(index, page)| {
+                let focus = &page.panes.items[page.panes.focus].app;
+                // Other tabs may be suspended in a different workspace. Only
+                // use their session key to look up the invoking pane's labels.
+                let (workspace_name, session_name) = focus
+                    .current_session()
+                    .and_then(|(key, _)| {
+                        let (host, id) = key.split_once('/')?;
+                        visible
+                            .iter()
+                            .find(|row| row.session_host == host && row.session_id == id)
+                    })
+                    .map(|row| (row.workspace_name.clone(), row.session_name.clone()))
+                    .unwrap_or_default();
+                PickerTab {
+                    id: page.id.clone(),
+                    name: page.name.clone(),
+                    workspace_name,
+                    session_name,
+                    active: index == self.current,
+                    windows: page.panes.items.len(),
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn picker_tab_name(&self, id: &str) -> Option<String> {
+        self.pages
+            .iter()
+            .find(|page| page.id == id)
+            .map(|page| page.name.clone())
     }
 
     pub fn draft_windows(&self) -> Vec<Option<String>> {
@@ -172,11 +227,7 @@ impl Tabs {
     pub fn open_dashboard(&mut self, panes: Panes) {
         let name = self.automatic_name();
         self.suspend();
-        self.pages.push(Page {
-            name,
-            panes,
-            resume: Some(self.current),
-        });
+        self.push(name, panes, Some(self.current));
         self.current = self.pages.len() - 1;
     }
 
@@ -205,11 +256,7 @@ impl Tabs {
                 app.refresh(api, config).await?;
                 let mut panes = Panes::new(app);
                 plugins.arrange(&mut panes, config);
-                self.pages.push(Page {
-                    name,
-                    panes,
-                    resume: None,
-                });
+                self.push(name, panes, None);
                 count
             }
             TabAction::Rename(name) => {

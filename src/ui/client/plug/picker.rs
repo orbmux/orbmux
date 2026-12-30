@@ -85,9 +85,13 @@ fn choice(row: &PickerRow, selected: bool, width: usize, theme: Theme) -> String
     line
 }
 
-fn preview(row: &PickerRow, width: usize, height: usize) -> Vec<String> {
+fn preview(row: &PickerRow, kind: PickerKind, width: usize, height: usize) -> Vec<String> {
     let lines = if row.preview.is_empty() {
-        std::slice::from_ref(&row.address)
+        std::slice::from_ref(if kind == PickerKind::Thread {
+            &row.address
+        } else {
+            &row.label
+        })
     } else {
         &row.preview
     };
@@ -175,7 +179,7 @@ pub(super) fn frame(
     };
     let details = selected
         .and_then(|index| picker.rows.get(index))
-        .map(|row| preview(row, right, preview_room))
+        .map(|row| preview(row, picker.kind, right, preview_room))
         .unwrap_or_default();
     let stacked = !split && !details.is_empty();
     let results = if stacked {
@@ -194,7 +198,11 @@ pub(super) fn frame(
         let message = if panel.pending {
             "Searching…"
         } else {
-            "No matching threads"
+            match picker.kind {
+                PickerKind::Thread => "No matching threads",
+                PickerKind::Tab => "No matching tabs",
+                PickerKind::Custom => "No matching results",
+            }
         };
         lines.push(layout::muted(&layout::padded(message, left)));
     }
@@ -264,9 +272,12 @@ mod tests {
     #[test]
     fn preview_uses_address_only_when_no_lines_were_provided() {
         let mut row = row();
-        assert_eq!(preview(&row, 16, 3), ["host/thread"]);
+        assert_eq!(preview(&row, PickerKind::Thread, 16, 3), ["host/thread"]);
+        for kind in [PickerKind::Tab, PickerKind::Custom] {
+            assert_eq!(preview(&row, kind, 16, 3), [row.label.as_str()]);
+        }
         row.preview = vec!["東京都".into(), "next".into()];
-        assert_eq!(preview(&row, 4, 2), ["東京", "都"]);
+        assert_eq!(preview(&row, PickerKind::Thread, 4, 2), ["東京", "都"]);
     }
 
     #[test]

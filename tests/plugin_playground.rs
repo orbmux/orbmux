@@ -227,6 +227,28 @@ fn inspect_and_messages_stay_inside_the_playground() {
 }
 
 #[test]
+fn shrinking_the_playground_keeps_the_selected_card_and_footer() {
+    let play = Playground::new(KANBAN);
+    let tm = &play.tm;
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fixtures/kanban.json");
+    let pane = play.start(&["--command", "Kanban", "--fixture", fixture]);
+    tm.shows(&pane, "> OAuth callback");
+    tm.keys(&pane, &["l"]);
+    tm.shows(&pane, "> Check release notes");
+    tm.shows(&pane, "NORMAL");
+    tm.run(&["resize-window", "-t", &pane, "-x", "120", "-y", "16"]);
+    tm.shows_row(&pane, "Waiting 1 Working 3 Review 2 Other 2");
+    tm.shows(&pane, "NORMAL");
+    tm.shows(&pane, "> Check release notes");
+    tm.run(&["resize-window", "-t", &pane, "-x", "50", "-y", "12"]);
+    tm.shows(&pane, "NORMAL");
+    tm.shows(&pane, "> Check release notes");
+    tm.keys(&pane, &["h"]);
+    tm.shows(&pane, "> OAuth callback");
+    play.exit(&pane, "q");
+}
+
+#[test]
 fn watched_kanban_keeps_the_selected_thread_through_resize_bad_saves_and_repair() {
     let play = Playground::new(KANBAN);
     let tm = &play.tm;

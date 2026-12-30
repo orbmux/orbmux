@@ -1,8 +1,9 @@
 //! A single local plugin and a synthetic pane. No client, config discovery,
 //! installation, approvals or connection to an orb.
 use super::{
-    CallbackErrors, Callbacks, Navigation, Node, PickerRow, Plugin, Request, Source, Status,
-    StatusCounts, Summary, TeamMember, View, canvas, dashboard, regions, source::SourceRoot, store,
+    CallbackErrors, Callbacks, Candidates, Navigation, Node, PickerKind, PickerRow, PickerTab,
+    Plugin, Request, Source, Status, StatusCounts, Summary, TeamMember, View, canvas, dashboard,
+    regions, source::SourceRoot, store,
 };
 use crate::{config::valid_id, server::excerpts::tail, ui::layout};
 use anyhow::{Context, Result, ensure};
@@ -31,8 +32,10 @@ struct Object<T> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fixture {
-    #[serde(default, deserialize_with = "threads")]
+    #[serde(default, deserialize_with = "objects")]
     threads: Vec<Summary>,
+    #[serde(default, deserialize_with = "objects")]
+    tabs: Vec<PickerTab>,
     dashboard: Option<dashboard::Snapshot>,
     dashboard_key: Option<char>,
     #[serde(default)]
@@ -44,8 +47,10 @@ struct Fixture {
     height: Option<u16>,
 }
 
-fn threads<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Summary>, D::Error> {
-    Ok(Vec::<Object<Summary>>::deserialize(input)?
+fn objects<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    input: D,
+) -> Result<Vec<T>, D::Error> {
+    Ok(Vec::<Object<T>>::deserialize(input)?
         .into_iter()
         .map(|row| row.fields)
         .collect())
@@ -68,6 +73,18 @@ impl Fixture {
             Self::check_dashboard(data)?;
         }
         Self::check_threads(&mut fixture.threads, fixture.previews, &mut HashSet::new())?;
+        let mut ids = HashSet::new();
+        ensure!(fixture.tabs.len() <= 16, "too many tabs");
+        ensure!(
+            fixture.tabs.iter().filter(|tab| tab.active).count() <= 1,
+            "multiple active tabs"
+        );
+        for tab in &fixture.tabs {
+            ensure!(
+                valid_id(&tab.id) && ids.insert(&tab.id) && tab.windows > 0,
+                "invalid tab"
+            );
+        }
         Ok(fixture)
     }
 
@@ -159,6 +176,7 @@ impl Fixture {
 
 pub(super) struct Playground {
     pub dashboard: dashboard::Snapshot,
+    pub tabs: Vec<PickerTab>,
     pub query: Option<String>,
     pub previews: bool,
     pub events: Vec<super::connections::FixtureEvent>,
@@ -171,6 +189,12 @@ pub(super) fn playground(path: Option<&Path>) -> Result<Playground> {
             .map_err(|_| anyhow::anyhow!("could not read or validate the playground fixture"))
             .with_context(|| format!("fixture {}", path.display()))?,
         None => Fixture::parse(br#"{
+          "tabs": [
+            {"id":"tab-1","name":"main","windows":1,"active":true,
+             "workspace_name":"Studio","session_name":"Build"},
+            {"id":"tab-2","name":"review","windows":2,
+             "workspace_name":"Studio","session_name":"Docs"}
+          ],
           "threads": [
             {"execution_host":"laptop","thread_id":"main","thread_name":"Build",
              "session_name":"Build","status":"working","provider":"codex","workspace_name":"Studio"},
@@ -187,6 +211,7 @@ pub(super) fn playground(path: Option<&Path>) -> Result<Playground> {
             .dashboard
             .unwrap_or_else(|| synthetic_dashboard(input.threads)),
         query: input.query,
+        tabs: input.tabs,
         previews: input.previews,
         events: input.events,
     })
@@ -467,9 +492,16 @@ pub fn run(
             prompt,
             items,
             query: initial,
+            kind,
+            ..
         })) => {
             let query = query.or(input.query).unwrap_or(initial);
-            let rows = callbacks.pick(&items, threads, &query)?;
+            let candidates = match kind {
+                PickerKind::Thread => Candidates::Threads(threads),
+                PickerKind::Custom => Candidates::Custom(threads),
+                PickerKind::Tab => Candidates::Tabs(&input.tabs),
+            };
+            let rows = callbacks.pick(&items, candidates, &query)?;
             Report::Picker {
                 title,
                 prompt,

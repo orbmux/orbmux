@@ -29,7 +29,10 @@ impl ClientWindow {
         }
         let state = &self.plug;
         let address = if let Some(panel) = state.panel() {
-            if panel.pending || panel.awaiting_selection {
+            if panel.kind() != super::PickerKind::Thread
+                || panel.pending
+                || panel.awaiting_selection
+            {
                 return None;
             }
             panel.rows.get(panel.selected)?.clone()

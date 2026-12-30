@@ -318,7 +318,7 @@ Add .luarc.json at your plugin project root. Use the absolute path to the direct
 
 Open a Lua file in Neovim with LuaLS attached.
 Type orb.ui. in insert mode.
-Press Ctrl-X Ctrl-O for dashboard, reader, composer, statusline and thread_picker.
+Press Ctrl-X Ctrl-O for dashboard, reader, composer, statusline, thread_picker, tab_picker and picker.
 
 Using nvim --clean? Start it in the project root with lua-language-server on PATH, then run this in Neovim.
 
@@ -349,7 +349,9 @@ Pass one plugin directory or .lua file. Choose --dashboard NAME, --reader NAME, 
 
 Use --query to test a picker or a live view with filter = true. Set "previews": true in the fixture to pass synthetic last_user_message and last_agent_message strings on online rows.
 
-Success prints JSON and leaves proposed actions unapplied. Use synthetic data.
+For orb.ui.tab_picker supply "tabs": [{"id":"tab-2","name":"review","windows":2}]. For a static orb.ui.picker, use {}. Each result's address holds the tab ID or custom ID.
+
+Success prints JSON and leaves proposed actions unapplied. Try on_select in the playground. Use synthetic data.
 
 --reader checks the layout with an empty 80 × 24 view of fixture/thread. It skips event replay and grants, even with previews enabled. Success prints only {"kind":"reader"}. Reader errors hide callback output.
 
@@ -886,7 +888,7 @@ See also  threads, fixtures, reload",
     },
     Topic {
         name: "orb.ui.thread_picker",
-        aliases: &["picker", "thread_picker", "OrbThreadPicker", "OrbPickerRow", "items"],
+        aliases: &["thread_picker", "OrbThreadPicker", "OrbPickerRow", "items"],
         summary: "Search and preview",
         body: "orb.ui.thread_picker({
   title = \"Find threads\",
@@ -899,8 +901,56 @@ From a command or mapping, supply a title and an items(threads, query) function.
 
 Return an array of OrbPickerRow tables. Each needs a label and a unique one-based index into the original threads array. Keep indices when sorting. Optional highlights are one-based Unicode code point positions. preview holds up to 32 lines.
 
-See also  literal-search, threads, fixtures",
+See also  orb.ui.tab_picker, orb.ui.picker, literal-search, threads, fixtures",
         example: FINDER,
+    },
+    Topic {
+        name: "orb.ui.tab_picker",
+        aliases: &["tab_picker", "OrbTabPicker", "OrbPickerTab"],
+        summary: "Search open tabs",
+        body: r#"orb.ui.tab_picker({
+  title = "Tabs",
+  items = function(tabs, query)
+    local rows = {}
+    for i, t in ipairs(tabs) do
+      if t.name:sub(1, #query) == query then
+        rows[#rows + 1] = { index = i, label = t.name }
+      end
+    end
+    return rows
+  end,
+})
+
+Call from a command or mapping. Each client tab has an id, name, active flag and windows count. workspace_name and session_name are empty when the focused session has no match in the invoking pane's visible threads.
+
+Keep each original index when sorting. Enter switches to the selected tab by ID and restores its layout. Esc cancels.
+
+See also  orb.ui.thread_picker, orb.ui.picker, fixtures"#,
+        example: example!("docs/lua/orb.lua"),
+    },
+    Topic {
+        name: "orb.ui.picker",
+        aliases: &["picker", "OrbPicker", "OrbPickerChoice", "OrbPickerEntry", "OrbPickerOptions", "on_select"],
+        summary: "Choose a plugin action",
+        body: r#"orb.ui.picker({
+  title = "Thread status",
+  items = function(threads, query)
+    return { { id = "working", label = "Working" } }
+  end,
+  on_select = function(id)
+    orb.ui.threads({
+      title = id,
+      filter = function(t) return t.status == id end,
+    })
+  end,
+})
+
+Return up to 4096 rows even with no visible threads. Each needs a label and a unique stable id, a nonblank string of up to 256 bytes without controls. Optional prompt, query, highlights and preview work as in orb.ui.thread_picker.
+
+Enter closes the picker and calls on_select(id) once for the current choice. The callback can open another picker or view. Esc and Ctrl-C cancel without calling it.
+
+See also  orb.ui.thread_picker, orb.ui.tab_picker, fixtures"#,
+        example: example!("docs/lua/orb.lua"),
     },
     Topic {
         name: "orb.ui.threads",
@@ -924,7 +974,7 @@ See also  threads, orb.ui.thread_picker",
         summary: "Fields and statuses",
         body: "Identify a thread with execution_host and thread_id together. Other fields are thread_name, session_host, session_id, session_name, online, status and the optional provider and pending_request (question or approval).
 
-Pickers and live views receive workspace_name and can receive optional excerpts. See :help previews. Drafts stay private.
+Thread pickers, custom pickers and live views receive workspace_name and can receive optional excerpts. See :help previews. Drafts stay private.
 
 For generated or unverified titles, thread_name is Thread followed by up to eight ID characters. Labels can repeat. Use park --name or rename the thread to a new title to share that name with plugins.
 
@@ -1267,7 +1317,7 @@ Workspaces group sessions. Switching tabs leaves workspace membership and tmux w
 
 Press e for optional init.lua mappings. Add plug.tabs once, on its own or alongside plug.layout or plug.dashboard.
 
-See also  windows, dashboard, attach, scratch"#,
+See also  orb.ui.tab_picker, windows, dashboard, attach, scratch"#,
         example: example!("examples/tabs/init.lua"),
     },
     Topic {
@@ -1359,7 +1409,7 @@ See also  kanban, orb.keymap.set, placement, fixtures, OrbPickerThread",
         summary: "Allow conversation excerpts for one loaded plugin",
         body: "Run the plugin once, then use :Plug previews NAME. For a personal script use its filename, including .lua. Review the scope and press y to allow or Esc to decline.
 
-Only this instance's pickers and live views receive excerpts. Each sees online threads visible in the invoking pane across all workspaces in this client. The plugin can remember text while loaded. Grant access only to trusted code.
+Only this instance's thread pickers, custom pickers and live views receive excerpts. Each sees online threads visible in the invoking pane across all workspaces in this client. The plugin can remember text while loaded. Grant access only to trusted code.
 
 last_user_message is the tail of a user prompt that started a turn. last_agent_message is the tail of an ordinary agent message from a completed turn. Each is optional and limited to 256 Unicode code points. Drafts, questions, answers, approvals, tools and submitted results stay private. Keep metadata search working when these fields are nil.
 
@@ -1418,7 +1468,7 @@ See also  scratch, placement, canvas"#,
 
 DashboardEnter has no thread. ThreadEnter and ThreadStatusChanged supply an OrbThread summary. Status changes span visible panes and use the first snapshot as a baseline.
 
-Events can update plugin state. Only commands and key callbacks can request navigation. The example remembers the last thread address and shows it with :Recent.
+Events can update plugin state. Commands, key callbacks and picker.on_select can request navigation. The example remembers the last thread address and shows it with :Recent.
 
 See also  connections, attach, orb.emit",
         example: RECENT,

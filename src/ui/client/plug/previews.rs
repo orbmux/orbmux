@@ -186,7 +186,9 @@ pub(super) fn rows<'a>(
 impl Pane {
     fn preview_panel(&self) -> Option<u64> {
         let (id, name) = if let Some(panel) = &self.panel {
-            panel.picker.as_ref()?;
+            if panel.picker.as_ref()?.kind == PickerKind::Tab {
+                return None;
+            }
             (panel.id, &panel.owner)
         } else {
             let window = self.buffer.as_ref()?;

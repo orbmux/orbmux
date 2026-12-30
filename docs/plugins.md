@@ -390,6 +390,7 @@ Use a regular JSON file up to 1 MiB. All fields are optional. An empty object `{
 | Field | Meaning | Default |
 | --- | --- | --- |
 | `threads` | Ordered array of visible [thread summaries](#client-api-v1) in this pane | `[]` |
+| `tabs` | Up to 16 [client tabs](#switch-client-tabs) in display order | `[]` |
 | `dashboard` | [Synthetic dashboard](#manage-sessions-from-a-lua-dashboard) with optional `workspace`, `selected_session`, `workspaces`, `hosts`, `sessions`, `threads`, `archived_sessions` and `archived_threads` | Omitted |
 | `dashboard_key` | One local key to try after drawing the initial view with `--dashboard` | Omitted |
 | `events` | Up to 32 events to replay in order before running the requested callback | `[]` |
@@ -399,6 +400,8 @@ Use a regular JSON file up to 1 MiB. All fields are optional. An empty object `{
 | `height` | Pane height in rows from 1 to 65535, including the mode line | `24` |
 
 Each thread needs a unique pair of `execution_host` and `thread_id`. The session address defaults to that same pair. Names default to their IDs, `workspace_name` to an empty string, `status` to `parked` and `online` to `true`. Omit `provider` and `pending_request` when unknown. Use synthetic data because plugins can include it in results or errors.
+
+Each tab needs a unique string `id` (1–100 ASCII letters, digits, dots, underscores or hyphens), a `name` and a positive integer `windows` count. The optional `workspace_name` and `session_name` default to empty strings and `active` defaults to `false`. At most one tab may be active. A minimal fixture for [`:FindTab`](#search-open-tabs) is `{"tabs":[{"id":"tab-2","name":"review","windows":2}]}`.
 
 To exercise [event handlers](#connect-plugin-views), save this fixture as `events.json`. The `index` is one-based and points into `threads`. Omitted `tab` and `window` names default to `main`. Only the chosen plugin runs. Its handlers can use `orb.emit` to exercise custom events locally.
 
@@ -431,6 +434,8 @@ Success prints one JSON object. Its `kind` tells you what the callback requested
 | `team_preview`, `next_thread`, `compose` | Proposed roles, requested status or a request to open the composer |
 | `dashboard_action` | Requested operation in `action` and its bound synthetic rows in `target` when applicable |
 | `handled` | The callback returned without requesting an action |
+
+For a picker, each row’s `address` holds the thread address, the tab ID or the plugin’s custom ID. The runner evaluates `items` and stops before selection. To exercise a custom `on_select` callback, press Enter in the [playground](#open-a-plugin-in-the-terminal-playground) or client.
 
 The runner stops before navigation, thread creation or any provider call. It reads no live session data. On failure it exits with a nonzero status and prints the error to stderr. Callback failures use the same [file and line diagnostics](#debug-a-callback) as the client.
 
@@ -1077,9 +1082,11 @@ Register dashboards, commands, prefix bindings and event callbacks while the plu
 | [`orb.dashboard.request(action, row, host)`](#dashboard-operations) | Ask Orbmux to open a form or navigate from a foreground callback. The operation determines the required rows. |
 | [`orb.ui.statusline(formatter)`](#show-counts-while-reading) | Register a formatter that receives this pane’s status counts and width in terminal cells. Return a single line of plain text. |
 | `orb.ui.threads({ title = "…", filter = function(thread) … end })` | From a command or mapping, open a live panel. Return true from the filter to include a thread. Background callbacks cannot take focus. |
-| `orb.ui.thread_picker({ title = "…", items = function(threads, query) … end })` | Open an editable prompt from a command or mapping. Return matching rows in display order. |
+| [`orb.ui.thread_picker({ title = "…", items = … })`](#interactive-thread-pickers) | Search visible threads and open the selected reader. |
+| [`orb.ui.tab_picker({ title = "…", items = … })`](#search-open-tabs) | Search this client’s open tabs and switch to the selected layout. |
+| [`orb.ui.picker({ title = "…", items = …, on_select = … })`](#pick-a-custom-action) | Return your own choices and handle the selected ID. |
 
-A summary includes `execution_host`, `thread_id`, `session_host`, `session_id`, `thread_name`, `session_name`, `provider`, `status`, the pending request kind in `pending_request`, and `online`. Identify a thread by both execution host and thread ID. Drafts, question text and credentials stay private. Pickers and live views can also receive [optional conversation excerpts](#allow-conversation-excerpts).
+A summary includes `execution_host`, `thread_id`, `session_host`, `session_id`, `thread_name`, `session_name`, `provider`, `status`, the pending request kind in `pending_request`, and `online`. Identify a thread by both execution host and thread ID. Drafts, question text and credentials stay private. Thread pickers, custom pickers and live views can also receive [optional conversation excerpts](#allow-conversation-excerpts).
 
 **An on-screen title can differ from the title Lua receives.** The composer can use the first line of an unsent prompt as a title. The bundled dashboard asks Orbmux to [draw that title](#read-a-dashboard-snapshot) without sharing the text with Lua. In Lua, `thread_name` for that thread looks like `Thread 227d24b0` using up to eight characters of its ID. Sending the prompt keeps that label. Older records and hosts without title information use the same fallback. Two labels can match.
 
@@ -1523,7 +1530,7 @@ Try comparing two threads in the [layout demo](#arrange-windows) with `python3 e
 | `:Tab resume` | Return to the tab suspended when [your attachment script](#choose-what-opens-on-attachment) opened a dashboard. |
 | `:Tab close` | Press `y` to close the current tab. Focus moves to the next tab, or the previous one at the end. |
 
-The last tab stays open. Orbmux also refuses to close a tab containing an unsent local draft. Closing a tab leaves its agents running. Tabs survive a trip to tmux and back, and disappear when the client exits. Another terminal has its own tabs.
+The last tab stays open. Orbmux also refuses to close a tab containing an unsent local draft. Closing a tab leaves its agents running. Tabs survive a trip to tmux and back, and disappear when the client exits. Another terminal has its own tabs. Plugins can [search open tabs](#search-open-tabs) with `orb.ui.tab_picker`.
 
 **Plugin state.** Each window keeps its cursor, selection, filter and local keys. Put per-view Lua state inside the dashboard factory. The client shares plugin registrations across tabs. Two views of the same named buffer share text and undo history. Only the active tab draws and contributes visible threads to `ThreadStatusChanged`. When you return to a tab, Orbmux refreshes its views and establishes a baseline for newly visible threads.
 
@@ -1924,7 +1931,7 @@ Try `--query Studio` with the fixture above. The selected ID should be `devbox/r
 
 **Excerpts are off by default.** Run the plugin once to load it, then use `:Plug previews live.lua` for the personal script above. For an installed plugin, use its name from `:Plug`. Review the source and scope, then press `y` to allow or Esc to decline.
 
-The grant covers that loaded plugin’s pickers and live views in **this client**, across all workspaces. Each callback sees only threads visible in its invoking pane. The plugin can remember text and display it elsewhere while loaded. Grant access only to code you trust. Installation and approval of a checkout grant no excerpt access.
+The grant covers that loaded plugin’s thread pickers, custom pickers and live views in **this client**, across all workspaces. Each callback sees only threads visible in its invoking pane. The plugin can remember text and display it elsewhere while loaded. Grant access only to code you trust. Installation and approval of a checkout grant no excerpt access.
 
 | Optional field | Source |
 | --- | --- |
@@ -2038,7 +2045,7 @@ The required `status` string must match an `OrbStatus` exactly. Choose `parked`,
 
 From a list, Orbmux opens the first match in dashboard order. From a reader, it starts after the current thread, wraps once and skips that thread. It checks the pane’s workspace, skips archived and offline threads, and leaves the view in place if nothing matches. Opening a thread never sends a reply, approves a request or accepts a result.
 
-Only command and prefix key callbacks can request navigation. The client applies the last request to open a thread, composer, team preview, panel, picker or buffer after the callback succeeds. It drops the request if the pane closes, changes workspace or reloads plugins. When supporting older v1 clients, check `if orb.thread and orb.thread.next then` before registering the command and mapping.
+Command callbacks, prefix key callbacks and a custom picker’s [`on_select`](#pick-a-custom-action) can request navigation. The client applies the last request to open a thread, composer, team preview, panel, picker or buffer after the callback succeeds. It drops the request if the pane closes, changes workspace or reloads plugins. When supporting older v1 clients, check `if orb.thread and orb.thread.next then` before registering the command and mapping.
 
 ### Open the thread composer
 
@@ -2212,7 +2219,7 @@ end)
 ```
 
 - `title` and `items` are required. The optional `prompt` defaults to `"> "`. Set `query` to prefill the editable text.
-- Orbmux calls `items(threads, query)` on open and when the query, visible summaries or permitted excerpts change. Rapid edits may be combined. Pickers and live views receive `workspace_name`, the owning session’s workspace or `""` if unassigned.
+- Orbmux calls `items(threads, query)` on open and when the query, visible summaries or permitted excerpts change. Rapid edits may be combined. Thread pickers, custom pickers and live views receive `workspace_name`, the owning session’s workspace or `""` if unassigned.
 - Return a dense array of rows. Each row needs a string `label` and a unique one-based `index` into that call’s original thread array. Keep indices intact when sorting. The client resolves the selection by host and thread ID and checks visibility again before opening it.
 - Optional `highlights` are one-based Unicode code point positions in the label. For `"東京X"`, `{ 2, 3 }` marks `京X`. Optional `preview` is an array of up to 32 strings. An empty preview shows the thread address.
 - Input and displayed strings are limited to 512 characters with control characters removed. Each returned string must be valid UTF-8 of at most 64 KiB. A row can have up to 4,096 highlight positions. The expanded result is limited to 2 MiB.
@@ -2222,6 +2229,66 @@ Type or paste to edit, use Left, Right, Home, End, Backspace or Delete, and clea
 Live refreshes follow the selected thread by host and thread ID. If it disappears, the highlight and preview clear. Select a row or edit the query before pressing Enter again.
 
 For literal substring search, see [`:Find`](../examples/finder.orbmux/plugin/finder.lua). The restricted Lua library omits `string.find` even with the plain flag. The example uses `string.sub` and folds ASCII case. Press Backspace from a match, then Esc from the picker to return to the original draft.
+
+### Search open tabs
+
+Save this command in `plugin/tabs.lua`, run `:Plug reload` and try `:FindTab`. Type the start of a tab name. Enter switches to that tab with its existing windows and focus. Esc leaves the layout alone.
+
+```lua
+orb.command("FindTab", function()
+  orb.ui.tab_picker({
+    title = "Tabs",
+    items = function(tabs, query)
+      local rows = {}
+      for i, tab in ipairs(tabs) do
+        if tab.name:sub(1, #query) == query then
+          rows[#rows + 1] = {
+            index = i,
+            label = tab.name,
+            preview = { tab.workspace_name, tab.session_name, "Windows " .. tab.windows },
+          }
+        end
+      end
+      return rows
+    end,
+  })
+end)
+```
+
+Each entry describes one open Orbmux tab in this client. It has an opaque `id`, a `name`, an `active` flag and a `windows` count. Orbmux looks up the focused window’s session in the invoking pane’s visible summaries. Without a match, `workspace_name` and `session_name` are empty strings. Tab entries contain no conversation text or drafts.
+
+Keep the one-based `index` from the original `tabs` array when sorting or filtering. Orbmux resolves it to the original tab ID, so a change to the label or the Lua copy cannot redirect a selection. The [thread picker](#interactive-thread-pickers) prompt, query, keys, highlights, preview format and size limits apply here and to custom pickers. An empty preview shows the label. Use a plain Enter press to activate a result. Check for each function on older v1 clients.
+
+### Pick a custom action
+
+Use `orb.ui.picker` when the results belong to your plugin. This command lets you choose a status, then opens a live list of matching threads.
+
+```lua
+orb.command("ByState", function()
+  orb.ui.picker({
+    title = "Thread status",
+    items = function(_, query)
+      local rows = {}
+      for _, status in ipairs({ "working", "waiting_for_you", "parked" }) do
+        if status:sub(1, #query) == query then
+          rows[#rows + 1] = { id = status, label = status }
+        end
+      end
+      return rows
+    end,
+    on_select = function(id)
+      orb.ui.threads({
+        title = id,
+        filter = function(thread) return thread.status == id end,
+      })
+    end,
+  })
+end)
+```
+
+- `items(threads, query)` gets the same visible summaries as a thread picker. You can ignore them, as above. Return a dense array of up to 4,096 rows even when there are no threads.
+- Give every row a `label` and a unique, stable `id`. Use a nonblank UTF-8 string of at most 256 bytes without control characters. Keep the same ID for the same choice across queries and refreshes.
+- Enter closes the picker and calls the required `on_select(id)` once for a current result in the invoking pane. It can open another picker or view. The callback receives no dashboard snapshot. Esc and Ctrl-C cancel without calling it.
 
 ## Manage versions and recover
 
