@@ -1,7 +1,9 @@
-//! Static decoration of the unused rows above a fresh prompt.
-use super::layout;
+//! Parallax and Orbit occupy only unused rows above a fresh prompt.
+mod orbit;
 use clap::builder::styling::{Ansi256Color, Color, Effects, RgbColor, Style};
 use crossterm::terminal::WindowSize;
+use std::fmt::Write;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthChar;
 
 #[derive(Debug, PartialEq)]
@@ -48,13 +50,30 @@ fn fixed(index: u8) -> RgbColor {
 }
 
 fn nearest(RgbColor(r, g, b): RgbColor) -> u8 {
+    // The nearest fixed color is either the closest point in the RGB
+    // cube (independent channel midpoints) or the gray nearest the mean.
+    // Prefer the smaller index on ties, as in a full palette search.
+    let level = |v| match v {
+        0..=47 => 0,
+        48..=115 => 1,
+        116..=155 => 2,
+        156..=195 => 3,
+        196..=235 => 4,
+        _ => 5,
+    };
+    let cube = 16 + 36 * level(r) + 6 * level(g) + level(b);
+    let sum = u16::from(r) + u16::from(g) + u16::from(b);
+    let gray = 232 + ((sum.saturating_sub(3 * 8) + 14) / 30).min(23) as u8;
     let square = |a: u8, b| u32::from(a.abs_diff(b)).pow(2);
-    (16..=255)
-        .min_by_key(|&i| {
-            let RgbColor(x, y, z) = fixed(i);
-            square(r, x) + square(g, y) + square(b, z)
-        })
-        .unwrap()
+    let distance = |i| {
+        let RgbColor(x, y, z) = fixed(i);
+        square(r, x) + square(g, y) + square(b, z)
+    };
+    if distance(gray) < distance(cube) {
+        gray
+    } else {
+        cube
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -69,16 +88,16 @@ enum Palette {
 }
 
 impl Palette {
-    fn detect(window: Style) -> Self {
+    fn detect(window: Style) -> (Self, Self) {
         if std::env::var_os("NO_COLOR").is_some()
             || std::env::var("TERM").as_deref() == Ok("dumb")
             || ('⠁'..='⣿').any(|c| c.width() != Some(1))
         {
-            return Self::Off;
+            return (Self::Off, Self::Off);
         }
         let colors = crossterm::style::available_color_count();
         if colors < 256 {
-            return Self::Dim;
+            return (Self::Dim, Self::Dim);
         }
         let defaults = std::env::var("COLORFGBG").unwrap_or_default();
         let rgb = |color: Option<Color>, default: &str| match color {
@@ -88,82 +107,97 @@ impl Palette {
             _ => None,
         };
         let (first, rest) = defaults.split_once(';').unwrap_or_default();
-        let (Some(mut fg), Some(mut bg)) = (
-            rgb(window.get_fg_color(), first),
-            rgb(
-                window.get_bg_color(),
-                rest.rsplit(';').next().unwrap_or_default(),
-            ),
-        ) else {
-            return Self::Dim;
-        };
+        let fg = rgb(window.get_fg_color(), first);
+        let bg = rgb(
+            window.get_bg_color(),
+            rest.rsplit(';').next().unwrap_or_default(),
+        );
+        // Keep the original dim mark on unknown backgrounds. Standalone
+        // terminals can still show Orbit using the dark preview colors.
+        let known = fg.is_some() && bg.is_some();
+        let mut fg = fg.unwrap_or(RgbColor(224, 224, 224));
+        let mut bg = bg.unwrap_or(RgbColor(24, 24, 24));
         if window.get_effects().contains(Effects::INVERT) {
             std::mem::swap(&mut fg, &mut bg);
         }
-        Self::Blend {
+        let orbit = Self::Blend {
             fg,
             bg,
             indexed_bg: (colors == 256).then(|| nearest(bg)),
-        }
+        };
+        (if known { orbit } else { Self::Dim }, orbit)
     }
 
     fn style(self, shade: f32) -> Style {
-        let dim = Style::new().dimmed();
         let Self::Blend { fg, bg, indexed_bg } = self else {
-            return dim;
+            return Style::new().dimmed();
         };
         let mix = |f: u8, b: u8| ((18. * f as f32 * shade + 82. * b as f32) / 100.) as u8;
         let ink = RgbColor(mix(fg.0, bg.0), mix(fg.1, bg.1), mix(fg.2, bg.2));
-        if let Some(background) = indexed_bg {
-            let i = nearest(ink);
-            if i == background {
-                dim
-            } else {
-                Ansi256Color(i).on_default()
-            }
-        } else if ink == bg {
-            dim
+        let style = self.ink(ink);
+        let background = indexed_bg.map_or(Color::Rgb(bg), |i| Color::Ansi256(Ansi256Color(i)));
+        if style.get_fg_color() == Some(background) {
+            Style::new().dimmed()
         } else {
-            ink.on_default()
+            style
+        }
+    }
+
+    fn ink(self, ink: RgbColor) -> Style {
+        match self {
+            Self::Blend {
+                indexed_bg: Some(_),
+                ..
+            } => Ansi256Color(nearest(ink)).on_default(),
+            Self::Blend { .. } => ink.on_default(),
+            _ => Style::new().dimmed(),
         }
     }
 }
 
-// Bilinear interpolation of the baked field gives the signed distance and
-// its gradient at a dot center. Light the narrow bevel from the top left.
-fn shade(x: f32, y: f32) -> Option<f32> {
-    const FIELD: &[u8; 289 * 225] = include_bytes!(concat!(env!("OUT_DIR"), "/parallax.sdf"));
+type Field = [u8; 289 * 225];
+
+// Bilinear interpolation gives the signed distance and its gradient at a dot center.
+fn sample(field: &Field, x: f32, y: f32) -> (f32, f32, f32) {
     if !(0.0..288.0).contains(&x) || !(0.0..224.0).contains(&y) {
-        return None;
+        return (-126., 0., 0.);
     }
     let i = y as usize * 289 + x as usize;
-    let [a, b, c, d] = [i, i + 1, i + 289, i + 290].map(|idx| f32::from(FIELD[idx]));
+    let [a, b, c, d] = [i, i + 1, i + 289, i + 290].map(|idx| f32::from(field[idx]));
     let lerp = |a, b, t| a + (b - a) * t;
     let (u, v) = (x.fract(), y.fract());
     let top = lerp(a, b, u);
     let bottom = lerp(c, d, u);
-    let distance = lerp(top, bottom, v) - 128.;
+    (
+        lerp(top, bottom, v) - 128.,
+        lerp(b - a, d - c, v),
+        bottom - top,
+    )
+}
+
+fn shade(x: f32, y: f32) -> Option<f32> {
+    const FIELD: &Field = include_bytes!(concat!(env!("OUT_DIR"), "/parallax.sdf"));
+    let (distance, dx, dy) = sample(FIELD, x, y);
     if distance <= 0. {
         return None;
     }
-    let (dx, dy) = (lerp(b - a, d - c, v), bottom - top);
     // The field stores 126 intensity steps across four samples of bevel.
     let light = ((dx + dy) / (31.5 * std::f32::consts::SQRT_2)).clamp(-1., 1.);
     Some(1. - 0.08 * (1. - light) * (1. - distance / 126.))
 }
 
-fn raster(stage: &Stage, aspect: f32, palette: Palette) -> Vec<String> {
+fn raster(stage: &Stage, aspect: f32, palette: Palette, frame: Option<usize>) -> Vec<String> {
+    let scene = frame.map(|frame| orbit::Scene::new(frame, palette));
     // Field coordinates are in half SVG units. Scale uniformly in pixels,
     // using the centers of the 2 × 4 dots in each terminal cell.
     let scale = (288. / stage.cols as f32).max(224. / (stage.rows as f32 * aspect));
     let mut rows = Vec::with_capacity(stage.rows);
     for row in 0..stage.rows {
         let mut line = String::new();
-        let mut run = String::new();
         let mut style = Style::new();
         for col in 0..stage.cols {
             let mut mask = 0u32;
-            let mut ink = 0.;
+            let mut ink = [0.; 3];
             for (j, bits) in [[1, 8], [2, 16], [4, 32], [64, 128]]
                 .into_iter()
                 .enumerate()
@@ -171,30 +205,44 @@ fn raster(stage: &Stage, aspect: f32, palette: Palette) -> Vec<String> {
                 let y = (row * 4 + j) as f32 + 0.5 - (2 * stage.rows) as f32;
                 for (i, bit) in bits.into_iter().enumerate() {
                     let x = (col * 2 + i) as f32 + 0.5 - stage.cols as f32;
-                    if let Some(value) =
-                        shade(144. + x * scale / 2., 112. + y * scale * aspect / 4.)
-                    {
+                    let (x, y) = (x * scale / 4., y * scale * aspect / 8.);
+                    let dot = match &scene {
+                        None => shade(144. + 2. * x, 112. + 2. * y).map(|s| [s; 3]),
+                        Some(scene) => scene.dot(x, y),
+                    };
+                    if let Some(color) = dot {
                         mask |= bit;
-                        ink += value;
+                        for i in 0..3 {
+                            ink[i] += color[i];
+                        }
                     }
                 }
             }
             let (glyph, next) = if mask == 0 {
                 (' ', Style::new())
             } else {
-                (
-                    char::from_u32(0x2800 + mask).unwrap(),
-                    palette.style(ink / mask.count_ones() as f32),
-                )
+                let avg = ink.map(|v| v / mask.count_ones() as f32);
+                let style = if scene.is_some() {
+                    let [r, g, b] = avg.map(|v| v.round() as u8);
+                    palette.ink(RgbColor(r, g, b))
+                } else {
+                    palette.style(avg[0])
+                };
+                (char::from_u32(0x2800 + mask).unwrap(), style)
             };
             if style != next {
-                line.push_str(&layout::paint(&run, style));
-                run.clear();
+                // A foreground directly replaces the previous foreground.
+                // Reset before gaps or a change in intensity.
+                if style.get_fg_color().is_none() || next.get_fg_color().is_none() {
+                    write!(line, "{style:#}").unwrap();
+                }
+                write!(line, "{next}").unwrap();
                 style = next;
             }
-            run.push(glyph);
+            line.push(glyph);
         }
-        line.push_str(&layout::paint(run.trim_end(), style));
+        line.truncate(line.trim_end().len());
+        write!(line, "{style:#}").unwrap();
         rows.push(line);
     }
     rows
@@ -203,25 +251,70 @@ fn raster(stage: &Stage, aspect: f32, palette: Palette) -> Vec<String> {
 /// One cache per pane, separate from the conversation and wrapped history.
 pub(super) struct Parallax {
     palette: Palette,
+    motion_palette: Palette,
     aspect: f32,
     cached: Vec<String>,
+    focused: Option<Instant>,
+    started: Option<Instant>,
+    next: Option<Instant>,
+    frames: Vec<Vec<String>>,
 }
 
 impl Parallax {
     pub fn new(window: Style) -> Self {
+        let (palette, motion_palette) = Palette::detect(window);
         Self {
-            palette: Palette::detect(window),
+            palette,
+            motion_palette,
             aspect: 2.,
             cached: Vec::new(),
+            focused: None,
+            started: None,
+            next: None,
+            frames: Vec::new(),
         }
     }
 
-    pub fn set_window(&mut self, size: Option<&WindowSize>) {
+    pub fn reset(&mut self) {
+        self.started = None;
+        self.next = None;
+        self.frames.clear();
+    }
+
+    pub fn begin_frame(&mut self, size: Option<&WindowSize>, focused: Option<Instant>) {
+        // Only a successful paint arms the next deadline. If a different
+        // view owned the last frame, start a fresh wait on returning.
+        if self.next.take().is_none() || focused.is_none() {
+            self.reset();
+        }
+        self.focused = focused;
         let aspect = size.map_or(2., cell_aspect);
         if aspect != self.aspect {
             self.aspect = aspect;
             self.cached.clear();
         }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.next
+    }
+
+    fn animation_frame(&mut self) -> Option<usize> {
+        let now = self.focused?;
+        let start = *self.started.get_or_insert(now + Duration::from_secs(10));
+        let Some(elapsed) = now.checked_duration_since(start) else {
+            self.next = Some(start);
+            return None;
+        };
+        // Late redraws skip missed frames so input never has to wait for them.
+        let micros = elapsed.as_micros() as u64;
+        self.next = Some(now + Duration::from_micros(orbit::STEP - micros % orbit::STEP));
+        let tick = (micros / orbit::STEP) as usize;
+        Some(if tick < orbit::INTRO {
+            tick
+        } else {
+            orbit::INTRO + (tick - orbit::INTRO) % orbit::CYCLE
+        })
     }
 
     pub fn paint(&mut self, padding: &mut [String], width: usize) {
@@ -234,10 +327,21 @@ impl Parallax {
         // The row count determines the column count. Offsets can change
         // independently when a split moves or the footer grows.
         if self.cached.len() != stage.rows {
-            self.cached = raster(&stage, self.aspect, self.palette);
+            self.cached = raster(&stage, self.aspect, self.palette, None);
+            self.frames.clear();
         }
+        let rows = if let Some(frame) = self.animation_frame() {
+            self.frames
+                .resize_with(orbit::INTRO + orbit::CYCLE, Vec::new);
+            if self.frames[frame].is_empty() {
+                self.frames[frame] = raster(&stage, self.aspect, self.motion_palette, Some(frame));
+            }
+            &self.frames[frame]
+        } else {
+            &self.cached
+        };
         let indent = " ".repeat(stage.x);
-        for (line, row) in padding[stage.y..].iter_mut().zip(&self.cached) {
+        for (line, row) in padding[stage.y..].iter_mut().zip(rows) {
             if !row.is_empty() {
                 debug_assert!(line.is_empty());
                 line.push_str(&indent);
@@ -272,7 +376,7 @@ mod tests {
         let mut mark = Parallax::new(Style::new());
         mark.palette = Palette::Dim;
         let mut draw = |size: Option<&WindowSize>| {
-            mark.set_window(size);
+            mark.begin_frame(size, None);
             let mut rows = vec![String::new(); 13];
             mark.paint(&mut rows, 76);
             rows

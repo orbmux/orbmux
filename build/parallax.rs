@@ -1,11 +1,9 @@
-//! Bake the signed distance to the Parallax contours into the client. Only the
-//! two source units nearest an edge need distance information for the bevel.
+//! Bake the mark and its independently moving contours into the client.
 use std::{env, fs, path::PathBuf};
 
 type Point = [f32; 2];
 const WIDTH: usize = 2 * (152 - 8) + 1;
 const HEIGHT: usize = 2 * (136 - 24) + 1;
-const BEVEL: f32 = 4.; // two SVG units in the half-unit grid
 
 // The artwork uses only absolute moves, lines, cubic curves and closes. Fail
 // at build time if a new export changes that format.
@@ -60,24 +58,34 @@ pub fn generate() {
         .split("<path d=\"")
         .skip(1);
     let mut edges = Vec::new();
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     assert_eq!(paths.clone().count(), 3);
     for (i, path) in paths.enumerate() {
+        let start = edges.len();
         contours(path.split_once('"').unwrap().0, |a, b| {
             if a != b {
                 edges.push((1u8 << i, a, b));
             }
         });
+        // Orbit contracts the shell and thins the belt by up to eight SVG
+        // units. Its moon is a sphere, so the dot needs no separate field.
+        if let Some(name) = ["shell.sdf", "belt.sdf"].get(i) {
+            fs::write(out.join(name), field(&edges[start..], 20.)).unwrap();
+        }
     }
+    fs::write(out.join("parallax.sdf"), field(&edges, 4.)).unwrap();
+}
 
+fn field(edges: &[(u8, Point, Point)], range: f32) -> Vec<u8> {
     // Sample (8,24)..(152,136) at half-unit intervals. Toggle one bit per
     // path at each crossing so cutouts use even-odd fill within each path.
     let mut field = Vec::with_capacity(WIDTH * HEIGHT);
     for row in 0..HEIGHT {
         let y = row as f32;
         let mut crossings = [0u8; WIDTH];
-        let mut squared = [BEVEL * BEVEL; WIDTH];
-        for &(bit, [ax, ay], [bx, by]) in &edges {
-            if y < ay.min(by) - BEVEL || y > ay.max(by) + BEVEL {
+        let mut squared = [range * range; WIDTH];
+        for &(bit, [ax, ay], [bx, by]) in edges {
+            if y < ay.min(by) - range || y > ay.max(by) + range {
                 continue;
             }
             let (dx, dy) = (bx - ax, by - ay);
@@ -87,8 +95,8 @@ pub fn generate() {
             }
             // Project nearby samples onto the segment. Farther samples
             // keep their saturated distance and need only the fill test.
-            let left = (ax.min(bx) - BEVEL) as usize;
-            let right = (ax.max(bx) + BEVEL) as usize;
+            let left = (ax.min(bx) - range) as usize;
+            let right = (ax.max(bx) + range) as usize;
             for (col, distance) in squared.iter_mut().enumerate().take(right + 1).skip(left) {
                 let (x, y) = (col as f32 - ax, y - ay);
                 let t = ((x * dx + y * dy) / (dx * dx + dy * dy)).clamp(0., 1.);
@@ -100,9 +108,8 @@ pub fn generate() {
         for (toggle, d) in crossings.into_iter().zip(squared) {
             inside ^= toggle;
             let sign = if inside == 0 { -1. } else { 1. };
-            field.push((128. + sign * 126. * d.sqrt() / BEVEL).round() as u8);
+            field.push((128. + sign * 126. * d.sqrt() / range).round() as u8);
         }
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(out.join("parallax.sdf"), field).unwrap();
+    field
 }

@@ -3136,8 +3136,12 @@ pub async fn run_view(
         if let Screen::Thread(reader) = &mut panes.active().screen {
             reader.sync_commands(api).await;
         }
-        for pane in &mut panes.items {
-            pane.app.parallax.set_window(window.as_ref());
+        let now = Instant::now();
+        for (index, pane) in panes.items.iter_mut().enumerate() {
+            pane.app.parallax.begin_frame(
+                window.as_ref(),
+                (focused && index == panes.focus).then_some(now),
+            );
         }
         let ((lines, cursor), h) = tabs.frame(config, w as usize, h as usize, theme, &plugins);
         let closing_tab = tabs.closing;
@@ -3169,6 +3173,9 @@ pub async fn run_view(
             .min(plug_poll);
         if app.files.as_ref().is_some_and(files::Picker::loading) {
             poll_for = poll_for.min(Duration::from_millis(12));
+        }
+        if let Some(frame) = app.parallax.deadline() {
+            poll_for = poll_for.min(frame.saturating_duration_since(Instant::now()));
         }
         if refreshing
             || matches!(&app.screen, Screen::Thread(r) if r.view.selecting_command && r.commands.loading())
@@ -3218,6 +3225,8 @@ pub async fn run_view(
             {
                 continue;
             }
+            Event::Key(key) if key.kind != KeyEventKind::Release => app.parallax.reset(),
+            Event::Paste(_) => app.parallax.reset(),
             _ => {}
         }
         // Preserve type-ahead across asynchronous Lua calls. Query edits can
