@@ -42,7 +42,7 @@ fn direct_and_dashboard_use_the_same_configured_reader_and_clean_bypasses_it() {
     orb.start();
     install(&orb);
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "Book devbox/default sealed");
@@ -98,7 +98,7 @@ fn disabled_reader_recovers_by_reload_without_replacing_the_dashboard() {
     let dir = plug::config(&orb.dir);
     fs::write(dir.join("init.lua"), "require('plug').reader(false)").unwrap();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "Reader disabled");

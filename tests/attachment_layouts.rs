@@ -116,13 +116,18 @@ fn fallback_uses_only_a_still_valid_saved_session() {
     let saved = orb.dir.join("last-session.json");
     fs::write(&saved, r#""devbox/review""#).unwrap();
     let selected = tm.dashboard(&orb, &[]);
-    tm.shows(&selected, "Selected task");
+    tm.shows(&selected, "Active sessions");
     tm.shows(&selected, "OrbAttached");
+    assert!(!tm.capture(&selected).contains("Selected task"));
+    tm.keys(&selected, &["Enter"]);
+    tm.shows(&selected, "Selected task");
     assert!(!tm.capture(&selected).contains("Outside review"));
     fs::write(&saved, r#""devbox/removed""#).unwrap();
     let stale = tm.dashboard(&orb, &[]);
+    tm.shows(&stale, "Active sessions");
+    tm.keys(&stale, &["Enter"]);
     tm.shows(&stale, "Outside review");
-    tm.shows(&stale, "Selected task");
+    assert!(!tm.capture(&stale).contains("Selected task"));
 }
 
 #[test]

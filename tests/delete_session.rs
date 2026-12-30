@@ -157,8 +157,8 @@ fn archived_session_prompt_defaults_to_cancel_and_deletion_preserves_every_tmux_
     let keep = create_with_tagged_terminal(&tm, &owner, "buildbox/keep", "keep");
     let board = tm.dashboard(&parent, &[]);
     let owner_board = tm.dashboard(&owner, &[]);
-    tm.shows(&board, "s sessions");
-    tm.shows(&owner_board, "s sessions");
+    tm.shows(&board, "Active sessions");
+    tm.shows(&owner_board, "Active sessions");
     let target = create_with_tagged_terminal(&tm, &owner, FEATURE, "OAuth");
     tm.run(&["new-window", "-dt", &target, "/bin/sh"]);
     tm.run(&["split-window", "-dt", &target, "/bin/sh"]);
@@ -170,7 +170,7 @@ fn archived_session_prompt_defaults_to_cancel_and_deletion_preserves_every_tmux_
     parent.run(&["archive-session", FEATURE]);
 
     for pane in [&board, &owner_board] {
-        tm.keys(pane, &["s", "Tab"]);
+        tm.keys(pane, &["Tab"]);
         tm.shows_row(pane, "OAuth buildbox 2");
     }
     tm.keys(&board, &["d"]);
@@ -467,8 +467,8 @@ async fn restart_after_partial_deletion_requires_review_and_survives_a_lost_exec
         "/bin/sh",
     ]);
     let board = viewer.dashboard(&parent, &[]);
-    viewer.shows(&board, "s sessions");
-    viewer.keys(&board, &["s", "Tab"]);
+    viewer.shows(&board, "Active sessions");
+    viewer.keys(&board, &["Tab"]);
     viewer.shows(&board, "devbox threads pending");
     viewer.shows(&board, "buildbox offline");
     viewer.keys(&board, &["d"]);

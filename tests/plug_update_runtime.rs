@@ -73,7 +73,7 @@ fn failed_first_draw_keeps_the_approved_client_and_unsent_draft() {
         ]);
     }
     accept(&tm, "install", &old);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.keys(&pane, &["0"]);
     tm.shows(&pane, "Write a prompt");

@@ -30,7 +30,7 @@ fn tab_names_complete_and_duplicate_names_do_not_replace_an_existing_tab() {
 #[test]
 fn tab_help_and_config_are_available_without_loading_plugins() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &["--clean"]);
+    let pane = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Tab");
     tm.shows(&pane, ":Tab new review");
@@ -93,7 +93,7 @@ fn a_hidden_panel_cannot_open_another_thread_under_its_old_cursor() {
     "#
     );
     fs::write(config.join("plugin/review.lua"), script).unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Observed");
     tm.shows(&pane, "devbox/default");
@@ -121,7 +121,7 @@ fn a_first_layout_adopts_both_tabs_views_of_the_same_draft() {
     orb.run(&["say", "Open command session"]);
     let config = plug::config(&orb.dir);
     fs::write(config.join("plugin/review.lua"), super::VIEWS).unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     for (i, text) in ["one", "two"].into_iter().enumerate() {
         if i > 0 {
@@ -146,7 +146,7 @@ fn a_first_layout_adopts_both_tabs_views_of_the_same_draft() {
 #[test]
 fn returning_to_a_reader_rechecks_saved_drafts_before_editing() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["Enter"]);
     tm.shows(&pane, "Write a prompt");

@@ -133,7 +133,7 @@ fn adopting_a_temporary_split_keeps_the_named_window_when_scratch_closes() {
     fs::write(&init, r#"require('plug').place({['scratch.lua']='split'})"#).unwrap();
     let pane = tm.dashboard(&orb, &[]);
     let original = geometry(&tm);
-    tm.shows(&pane, "n new thread");
+    tm.shows(&pane, "Active sessions");
     tm.command(&pane, "Scratch");
     tm.shows(&pane, "▶ Pane 2");
     tm.keys(&pane, &["i", "review patch", "Escape"]);
@@ -413,12 +413,12 @@ fn reload_after_revocation_restores_one_native_dashboard() {
 
     fs::write(plug::config(&orb.dir).join("init.lua"), "").unwrap();
     tm.command(&pane, "Plug reload");
-    tm.shows(&pane, "n new thread");
+    tm.shows(&pane, "Active sessions");
     let frame = tm.capture(&pane);
     for label in ["Pane 1", "Pane 2", "Pane 3", "Dashboard unavailable"] {
         assert!(!frame.contains(label), "{frame}");
     }
-    assert_eq!(frame.matches("n new thread").count(), 1, "{frame}");
+    assert_eq!(frame.matches("Active sessions").count(), 1, "{frame}");
     assert_eq!(geometry(&tm), original);
 }
 
@@ -531,7 +531,7 @@ fn direct_reader_and_clean_mode_bypass_the_layout_factories() {
     tm.shows(&direct, "Write a prompt");
     tm.command(&direct, "Probe");
     tm.shows(&direct, "Skipped");
-    let clean = tm.dashboard(&orb, &["--clean"]);
+    let clean = tm.all_threads(&orb, &["--clean"]);
     tm.shows(&clean, "n new thread");
     tm.command(&clean, "Probe");
     tm.shows(&clean, "Clean mode");

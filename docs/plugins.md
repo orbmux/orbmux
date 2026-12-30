@@ -1079,7 +1079,7 @@ To disable the dashboard, use `require("plug").dashboard(false)` in place of a d
 
 To move **new thread** from `n` to `v`, change `n = "new"` to `v = "new"` in your copy. Reload and press `?` to see the mapping. The `@new` hint follows the new key in standalone mode and the configured tmux chord when attached. Set `activity = false` for a shorter row that still shows pending questions and approvals.
 
-The [shipped source](../src/plugins/bundled/dashboard.lua) returns a read-only buffer and `{ panels = function(mode, archived) ... end }` from `orb.ui.dashboard`. Orbmux evaluates the function for both values of `archived` on each page before accepting the dashboard. The four modes are `active` (group by session), `hosts` (group by execution host), `sessions` (session chooser) and `members` (one session). A bad page rejects the whole reload.
+The [shipped source](../src/plugins/bundled/dashboard.lua) returns a read-only buffer and `{ panels = function(mode, archived) ... end }` from `orb.ui.dashboard`. Orbmux evaluates the function for both values of `archived` on each page before accepting the dashboard. The four modes are `active` (group by session), `hosts` (group by execution host), `sessions` (session chooser) and `members` (one session). New clients start on the `sessions` page by default. A bad page rejects the whole reload.
 
 | Page field | Meaning |
 | --- | --- |
@@ -1603,7 +1603,7 @@ orb.on("OrbAttached", choose)
 | `event.can_resume` | `true` when this client has a previous view to restore. |
 | `event.waiting` | Count of online threads with status `waiting_for_you` in the focused workspace’s active list. An unreliable snapshot gives `nil`. |
 
-Return `"resume"` to continue where you left off or `"dashboard"` to show your configured home. With the bundled dashboard, `"dashboard"` shows active threads across the focused workspace, even if your last session would hide a waiting thread.
+Return `"resume"` to continue where you left off or `"dashboard"` to show your configured home. With the bundled dashboard, `"dashboard"` explicitly opens the list of active threads across the focused workspace.
 
 If you left a reader or draft open, Orbmux keeps it in its own tab. Repeated trips can reuse the dashboard tab while it still shows that home. Use `:Tab resume` from the dashboard tab to return to your work. If the daemon disconnects, you can still resume and edit the local draft. After restarting the client, [recover the text and caret](#recover-and-discard-private-drafts) in the original thread.
 
@@ -1625,7 +1625,7 @@ require("plug").attach({
 
 In `plugin/attach.lua`, change `return "dashboard"` to `return { layout = "inbox" }`. The decision only chooses a view. It cannot send a prompt or approve a request.
 
-**Fallbacks.** Orbmux allows 100 ms for a decision. If the handler is missing, fails, times out or returns an invalid choice, Orbmux resumes your previous view. It also resumes if the snapshot is unreliable, a factory fails or the layout would exceed the limits of 16 tabs or 64 documents. On first launch there is no suspended tab, so `"resume"` opens the configured home using the last session if still valid.
+**Fallbacks.** Orbmux allows 100 ms for a decision. If the handler is missing, fails, times out or returns an invalid choice, Orbmux resumes your previous view. It also resumes if the snapshot is unreliable, a factory fails or the layout would exceed the limits of 16 tabs or 64 documents. On first launch there is no suspended tab, so `"resume"` opens the configured home. The bundled dashboard highlights the last active session in the session chooser and waits for you to open it.
 
 Explicit `--thread` targets, dedicated tmux readers and `--clean` bypass the handler. Switching away, a failed handoff, resizing, reloading, reconnecting the daemon and returning from Ctrl+G leave it idle.
 

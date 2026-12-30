@@ -79,7 +79,7 @@ fn disabling_a_live_composer_keeps_the_draft_until_a_valid_reload() {
     let config = plug::config(&orb.dir);
     let init = config.join("init.lua");
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.keys(&pane, &["n", "my original"]);
     tm.shows(&pane, "my original");

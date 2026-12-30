@@ -69,7 +69,7 @@ fn grant(tm: &tmux::Tmux, pane: &str) {
 #[test]
 fn preview_permission_is_scoped_to_one_instance_and_one_client() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Board");
     tm.shows(&pane, "Board metadata only|none");
@@ -102,7 +102,7 @@ fn preview_permission_is_scoped_to_one_instance_and_one_client() {
     tm.keys(&pane, &["Escape"]);
     tm.command(&pane, "Find");
     tm.shows(&pane, "Picker metadata only|none");
-    let other = tm.dashboard(&orb, &[]);
+    let other = tm.all_threads(&orb, &[]);
     tm.shows(&other, "n new thread");
     tm.command(&other, "Board");
     tm.shows(&other, "Board metadata only|none");
@@ -152,7 +152,7 @@ fn revoke_retires_the_live_view_and_reload_does_not_restore_access_or_diagnostic
 #[test]
 fn revoking_a_plugin_clears_its_picker_in_another_pane() {
     let (orb, tm) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     grant(&tm, &pane);
     tm.keys(&pane, &["C-b", "\""]);
@@ -205,7 +205,7 @@ async fn wrong_session_and_late_excerpt_cannot_replace_the_visible_snapshot() {
         .unwrap();
     tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
 
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "Board");
     tm.shows(&pane, "Board metadata only|none");

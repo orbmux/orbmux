@@ -65,6 +65,7 @@ impl Client {
         api: &Api<'_>,
         config: &Config,
     ) -> Result<()> {
+        app.list_mode = ListMode::Sessions;
         let Some(runtime) = self.runtime.as_ref().filter(|_| self.has_attachment()) else {
             let list = refresh::List::load(api).await?;
             app.restore_last_session(config, &list);
@@ -82,7 +83,7 @@ impl Client {
         let generation = self.registry.generation;
         match runtime.attached(generation, context).await {
             Ok(Decision::Resume) => {}
-            // A waiting thread may be outside the saved session.
+            // An explicit dashboard request shows threads across the workspace.
             Ok(Decision::Dashboard) => app.list_mode = ListMode::Active,
             Ok(Decision::Layout(name)) => {
                 if runtime

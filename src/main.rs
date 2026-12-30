@@ -38,6 +38,7 @@ mod plugins {
 }
 mod provider;
 mod public_cli;
+mod questions;
 mod runtime;
 mod server;
 mod sessions {

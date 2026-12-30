@@ -5,14 +5,46 @@ use clap::builder::styling::{Ansi256Color, Color, RgbColor, Style};
 use crossterm::{
     cursor::{Hide, MoveTo, Show},
     event::{
-        DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
-        KeyCode, KeyEvent, KeyModifiers,
+        self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange,
+        Event, KeyCode, KeyEvent, KeyModifiers,
     },
     execute, queue,
     style::Print,
     terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
+use std::{
+    collections::VecDeque,
+    io::{self, BufWriter, IsTerminal, Stdout, Write},
+    time::Duration,
+};
+
+// In one terminal read, crossterm parses ESC ESC [ D as Esc, '[', 'D'.
+// Recover a cursor key after dismissing the picker without waiting for
+// more input. Replay unrecognized events in their original order.
+pub fn after_escape() -> io::Result<VecDeque<Event>> {
+    if !event::poll(Duration::ZERO)? {
+        return Ok(VecDeque::new());
+    }
+    let first = event::read()?;
+    if !matches!(
+        first.as_key_press_event().map(|k| k.code),
+        Some(KeyCode::Char('[' | 'O'))
+    ) || !event::poll(Duration::ZERO)?
+    {
+        return Ok(VecDeque::from([first]));
+    }
+    let second = event::read()?;
+    let code = match second.as_key_press_event().map(|k| k.code) {
+        Some(KeyCode::Char('A')) => KeyCode::Up,
+        Some(KeyCode::Char('B')) => KeyCode::Down,
+        Some(KeyCode::Char('C')) => KeyCode::Right,
+        Some(KeyCode::Char('D')) => KeyCode::Left,
+        Some(KeyCode::Char('F')) => KeyCode::End,
+        Some(KeyCode::Char('H')) => KeyCode::Home,
+        _ => return Ok(VecDeque::from([first, second])),
+    };
+    Ok(VecDeque::from([Event::Key(code.into())]))
+}
 
 pub struct Terminal {
     out: BufWriter<Stdout>,

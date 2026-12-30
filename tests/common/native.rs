@@ -129,6 +129,13 @@ pub struct Client<'a> {
 
 impl Client<'_> {
     #[allow(dead_code)]
+    pub fn show_all_threads(&self) {
+        self.shows("Active sessions");
+        self.keys(&["Escape"]);
+        self.shows("s sessions");
+    }
+
+    #[allow(dead_code)]
     pub fn orbmux_frame(&self) -> String {
         until(
             || {

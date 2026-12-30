@@ -43,6 +43,8 @@ fn offline_default_keeps_its_host_panel_on_a_failed_replacement() {
     tm.shows(&pane, "Dashboard · bundled/dashboard");
     tm.keys(&pane, &["q"]);
     tm.shows(&pane, "[0] default");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "Tab host");
     tm.keys(&pane, &["Tab"]);
     tm.shows(&pane, "Host devbox");
 
@@ -106,11 +108,15 @@ fn disabling_the_dashboard_survives_restart_and_leaves_clean_and_direct_readers_
     let clean = tm.dashboard(&orb, &["--clean"]);
     tm.shows(&clean, "[0] default");
     tm.keys(&clean, &["Enter"]);
+    tm.shows(&clean, "Enter open");
+    tm.keys(&clean, &["Enter"]);
     tm.shows(&clean, "Write a prompt");
 
     fs::write(init, "").unwrap();
     tm.command(&pane, "Plug reload");
     tm.shows(&pane, "[0] default");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n"]);
     tm.shows(&pane, "New thread / default");
     assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
@@ -181,6 +187,8 @@ fn approved_source_copy_uses_tmux_bindings_and_restores_the_session_after_edits(
     tm.keys(&pane, &["y"]);
     tm.shows(&pane, "[1] default");
     tm.keys(&pane, &["1"]);
+    tm.shows(&pane, "Enter open");
+    tm.keys(&pane, &["1"]);
     tm.shows(&pane, "Write a prompt");
     tm.keys(&pane, &["BSpace"]);
     tm.shows(&pane, "[1] default");
@@ -202,6 +210,8 @@ fn approved_source_copy_uses_tmux_bindings_and_restores_the_session_after_edits(
         .replace(r#"n = "new""#, r#"v = "new""#);
     fs::write(script, edited).unwrap();
     let reopened = tm.dashboard(&orb, &[]);
+    tm.shows(&reopened, "Active sessions");
+    tm.keys(&reopened, &["Enter"]);
     tm.shows(&reopened, "devbox / Project");
     tm.shows(&reopened, "Local empty session");
     tm.shows(&reopened, "v new thread");
@@ -263,7 +273,7 @@ fn focus_lost_panel_ignores_archive_keys_until_the_terminal_returns() {
     let mut orb = Orb::new();
     orb.start();
     let tm = plug::client(&orb, &orb.dir);
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "[0] default");
     tm.run(&["send-keys", "-t", &pane, "-l", "\x1b[O"]);
     tm.keys(&pane, &["a"]);

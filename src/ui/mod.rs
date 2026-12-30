@@ -1,3 +1,4 @@
+mod answers;
 mod autopilot;
 pub mod client;
 mod commands;

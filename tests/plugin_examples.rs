@@ -31,7 +31,7 @@ fn steps_uses_the_users_popup_and_stops_at_the_first_and_last_row() {
         r#"require("plug").place({ ["regions.lua"] = "popup" })"#,
     )
     .unwrap();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.command(&pane, "help regions");
     tm.shows(&pane, "canvas:region");

@@ -81,8 +81,10 @@ fn decisions_belong_to_one_client_and_only_successful_foreground_transitions() {
     let b = rig.attach("other");
     let source = a.where_am_i();
     a.keys(&["C-a", "F2"]);
+    a.show_all_threads();
     a.shows("calls 1 initial false 0");
     b.keys(&["C-a", "F2"]);
+    b.show_all_threads();
     b.shows("calls 1 initial false 0");
 
     a.keys(&["Enter", "i", "C-g"]);
@@ -184,6 +186,7 @@ fn example_uses_fresh_waiting_count_before_paint_and_resumes_the_exact_draft() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-a", "F2"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["C-a", "%"]);
     client.shows("▶ Pane 2");
@@ -293,8 +296,10 @@ fn explicit_and_dedicated_readers_bypass_policy_even_with_a_waiting_thread() {
         tm.shows(&pane, "calls 0 none width 100 waiting 1");
     }
     let clean = tm.dashboard(&orb, &["--clean"]);
-    tm.shows(&clean, "Enter open");
+    tm.shows(&clean, "Active sessions");
     assert!(!tm.capture(&clean).contains("calls "));
+    tm.keys(&clean, &["Enter"]);
+    tm.shows(&clean, "Enter open");
     assert!(!tm.capture(&clean).contains("Waiting for you"));
     // Choosing the dashboard explicitly must reveal work outside the saved session.
     let normal = tm.dashboard(&orb, &[]);
@@ -344,6 +349,7 @@ fn named_layout_over_buffer_limit_resumes_draft_without_consuming_the_last_slot(
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-a", "F2"]);
+    client.show_all_threads();
     client.shows("Enter open");
     // Closing a view keeps its document in this client's 64-buffer store.
     for index in 1..=63 {
@@ -381,6 +387,7 @@ fn manual_resume_can_recover_the_editor_after_a_disconnect() {
     let client = rig.attach("plain");
     let source = client.where_am_i();
     client.keys(&["C-a", "F2"]);
+    client.show_all_threads();
     client.shows("Enter open");
     client.keys(&["Enter", "i"]);
     client.text("Offline draft");

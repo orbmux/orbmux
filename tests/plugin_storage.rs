@@ -79,7 +79,7 @@ fn setup(extra: &str) -> (Orb, Tmux, String) {
 
 fn close(tm: &Tmux, pane: &str) {
     tm.keys(pane, &["q"]);
-    tm.shows(pane, "n new thread");
+    tm.shows(pane, "Active sessions");
 }
 
 fn expect(tm: &Tmux, pane: &str, command: &str, expected: &str) {

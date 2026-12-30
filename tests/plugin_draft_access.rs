@@ -395,7 +395,7 @@ fn background_input_cannot_run_a_granted_send() {
 #[test]
 fn restoring_an_archived_session_does_not_restore_draft_access() {
     let (orb, tm, _) = setup();
-    let pane = tm.dashboard(&orb, &[]);
+    let pane = tm.all_threads(&orb, &[]);
     tm.shows(&pane, "n new thread");
     tm.keys(&pane, &["n", "note"]);
     tm.shows(&pane, "› note");
