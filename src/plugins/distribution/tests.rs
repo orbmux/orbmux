@@ -40,6 +40,12 @@ fn bootstrap_refuses_existing_files_links_and_new_personal_declarations() -> Res
     let error = bootstrap.check(&roots).unwrap_err();
     assert!(format!("{error:#}").contains("distribution = \"alice/orbmux\""));
     fs::remove_file(&init)?;
+    fs::create_dir(roots.config.join("lua/config"))?;
+    let options = roots.config.join("lua/config/options.lua");
+    fs::write(&options, "require('plug').reader(false)")?;
+    assert!(bootstrap.check(&roots).is_err());
+    fs::remove_file(options)?;
+    bootstrap.check(&roots)?;
     fs::write(roots.config.join("lua/plugins/mine.lua"), "return {}")?;
     assert!(bootstrap.check(&roots).is_err());
     Ok(())

@@ -1626,3 +1626,6 @@ mod tests {
 
 #[cfg(test)]
 mod distribution_tests;
+
+#[cfg(test)]
+mod profile_tests;
