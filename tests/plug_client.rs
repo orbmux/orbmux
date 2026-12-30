@@ -1626,6 +1626,134 @@ fn picker_requires_a_new_selection_after_the_selected_thread_disappears() {
 }
 
 #[test]
+fn custom_picker_dispatches_the_filtered_id_once_and_can_open_another_picker() {
+    let mut orb = Orb::new();
+    orb.start();
+    personal(
+        &orb,
+        r#"
+        local selections = 0
+        orb.command("Projects", function()
+            orb.ui.picker({
+                title = "Projects",
+                items = function(threads, query)
+                    local main = {id = "alpha", label = "Main"}
+                    local review = {id = "beta", label = "Review"}
+                    if query == "" then return {main, review} end
+                    if query == "rv" then return {review} end
+                    return {}
+                end,
+                on_select = function(id)
+                    selections = selections + 1
+                    orb.ui.thread_picker({
+                        title = "Selection " .. selections .. " · " .. id,
+                        items = function(threads)
+                            return {{index = 1, label = "Open " .. threads[1].thread_name}}
+                        end,
+                    })
+                end,
+            })
+        end)
+    "#,
+    );
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.all_threads(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.command(&pane, "Projects");
+    tm.shows(&pane, "› Main");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "n new thread");
+
+    tm.command(&pane, "Projects");
+    tm.shows(&pane, "› Main");
+    tm.keys(&pane, &["x"]);
+    tm.shows(&pane, "No matching results");
+    // Enter on an empty result is inert. The final Enter must wait for "rv".
+    tm.keys(&pane, &["Enter", "BSpace", "rv", "Enter"]);
+    tm.shows(&pane, "Selection 1 · beta");
+    tm.shows(&pane, "› Open default");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "n new thread");
+    assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
+}
+
+#[test]
+fn tab_picker_preserves_split_and_draft_and_scopes_labels_to_the_invoking_pane() {
+    let mut orb = Orb::new();
+    orb.start();
+    fs::write(
+        orb.dir.join("workspaces.json"),
+        r#"{"Empty":[],"Studio":["devbox/default"]}"#,
+    )
+    .unwrap();
+    personal(
+        &orb,
+        r#"
+        local review
+        orb.command("PickTabs", function()
+            orb.ui.tab_picker({
+                title = "Pick tabs",
+                items = function(tabs, query)
+                    assert(#tabs == 2 and not tabs[1].active and tabs[2].active)
+                    review = review or tabs[2].id
+                    assert(review == tabs[2].id and review ~= tabs[1].id)
+                    local rows = {}
+                    for i, t in ipairs(tabs) do
+                        if t.name:sub(1, #query) == query then
+                            rows[#rows + 1] = {
+                                index = i,
+                                label = t.workspace_name .. "/" .. t.session_name .. "/" .. t.name,
+                                preview = {t.windows .. " windows", "Query " .. query},
+                            }
+                        end
+                    end
+                    return rows
+                end,
+            })
+        end)
+    "#,
+    );
+    let tm = plug::client(&orb, &orb.dir);
+    let pane = tm.all_threads(&orb, &[]);
+    tm.shows(&pane, "n new thread");
+    tm.keys(&pane, &["C-b", "%"]);
+    tm.shows(&pane, "Pane 2");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Write a prompt");
+    tm.keys(&pane, &["i", "private draft", "F5"]);
+    tm.shows(&pane, "private draft");
+    tm.command(&pane, "Tab new review");
+    tm.shows(&pane, "Tab 2 · review");
+    tm.command(&pane, "PickTabs");
+    tm.shows(&pane, "› Studio/default/main");
+    tm.shows(&pane, "2 windows");
+    tm.keys(&pane, &["Escape"]);
+    tm.shows(&pane, "n new thread");
+    assert!(tm.capture(&pane).contains("Tab 2 · review"));
+
+    tm.command(&pane, "Tab rename checks");
+    tm.shows(&pane, "Tab 2 · checks");
+    tm.keys(&pane, &["C-b", "w"]);
+    tm.shows(&pane, "[2] Empty");
+    tm.keys(&pane, &["2"]);
+    tm.command(&pane, "PickTabs");
+    tm.shows(&pane, "//checks");
+    tm.shows(&pane, "› //main");
+    let picker = tm.capture(&pane);
+    assert!(
+        !picker.contains("Studio") && !picker.contains("private draft"),
+        "{picker}"
+    );
+    tm.keys(&pane, &["mai"]);
+    tm.shows(&pane, "Query mai");
+    tm.keys(&pane, &["Enter"]);
+    tm.shows(&pane, "Tab 1 · main");
+    tm.shows(&pane, "▶ Pane 2");
+    tm.shows(&pane, "private draft");
+    assert_eq!(orb.run(&["status"])["turns"], serde_json::json!([]));
+}
+
+#[test]
 fn thread_picker_keeps_typeahead_and_restores_the_invoking_reader() {
     let mut orb = Orb::new();
     orb.start();

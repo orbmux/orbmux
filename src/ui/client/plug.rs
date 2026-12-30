@@ -2196,6 +2196,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_and_custom_pickers_require_a_plain_enter_press() {
+        for kind in [PickerKind::Tab, PickerKind::Custom] {
+            let picker = Picker {
+                kind,
+                ..Default::default()
+            };
+            let panel = Panel::new(1, String::new(), String::new(), Some(picker));
+            assert!(!panel.ignore_activation(KeyEvent::new(Key::Enter, KeyModifiers::NONE)));
+            assert!(panel.ignore_activation(KeyEvent::new(Key::Enter, KeyModifiers::ALT)));
+            assert!(panel.ignore_activation(KeyEvent::new_with_kind(
+                Key::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat
+            )));
+        }
+    }
+
+    #[test]
     fn picker_defers_selection_until_the_latest_query_and_snapshot_arrive() {
         let config: Config = serde_json::from_str(
             r#"{"thread":"devbox/default","listen":"127.0.0.1:1234","control_token":"fixture"}"#,
