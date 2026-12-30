@@ -53,7 +53,7 @@ Each row is one assignment. Dependencies refer to a **finished, tested brief** i
 | [ORB-36](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | User-controlled placement | ORB-35 | `ultra` |
 | [ORB-37](../../tasks/programmable-orbmux.md#native-editing-and-custom-interfaces) | Test author workflows in tmux and document the examples | ORB-36 | `default` |
 
-The assignment queue continues with [interactive plugin views](../../tasks/programmable-orbmux.md#interactive-plugin-views) for ORB-38 through ORB-42, [public protocol and CLI](../../tasks/programmable-orbmux.md#public-protocol-and-cli) for ORB-43 through ORB-51, [replaceable interfaces](../../tasks/replaceable-interfaces.md) for ORB-52 through ORB-64 and [plugin development and storage](../../tasks/plugin-development.md) for ORB-65 through ORB-79. The roadmaps list dependencies and effort for each brief.
+The assignment queue continues with [interactive plugin views](../../tasks/programmable-orbmux.md#interactive-plugin-views) for ORB-38 through ORB-42, [public protocol and CLI](../../tasks/programmable-orbmux.md#public-protocol-and-cli) for ORB-43 through ORB-51, [replaceable interfaces](../../tasks/replaceable-interfaces.md) for ORB-52 through ORB-64 and [plugin development and storage](../../tasks/plugin-development.md) for ORB-65 through ORB-80. The roadmaps list dependencies and effort for each brief.
 
 For ORB-81 through ORB-91, see [community plugins and distributions](../../tasks/community-plugins.md). Start with a portable Lua declaration in ORB-81. The independent author trial can continue separately.
 

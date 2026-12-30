@@ -38,4 +38,4 @@ The first launch with unapproved directories says **Dashboard unavailable**. The
 
 ## Follow-up on 2026-12-24
 
-ORB-74 verified the [approval step](../plugins.md#check-plugin-health) for all three roles at 50 and 120 columns. The [author guide](../plugin-authoring.md) now runs from the installed binary with synthetic threads. A second profile installed a pinned commit from an isolated Git fixture. The independent trial with a published repository remains open.
+ORB-74 verified the [approval step](../plugins.md#check-plugin-health) for all three roles at 50 and 120 columns. The [author guide](../plugin-authoring.md) now runs from the installed binary with synthetic threads. A second profile installed a pinned commit from an isolated Git fixture. The independent trial with a published repository remains open under [ORB-80](../tasks/plugin-development.md).

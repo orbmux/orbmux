@@ -11,9 +11,11 @@ mod plug;
 #[allow(dead_code)]
 #[path = "common/tmux.rs"]
 mod tmux;
+#[path = "common/trial_terminal.rs"]
+mod trial_terminal;
 
 use common::Orb;
-use native::{Rig, until};
+use native::until;
 use std::{fs, os::unix::fs::symlink, path::Path};
 
 const GUIDE: &str = "examples/interfaces";
@@ -70,45 +72,6 @@ fn install(orb: &Orb) {
     tm.shows(&pane, "Preview  laptop/main");
 }
 
-fn terminal(orb: &Orb) -> Rig {
-    let rig = Rig::start(orb);
-    for (name, dir) in [
-        ("HOME", ""),
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_STATE_HOME", "state"),
-        ("XDG_DATA_HOME", "data"),
-    ] {
-        rig.terminals.run(&[
-            "set-environment",
-            "-g",
-            name,
-            orb.dir.join(dir).to_str().unwrap(),
-        ]);
-    }
-    let editor = orb.dir.join("editor.py");
-    fs::write(
-        &editor,
-        r#"import sys
-from pathlib import Path
-path = Path(sys.argv[1])
-draft = path.read_text().rstrip("\n")
-fail = draft.endswith(" edited")
-path.write_text(draft + (" rejected" if fail else " edited") + "\n")
-sys.exit(1 if fail else 0)
-"#,
-    )
-    .unwrap();
-    rig.terminals.run(&[
-        "set-environment",
-        "-g",
-        "EDITOR",
-        &format!("python3 '{}'", editor.display()),
-    ]);
-    rig.server.run(&["set", "-g", "prefix", "C-a"]);
-    rig.install();
-    rig
-}
-
 fn trial(width: &str) {
     let mut laptop = hosts::orb("laptop", &[]);
     let mut dev = hosts::orb("devbox", &["laptop"]);
@@ -116,7 +79,7 @@ fn trial(width: &str) {
     dev.start();
     laptop.start();
     install(&laptop);
-    let rig = terminal(&laptop);
+    let rig = trial_terminal::terminal(&laptop, env!("CARGO_BIN_EXE_orbmux"));
     let tm = &rig.terminals;
     let source = rig
         .server

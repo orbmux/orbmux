@@ -2,6 +2,9 @@
 mod common;
 #[path = "common/git.rs"]
 mod git;
+#[allow(dead_code)]
+#[path = "common/native.rs"]
+mod native;
 #[path = "common/plug.rs"]
 mod plug;
 #[path = "common/share.rs"]
@@ -9,6 +12,10 @@ mod share;
 #[allow(dead_code)]
 #[path = "common/tmux.rs"]
 mod tmux;
+#[path = "plug_sharing/trial.rs"]
+mod trial;
+#[path = "common/trial_terminal.rs"]
+mod trial_terminal;
 
 use common::Orb;
 use git::Repo;

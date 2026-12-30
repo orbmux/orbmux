@@ -37,6 +37,6 @@ orbmux plug playground . --fixture fixture.json --command MyBoard --scenario que
 orbmux plug playground . --fixture fixture.json --command MyBoard --scenario question.lua --headless --width 120
 ```
 
-For the sharing step, the harness enabled Git and served the generated project through a local Git upload-pack fixture. A second home ran `orbmux plug health`, reviewed the full commit with `orbmux plug install` and confirmed with `y`. The lock matched the commit and a second health check reported approval. The [sharing test](../../../../tests/plug_sharing.rs) also moved the branch forward and opened the pinned board in a client. The independent author trial remains open.
+For the sharing step, the harness enabled Git and served the generated project through a local Git upload-pack fixture. A second home ran `orbmux plug health`, reviewed the full commit with `orbmux plug install` and confirmed with `y`. The lock matched the commit and a second health check reported approval. The [sharing test](../../../../tests/plug_sharing.rs) also moved the branch forward and opened the pinned board in a client. The independent author trial remains ORB-80.
 
 [Milestone design](../../../../docs/superpowers/specs/2026-12-23-plugin-development-design.md) · [Task index](../../../../docs/tasks/plugin-development.md)
