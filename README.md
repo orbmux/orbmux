@@ -304,6 +304,7 @@ Run `cargo test --locked` for the automated checks. Each feature also has a focu
 | ORB-62 · [Customize the prompt composer](docs/plugins.md#customize-the-prompt-composer) | `cargo test --locked --test bundled_composer --test composer_modes --test plug_client --test thread_client --test terminal_switch --test plugin_buffers` |
 | ORB-63 · [Customize a view](docs/plugins.md#customize-a-view) | `cargo test --locked --test interface_style --test plug_client --test plugin_placement --test plugin_examples` |
 | ORB-64 · [Repeat the author workflow](docs/decisions/interface-replacement.md) | `cargo test --locked --test interface_replacement --test plugin_examples --test plugin_kanban --test plug_test --test terminal_switch` |
+| ORB-80 · [Test a pinned board in two local profiles](docs/decisions/plugin-author-trial.md) | `cargo test --locked --test plug_sharing trial:: -- --nocapture` |
 | Standalone daemon and terminal handoff with per-client drafts | `cargo test --locked --test terminal_switch` |
 | ORB-05 · Native keybindings, host confirmation, thread tabs and per-client pane return | `cargo test --locked --test tmux_roundtrip` |
 | ORB-06 · Remote placement, dashboard summaries and offline recovery | `cargo test --locked --test host_tree` |

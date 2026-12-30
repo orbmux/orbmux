@@ -1,10 +1,10 @@
 # Plugin development and storage
 
-**ORB-65 through ORB-79 are complete.** [Resolve competing edits](../plugins.md#resolve-competing-edits), [edit shared records offline](../plugins.md#edit-shared-records-offline), [follow shared changes](../plugins.md#follow-shared-changes), [open a shared storage view](../plugins.md#open-a-shared-storage-view), [save local preferences](../plugins.md#save-local-preferences), [follow the offline guide](../plugin-authoring.md), [check plugin health](../plugins.md#check-plugin-health), [generate a plugin](../plugins.md#generate-a-local-plugin), [reload one approved local plugin](../plugins.md#reload-one-local-plugin), [preserve each view’s state](../plugins.md#keep-collapsed-columns-across-reload), [watch for saves](../plugins.md#watch-a-local-plugin), [replay an agent scenario](../plugins.md#replay-a-question-and-a-reconnect), [trace a key to its Lua registration](../plugins.md#trace-a-key-to-its-lua-registration), [try Lua in the client](../plugins.md#try-lua-in-the-client) or [debug a live plugin](../plugins.md#debug-a-live-plugin).
+**ORB-65 through ORB-79 are complete.** [Resolve competing edits](../plugins.md#resolve-competing-edits), [edit shared records offline](../plugins.md#edit-shared-records-offline), [follow shared changes](../plugins.md#follow-shared-changes), [open a shared storage view](../plugins.md#open-a-shared-storage-view), [save local preferences](../plugins.md#save-local-preferences), [follow the offline guide](../plugin-authoring.md), [check plugin health](../plugins.md#check-plugin-health), [generate a plugin](../plugins.md#generate-a-local-plugin), [reload one approved local plugin](../plugins.md#reload-one-local-plugin), [preserve each view’s state](../plugins.md#keep-collapsed-columns-across-reload), [watch for saves](../plugins.md#watch-a-local-plugin), [replay an agent scenario](../plugins.md#replay-a-question-and-a-reconnect), [trace a key to its Lua registration](../plugins.md#trace-a-key-to-its-lua-registration), [try Lua in the client](../plugins.md#try-lua-in-the-client) or [debug a live plugin](../plugins.md#debug-a-live-plugin). The [ORB-80 automated trial](../decisions/plugin-author-trial.md) passed at 50 and 120 columns. The independent author and second operator still need to verify the workflow with a published revision.
 
 Each task links to its proposal, implementation checklist and acceptance scenarios. **Yes** recommends maximum reasoning effort (`ultra`). **No** recommends the usual effort (`default`). Each checklist also marks the effort for individual steps.
 
-The phases give a suggested order. After ORB-69, project generation can proceed alongside debugging. After ORB-72, storage can proceed while the author guide is finished.
+The phases give a suggested order. After ORB-69, project generation can proceed alongside debugging. After ORB-72, storage can proceed while the author guide is finished. ORB-80 needs both the guide and the complete offline workflow.
 
 ## Save and reload
 
@@ -51,11 +51,19 @@ The phases give a suggested order. After ORB-69, project generation can proceed 
 | [ORB-78 · Queue offline data edits · Complete](../../openspec/changes/archive/2026-12-24-sync-offline-plugin-data/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-24-sync-offline-plugin-data/tasks.md) | [Edit offline, restart and reconnect without losing or duplicating a write.](../../openspec/changes/archive/2026-12-24-sync-offline-plugin-data/specs/plugin-offline-sync/spec.md) | ORB-77 | **Yes** (`ultra`) |
 | [ORB-79 · Resolve competing edits · Complete](../../openspec/changes/archive/2026-12-24-resolve-plugin-conflicts/proposal.md) · [Tasks](../../openspec/changes/archive/2026-12-24-resolve-plugin-conflicts/tasks.md) | [Review both versions or apply a bounded custom Lua merge.](../../openspec/changes/archive/2026-12-24-resolve-plugin-conflicts/specs/plugin-conflicts/spec.md) | ORB-78 | **Yes** (`ultra`) |
 
-## Verification
+## Independent author trial
 
-Run the following checks from the repository root.
+| Task | Acceptance scenarios | Start after | Max effort |
+| --- | --- | --- | --- |
+| [ORB-80 · Independent author trial pending](../../openspec/changes/verify-plugin-authoring/proposal.md) · [Tasks](../../openspec/changes/verify-plugin-authoring/tasks.md) | [Build a plugin from the guide and verify a pinned install in another profile.](../../openspec/changes/verify-plugin-authoring/specs/plugin-examples/spec.md) | ORB-74 and ORB-79 | **No** (`default`) |
+
+Run `cargo test --locked --test plug_sharing trial:: -- --nocapture` to repeat both widths. You can [package a local rehearsal](../decisions/plugin-author-trial.md#prepare-a-local-rehearsal) without publishing anything. The [participant worksheet](../plugin-trial.md) covers the evidence needed to close ORB-80.
+
+## Check the proposals
+
+Run these from the repository root. OpenSpec status tracks planning documents. The unchecked tasks track implementation and acceptance.
 
 ```sh
-cargo test --locked
+openspec status --change verify-plugin-authoring
 openspec validate --all --strict --no-interactive
 ```
