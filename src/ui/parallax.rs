@@ -354,6 +354,111 @@ impl Parallax {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::layout;
+
+    #[test]
+    fn orbit_preserves_the_silhouette_and_resets_the_foreground_at_gaps() {
+        let stage = Stage::fit(96, 30).unwrap();
+        let dark = RgbColor(24, 24, 24);
+        let light = RgbColor(224, 224, 224);
+        let draw = |fg, bg, indexed_bg| {
+            raster(&stage, 2., Palette::Blend { fg, bg, indexed_bg }, Some(40))
+        };
+        let night = draw(light, dark, None);
+        let day = draw(dark, light, None);
+        let indexed = draw(light, dark, Some(nearest(dark)));
+        let dots = |lines: &[String]| {
+            lines
+                .iter()
+                .flat_map(|s| s.chars().filter(|c| ('⠁'..='⣿').contains(c)))
+                .collect::<String>()
+        };
+        assert_ne!(night, day);
+        assert_eq!(dots(&night), dots(&day));
+        assert_eq!(dots(&night), dots(&indexed));
+        for (lines, prefix) in [(&night, "38;2;"), (&day, "38;2;"), (&indexed, "38;5;")] {
+            let text = lines.join("\n");
+            assert!(text.contains(prefix));
+            assert!(!text.contains("\x1b[48;"));
+            for run in text.split_whitespace() {
+                assert!(run.ends_with("\x1b[0m"), "{run:?}");
+                assert_eq!(run.matches("\x1b[0m").count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_color_matches_the_nearest_palette_entry_at_boundaries() {
+        let channels = [
+            0, 8, 13, 47, 48, 95, 115, 116, 155, 156, 195, 196, 235, 236, 255,
+        ];
+        for r in channels {
+            for g in channels {
+                for b in channels {
+                    let expected = (16..=255)
+                        .min_by_key(|&i| {
+                            let RgbColor(x, y, z) = fixed(i);
+                            let square = |a: u8, b| u32::from(a.abs_diff(b)).pow(2);
+                            square(r, x) + square(g, y) + square(b, z)
+                        })
+                        .unwrap();
+                    assert_eq!(nearest(RgbColor(r, g, b)), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn orbit_waits_for_continuous_focus_then_loops_without_replaying_the_intro() {
+        let start = Instant::now();
+        let mut mark = Parallax::new(Style::new());
+        mark.palette = Palette::Dim;
+        let mut draw = |ms, active: bool, visible| {
+            let now = start + Duration::from_millis(ms);
+            mark.begin_frame(None, active.then_some(now));
+            let mut rows = vec![String::new(); if visible { 13 } else { 10 }];
+            mark.paint(&mut rows, 76);
+            (rows, mark.deadline().map(|t| t - start))
+        };
+        let idle = draw(0, true, true);
+        assert_eq!(idle.1, Some(Duration::from_secs(10)));
+        assert_eq!(draw(9_999, true, true), idle);
+        let orbit = draw(12_125, true, true);
+        assert_ne!(orbit.0, idle.0);
+        assert_eq!(orbit.1, Some(Duration::from_micros(12_187_500)));
+        assert_ne!(draw(13_000, true, true).0, orbit.0);
+        assert_eq!(draw(22_125, true, true).0, orbit.0);
+        assert_eq!(draw(22_200, false, true), (idle.0.clone(), None));
+        assert_eq!(draw(30_000, true, true).0, idle.0);
+        assert_eq!(draw(39_999, true, false).1, None);
+        assert_eq!(draw(41_000, true, true).1, Some(Duration::from_secs(51)));
+    }
+
+    #[test]
+    fn orbit_stops_when_paint_is_skipped_or_the_palette_is_disabled() {
+        let start = Instant::now();
+        let mut mark = Parallax::new(Style::new());
+        mark.palette = Palette::Dim;
+        let blank = || vec![String::new(); 13];
+        mark.begin_frame(None, Some(start));
+        mark.paint(&mut blank(), 76);
+        mark.begin_frame(None, Some(start + Duration::from_secs(9)));
+        assert_eq!(mark.deadline(), None);
+        let later = start + Duration::from_secs(14);
+        mark.begin_frame(None, Some(later));
+        mark.paint(&mut blank(), 76);
+        assert_eq!(mark.deadline(), Some(later + Duration::from_secs(10)));
+        mark.reset();
+        mark.begin_frame(None, Some(later + Duration::from_secs(3)));
+        mark.paint(&mut blank(), 76);
+        assert_eq!(mark.deadline(), Some(later + Duration::from_secs(13)));
+        mark.palette = Palette::Off;
+        mark.begin_frame(None, Some(later + Duration::from_secs(14)));
+        let mut hidden = blank();
+        mark.paint(&mut hidden, 76);
+        assert_eq!(mark.deadline(), None);
+        assert!(hidden.iter().all(String::is_empty));
+    }
 
     #[test]
     fn stage_fits_both_dimensions_and_centers_with_room_to_spare() {

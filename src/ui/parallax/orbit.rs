@@ -260,3 +260,24 @@ impl Scene {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loop_joins_at_the_same_pose_and_light_with_the_moon_still_moving() {
+        let start = Scene::new(INTRO, Palette::Dim);
+        let before = Scene::new(INTRO + CYCLE - 1, Palette::Dim);
+        let end = Scene::new(INTRO + CYCLE, Palette::Dim);
+        assert_eq!(start.unfold, 1.);
+        assert_eq!(start.power, 1.);
+        assert!((start.tilt - end.tilt).abs() < 0.001);
+        assert!((start.cos - end.cos).abs() < 0.001);
+        assert!((start.moon[0] - before.moon[0]).abs() > 0.1);
+        for i in 0..3 {
+            assert!((start.moon[i] - end.moon[i]).abs() < 0.001);
+            assert!((start.light[i] - end.light[i]).abs() < 0.001);
+        }
+    }
+}
