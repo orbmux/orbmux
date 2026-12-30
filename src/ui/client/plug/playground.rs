@@ -718,6 +718,10 @@ pub(crate) fn run(args: Args) -> Result<()> {
             continue;
         }
         let result = match event::read()? {
+            Event::Resize(..) => {
+                terminal.resized();
+                continue;
+            }
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 if key.modifiers.contains(KeyModifiers::CONTROL) {
                     match key.code {
