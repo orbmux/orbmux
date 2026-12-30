@@ -247,6 +247,42 @@ fn accepts_single_answers_and_applies_or_declines_the_requested_permission_scope
 }
 
 #[test]
+fn retries_show_compaction_only_while_codex_is_compacting() {
+    let orb = scripted_orb();
+    orb.run(&["say", "Compaction retries"]);
+    let started = until(&orb, 8, |s| {
+        s["summary"]["activity"] == "Compacting context"
+    });
+    assert!(started["summary"]["context_used"].is_null());
+    assert_eq!(started["summary"]["context_limit"], 128000);
+
+    fs::write(orb.dir.join("work/step-retry"), "").unwrap();
+    until(&orb, 8, |s| {
+        s["summary"]["activity"] == "Compacting context · Reconnecting... 2/5"
+    });
+    fs::write(orb.dir.join("work/step-finish"), "").unwrap();
+    let done = finished(&orb, 1);
+    assert_eq!(done["summary"]["context_used"], 8000);
+    assert_eq!(done["turns"][0]["reply"], "First recovered");
+    let activity: Vec<_> = done["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "activity")
+        .map(|event| event["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        activity,
+        [
+            "Compacting context",
+            "Compacting context · Reconnecting... 2/5",
+            "Context compaction (completed)",
+            "Reconnecting... 1/5",
+        ]
+    );
+}
+
+#[test]
 fn retries_recover_and_fatal_disconnects_preserve_the_provider_diagnostic() {
     let orb = scripted_orb();
     orb.run(&["say", "Retry and recover"]);

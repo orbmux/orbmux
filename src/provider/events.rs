@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub enum Incoming {
     Event(ProviderEvent),
+    CompactionStarted,
     Finished {
         remaining: Vec<ProviderEvent>,
         outcome: ProviderEvent,
@@ -205,7 +206,8 @@ pub struct TurnEvents {
     // App Server retains a thread's original dynamic tools on resume.
     pub legacy_peer_turn: Option<String>,
     legacy_peer_message: Option<(String, crate::model::DirectedMessage)>,
-    compaction_item: Option<String>,
+    active_compaction: Option<String>,
+    completed_compactions: HashSet<String>,
     pub last_error: Option<Value>,
 }
 
@@ -220,7 +222,8 @@ impl TurnEvents {
             last_text_item: None,
             legacy_peer_turn: None,
             legacy_peer_message: None,
-            compaction_item: None,
+            active_compaction: None,
+            completed_compactions: HashSet::new(),
             last_error: None,
         }
     }
@@ -483,22 +486,49 @@ impl TurnEvents {
                 model: reading(&params, "toModel")?,
                 ..ReadingUpdate::default()
             })),
+            "item/started" if params["item"]["type"] == "contextCompaction" => {
+                let id = field(&params["item"], "id")?;
+                if self.active_compaction.as_deref() == Some(id)
+                    || self.completed_compactions.contains(id)
+                {
+                    return Ok(None);
+                }
+                self.active_compaction = Some(id.into());
+                return Ok(Some(Incoming::CompactionStarted));
+            }
             "item/started" | "item/completed" => {
                 self.item(&params["item"], method == "item/completed")?
             }
-            "thread/compacted" if self.compaction_item.is_none() => Some(clear_occupancy()),
+            "thread/compacted" if self.active_compaction.is_some() => {
+                self.finish_compaction("completed")
+            }
+            "thread/compacted" if self.completed_compactions.is_empty() => Some(clear_occupancy()),
             "error" => {
                 let error = &params["error"];
                 if params["willRetry"] == false {
                     self.last_error = Some(error.clone());
                 }
-                Some(ProviderEvent::Activity {
-                    text: field(error, "message")?.into(),
-                })
+                let message = field(error, "message")?;
+                let text = if params["willRetry"] == true && self.active_compaction.is_some() {
+                    format!("{COMPACTING} · {message}")
+                } else {
+                    message.into()
+                };
+                Some(ProviderEvent::Activity { text })
             }
             _ => None,
         };
         Ok(event.map(Incoming::Event))
+    }
+
+    // Both completion notifications can arrive after a fresh token reading.
+    // Only the first notification for a compaction should clear occupancy.
+    fn finish_compaction(&mut self, status: &str) -> Option<ProviderEvent> {
+        self.completed_compactions
+            .insert(self.active_compaction.take()?);
+        Some(ProviderEvent::Activity {
+            text: format!("Context compaction ({status})"),
+        })
     }
 
     fn message_text(&mut self, id: &str, text: &str, completed: bool) -> Option<String> {
@@ -613,6 +643,11 @@ impl TurnEvents {
 
     fn item(&mut self, item: &Value, completed: bool) -> Result<Option<ProviderEvent>> {
         let kind = field(item, "type")?;
+        let status = if completed {
+            item["status"].as_str().unwrap_or("completed")
+        } else {
+            "started"
+        };
         let detail = match kind {
             "agentMessage" | "plan" | "exitedReviewMode" if completed => {
                 return self.completed_message(item);
@@ -620,20 +655,18 @@ impl TurnEvents {
             "commandExecution" => field(item, "command")?,
             "fileChange" => "File changes",
             "mcpToolCall" | "dynamicToolCall" => field(item, "tool")?,
-            "contextCompaction" => {
+            "contextCompaction" if completed => {
                 let id = field(item, "id")?;
-                if self.compaction_item.as_deref() != Some(id) {
-                    self.compaction_item = Some(id.into());
-                    return Ok(Some(clear_occupancy()));
+                if self.active_compaction.as_deref() == Some(id) {
+                    return Ok(self.finish_compaction(status));
                 }
-                "Context compaction"
+                // Some servers only send the completed item.
+                return Ok(self
+                    .completed_compactions
+                    .insert(id.into())
+                    .then(clear_occupancy));
             }
             _ => return Ok(None),
-        };
-        let status = if completed {
-            item["status"].as_str().unwrap_or("completed")
-        } else {
-            "started"
         };
         if kind == "commandExecution" {
             return Ok(Some(ProviderEvent::Activity {
@@ -646,7 +679,9 @@ impl TurnEvents {
     }
 }
 
-fn clear_occupancy() -> ProviderEvent {
+pub(super) const COMPACTING: &str = "Compacting context";
+
+pub(super) fn clear_occupancy() -> ProviderEvent {
     ProviderEvent::Readings(ReadingUpdate {
         context_used: Some(None),
         context_percent: Some(None),
