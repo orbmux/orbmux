@@ -27,13 +27,7 @@ pub const RPC_PATH: &str = "/pairs/a2a";
 pub const PEER_AUTH: &str = "x-orbmux-peer-authorization";
 pub const ENDPOINT_PATH: &str = "/pairs/endpoint";
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Change {
-    pub first: String,
-    pub second: String,
-    pub paired: bool,
-}
+pub use orbmux_protocol::protocol::pairs::Change;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ManagedPair {

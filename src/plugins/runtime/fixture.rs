@@ -5,7 +5,7 @@ use super::{
     Plugin, Request, Source, Status, StatusCounts, Summary, TeamMember, View, canvas, dashboard,
     regions, source::SourceRoot, store,
 };
-use crate::{config::valid_id, server::excerpts::tail, ui::layout};
+use crate::{config::valid_id, protocol::excerpts::tail, ui::layout};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path, sync::Arc};

@@ -1,7 +1,7 @@
 use super::thread::Entry;
 use crate::model::lifecycle::{PendingRequest, RequestKind, Submission, failure_message};
 use crate::model::{Event, Input, Source, State, lifecycle::TurnOutcome};
-use crate::server::excerpts::verified_turns;
+use crate::protocol::excerpts::verified_turns;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 

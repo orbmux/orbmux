@@ -3,6 +3,7 @@ mod public_protocol;
 
 use crate::{
     a2a::{pairs, status_remote, test_requests, transport},
+    api,
     catalog::{ParkDraft, Session, SessionName},
     config::{Config, address_parts},
     hosts::{self, Placement},
@@ -12,7 +13,7 @@ use crate::{
     runtime::{Runtime, storage_error},
     sessions::{archive, delete, directory},
     worktrees::{
-        feature::{Binding, CheckoutCommand, saved_checkout},
+        feature::{Binding, execute_checkout, saved_checkout},
         git::{self, Checkout},
     },
 };
@@ -24,21 +25,13 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 
 pub(crate) type HttpError = (StatusCode, String);
 
-pub fn http_client() -> Result<Client> {
-    Ok(Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .build()?)
-}
-
+pub use orbmux_protocol::protocol::http_client;
 pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
@@ -212,6 +205,7 @@ async fn control(
             .thread_provider(std::mem::take(settings))
             .map_err(http_error)?;
     }
+    host.policy.check(&action).map_err(http_error)?;
     let stop = host.lock().control(key, action).map_err(http_error)?;
     if let Some(stop) = stop {
         stop.closed().await;
@@ -248,7 +242,7 @@ async fn preview_commands(
     headers: HeaderMap,
     Json(draft): Json<ParkDraft>,
 ) -> Result<Json<commands::Menu>, HttpError> {
-    placement.validate(&host.config, &headers)?;
+    hosts::validate_placement(&placement, &host.config, &headers)?;
     let refresh = refresh_commands(&headers);
     if let Some(target) = &placement.host
         && target != host.config.host()
@@ -387,7 +381,7 @@ async fn park(
     headers: HeaderMap,
     Json(draft): Json<ParkDraft>,
 ) -> std::result::Result<Json<ThreadSummary>, HttpError> {
-    placement.validate(&host.config, &headers)?;
+    hosts::validate_placement(&placement, &host.config, &headers)?;
     if let Some(target) = &placement.host
         && target != host.config.host()
     {
@@ -430,7 +424,7 @@ async fn park(
 async fn checkout(
     State(host): State<Arc<Runtime>>,
     Query(selection): Query<Selection>,
-    Json(command): Json<CheckoutCommand>,
+    Json(command): Json<api::checkout::CheckoutCommand>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     let key = selection.thread.as_ref().unwrap_or(&host.config.thread);
     let (directory, root) = {
@@ -451,7 +445,7 @@ async fn checkout(
             Some(root) => saved_checkout(&directory, &root)?,
             None => git::reuse(&directory)?,
         };
-        command.run(&directory)
+        execute_checkout(command, &directory)
     })
     .await?
     .map(Json)
@@ -542,19 +536,41 @@ async fn rename_session(
     })
 }
 
-pub async fn serve(config: Config) -> Result<()> {
+async fn operator_info(
+    State(host): State<Arc<Runtime>>,
+    headers: HeaderMap,
+) -> Result<Json<api::OperatorInfo>, HttpError> {
+    authenticate(&headers, &host.config.control_token)?;
+    Ok(Json(api::OperatorInfo {
+        version: api::OPERATOR_VERSION,
+        thread: host.config.thread.clone(),
+        provider: host.config.provider,
+        workspace: host.config.workspace.clone(),
+        has_children: !host.config.children.is_empty(),
+        ancestors: host
+            .config
+            .parent
+            .iter()
+            .flat_map(|p| p.path.iter().cloned())
+            .collect(),
+    }))
+}
+
+pub async fn serve(config: Config, policy: crate::daemon_config::Policy) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .context("listening for orb traffic")?;
     let client = http_client()?;
-    let host = Arc::new(Runtime::open(config)?);
+    let mut runtime = Runtime::open(config)?;
+    runtime.policy = policy;
+    let host = Arc::new(runtime);
     eprintln!(
         "{} listening on {} (pid {})",
         host.config.thread,
         host.config.listen,
         std::process::id()
     );
-    let app = Router::new()
+    let operator = Router::new()
         .route("/status", get(status))
         .route(excerpts::PATH, get(excerpts::read))
         .route(commands::PATH, get(commands).post(invoke_command))
@@ -562,6 +578,22 @@ pub async fn serve(config: Config) -> Result<()> {
         .route("/control/respond", post(respond))
         .route("/checkout", post(checkout))
         .route("/pairs/members", get(pairs::members))
+        .route_layer(axum::middleware::from_fn_with_state(
+            host.clone(),
+            hosts::route_thread,
+        ))
+        .route("/threads", get(list).post(park))
+        .route(commands::PREVIEW_PATH, post(preview_commands))
+        .route("/pairs", post(pairs::change))
+        .route("/hosts", get(hosts::panels))
+        .route("/sessions", get(list_sessions).post(create_session))
+        .route("/sessions/lookup", get(lookup_session))
+        .route(RENAME_SESSION_PATH, post(rename_session))
+        .route(directory::PATH, post(directory::apply))
+        .route(archive::PATH, post(archive::apply))
+        .route("/sessions/delete", post(delete::endpoint))
+        .route(delete::PATH, post(delete::endpoint));
+    let app = Router::new()
         .route(pairs::ENDPOINT_PATH, post(pairs::endpoint))
         .route(pairs::RPC_PATH, post(transport::rpc))
         .route(test_requests::MAILBOX, post(test_requests::mailbox))
@@ -579,17 +611,8 @@ pub async fn serve(config: Config) -> Result<()> {
             host.clone(),
             hosts::route_thread,
         ))
-        .route("/threads", get(list).post(park))
-        .route(commands::PREVIEW_PATH, post(preview_commands))
-        .route("/pairs", post(pairs::change))
-        .route("/hosts", get(hosts::panels))
-        .route("/sessions", get(list_sessions).post(create_session))
-        .route("/sessions/lookup", get(lookup_session))
-        .route(RENAME_SESSION_PATH, post(rename_session))
-        .route(directory::PATH, post(directory::apply))
-        .route(archive::PATH, post(archive::apply))
-        .route("/sessions/delete", post(delete::endpoint))
-        .route(delete::PATH, post(delete::endpoint))
+        .merge(operator.clone())
+        .nest(api::OPERATOR, operator.route(api::INFO, get(operator_info)))
         .route(delete::STEP_PATH, post(delete::members))
         .merge(transport::routes())
         .nest("/api/v1", public_protocol::routes(host.clone()))

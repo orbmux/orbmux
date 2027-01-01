@@ -1,7 +1,7 @@
 //! A plugin grant names one immutable storage destination. The authority
 //! retains namespace ownership independently of revocable bearer tokens.
 use super::{Access, Config, Operation, Preset, Scope, valid_id};
-use crate::{model::now, plugins::config::git_source, store::write_snapshot, workspaces};
+use crate::{git_source::git_source, model::now, snapshot::write_snapshot, workspaces};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,24 +17,24 @@ const DAY: u64 = 86_400;
 const YEAR: u64 = 365 * DAY;
 
 #[derive(Default, clap::Args)]
-pub(crate) struct Options {
+pub struct Options {
     /// Plugin data only. Reviewed local:UUID, personal:UUID or git:URL source.
     #[arg(long)]
-    pub(crate) source: Option<String>,
+    pub source: Option<String>,
     /// Plugin data only. Storage namespace on this daemon or workspace.
     #[arg(long)]
-    pub(crate) namespace: Option<String>,
+    pub namespace: Option<String>,
     /// Also allow this source to use an existing source's namespace.
     #[arg(long)]
-    pub(crate) share: bool,
+    pub share: bool,
     /// Plugin grant lifetime in seconds (default 86400, maximum 31536000).
     #[arg(long)]
-    pub(crate) ttl: Option<u64>,
+    pub ttl: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Binding {
+pub struct Binding {
     pub daemon_id: Uuid,
     pub scope: String,
     pub workspace_id: Option<Uuid>,
@@ -54,7 +54,7 @@ fn valid_source(source: &str) -> bool {
     }
 }
 
-pub(crate) fn plugin_only(operations: &BTreeSet<Operation>) -> bool {
+pub fn plugin_only(operations: &BTreeSet<Operation>) -> bool {
     operations.contains(&Operation::Discovery)
         && operations.contains(&Operation::PluginRead)
         && operations
@@ -64,7 +64,7 @@ pub(crate) fn plugin_only(operations: &BTreeSet<Operation>) -> bool {
 
 // Expired credentials must stay listable and revocable. Check expiration
 // separately when accessing a destination.
-pub(super) fn valid_access(access: &Access, preset: Preset) -> bool {
+pub fn valid_access(access: &Access, preset: Preset) -> bool {
     match &access.plugin_data {
         None => {
             !matches!(access.scope, Scope::Daemon)
@@ -93,13 +93,13 @@ impl Binding {
             }
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(self.well_formed(), "Invalid plugin storage destination");
         ensure!(now() < self.expires_at, "Plugin data grant expired");
         Ok(())
     }
 
-    pub(crate) fn current(&self, config: &Config) -> Result<()> {
+    pub fn current(&self, config: &Config) -> Result<()> {
         self.validate()?;
         let authority = Authority::load(config)?.context("Plugin authority unavailable")?;
         ensure!(
@@ -126,7 +126,7 @@ impl Binding {
 
     // Only the daemon and scope identities plus the explicitly reviewed
     // namespace select the data. A token rotation keeps access to that store.
-    pub(crate) fn directory(&self, config: &Config) -> std::path::PathBuf {
+    pub fn directory(&self, config: &Config) -> std::path::PathBuf {
         let target = format!(
             "{}\0{}\0{}\0{}",
             self.daemon_id,
@@ -177,7 +177,7 @@ impl Authority {
 }
 
 impl Options {
-    pub(super) fn issue(
+    pub fn issue(
         self,
         config: &Config,
         lock: &File,

@@ -1,4 +1,4 @@
-use super::{Command, CommandContext, Connection, Menu, Provider, codex};
+use super::{CommandContext, Connection, Menu};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::json;
@@ -65,20 +65,6 @@ impl Defaults {
             effort: config["model_reasoning_effort"].as_str().map(str::to_owned),
             tier: config["service_tier"].as_str().map(str::to_owned),
         })
-    }
-}
-
-impl CommandContext {
-    pub(super) fn needs_codex_defaults(&self) -> bool {
-        self.model.is_none() || self.effort.is_none() || self.service_tier.is_none()
-    }
-
-    pub(crate) fn builtins(&self, available: bool) -> Menu {
-        if available && self.provider == Provider::Codex {
-            Models::default().menu(self)
-        } else {
-            Menu::directory_only(self.provider)
-        }
     }
 }
 
@@ -198,43 +184,10 @@ impl Models {
             .filter(|m| !m.hidden || model.as_ref() == Some(&m.model))
             .map(|m| m.model.clone())
             .collect();
-        let mut commands = vec![
-            Command {
-                name: "effort".into(),
-                description: "Set reasoning effort for this thread".into(),
-                choices: Some(efforts),
-                current: effort,
-            },
-            Command {
-                name: "model".into(),
-                description: "Choose this thread’s Codex model".into(),
-                choices: Some(choices),
-                current: model,
-            },
-        ];
-        if let Some(tier) = &fast_tier {
-            let enabled = service_tier == Some(tier.as_str()) || service_tier == Some("fast");
-            commands.push(Command {
-                name: "fast".into(),
-                description: "Use the model’s Fast service tier".into(),
-                choices: Some(vec!["on".into(), "off".into()]),
-                current: (settings_known || context.service_tier.is_some())
-                    .then(|| if enabled { "on" } else { "off" }.into()),
-            });
-        }
-        commands.extend(codex::COMMANDS.iter().map(|&(name, description)| Command {
-            name: name.into(),
-            description: description.into(),
-            choices: None,
-            current: (name == "plan").then(|| {
-                if context.plan_mode == Some(true) {
-                    "on"
-                } else {
-                    "off"
-                }
-                .into()
-            }),
-        }));
-        Menu::new(Provider::Codex, commands, fast_tier)
+        let fast = fast_tier.as_deref().and_then(|tier| {
+            (settings_known || context.service_tier.is_some())
+                .then_some(service_tier == Some(tier) || service_tier == Some("fast"))
+        });
+        context.codex_menu(model, choices, effort, efforts, fast_tier, fast)
     }
 }

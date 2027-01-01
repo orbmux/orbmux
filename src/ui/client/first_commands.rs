@@ -54,7 +54,7 @@ pub(super) fn host_default(
             hosts.iter().find(|h| h.host == name)?.default_provider
         }
         Some(_) => Some(config.provider),
-        None => config.children.is_empty().then_some(config.provider),
+        None => (!config.has_children).then_some(config.provider),
     }
 }
 
@@ -80,7 +80,7 @@ impl ClientWindow {
         let (_, settings, suggested) = draft.placement();
         // A dashboard can suggest a remote host. Only discover or run commands
         // there after the operator has confirmed the choice for this draft.
-        let host = if config.children.is_empty() {
+        let host = if !config.has_children {
             suggested.or_else(|| Some(config.host().into()))
         } else {
             suggested.filter(|name| Some(name) == confirmed_host.as_ref())

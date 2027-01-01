@@ -1062,11 +1062,7 @@ impl ClientWindow {
             last_session: None,
             list_mode: ListMode::Active,
             sessions: Sessions::default(),
-            ancestors: config
-                .parent
-                .as_ref()
-                .map(|p| p.path.clone())
-                .unwrap_or_default(),
+            ancestors: config.ancestors.clone(),
             notice: String::new(),
             connection_error: String::new(),
         }
@@ -1808,7 +1804,7 @@ impl ClientWindow {
                         .map(|p| {
                             let detail = if !p.online {
                                 " (unavailable)"
-                            } else if p.host == config.host() {
+                            } else if p.host == config.host() && !config.via_profile {
                                 " (this machine)"
                             } else {
                                 ""
@@ -2361,7 +2357,7 @@ impl ClientWindow {
             name: name.clone(),
             directory: directory.clone(),
             provider: ProviderSettings::default(),
-            host: host.or_else(|| config.children.is_empty().then(|| config.host().into())),
+            host: host.or_else(|| (!config.has_children).then(|| config.host().into())),
         });
         self.screen = Screen::New {
             session,
@@ -2713,7 +2709,7 @@ impl ClientWindow {
                         }
                     } else {
                         let send = key.code == Key::Enter;
-                        if !config.children.is_empty()
+                        if config.has_children
                             && let Screen::New { picker, draft, .. } = &mut self.screen
                         {
                             check_text(&draft.text())?;
@@ -2981,7 +2977,7 @@ fn compose_frame(
     }
     let text = draft.text();
     let (_, settings, chosen) = draft.placement();
-    let local = config.children.is_empty();
+    let local = !config.has_children;
     let provider = super::provider::description(
         &settings,
         menu.and_then(|m| m.default_provider)
@@ -3159,6 +3155,7 @@ pub async fn run_view(
         }
         // A dedicated local reader gives a new tmux split the thread's saved cwd.
         if let Screen::Thread(reader) = &app.screen
+            && !config.via_profile
             && reader.data.summary.execution_host == config.host()
             && let Some(path) = &reader.data.working_directory
             && let Err(error) = std::env::set_current_dir(path)

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct MeshConfig {
+pub struct MeshConfig {
     pub id: Uuid,
     #[serde(default)]
     pub links: Vec<Link>,
@@ -20,7 +20,7 @@ pub(crate) struct MeshConfig {
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Link {
+pub struct Link {
     pub host: String,
     pub id: Uuid,
     pub address: SocketAddr,
@@ -28,7 +28,7 @@ pub(crate) struct Link {
 }
 
 impl MeshConfig {
-    pub(crate) fn prepare(
+    pub fn prepare(
         &mut self,
         host: &str,
         listener: SocketAddr,
@@ -59,7 +59,7 @@ impl MeshConfig {
 }
 
 impl Link {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(valid_id(&self.host), "invalid mesh host");
         ensure!(!self.id.is_nil(), "a mesh link requires a non-nil ID");
         ensure!(
@@ -73,7 +73,7 @@ impl Link {
         Ok(())
     }
 
-    pub(crate) fn token(&self) -> Result<String> {
+    pub fn token(&self) -> Result<String> {
         integrations::read_token(&self.grant_file)
     }
 }

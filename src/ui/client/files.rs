@@ -121,7 +121,8 @@ fn reference(path: &str, suffix: &str) -> String {
 impl ClientWindow {
     fn file_context(&self, config: &Config) -> Option<(&drafts::View, &Path)> {
         let view = self.composer()?;
-        if !view.live()
+        if config.via_profile
+            || !view.live()
             || !matches!(view.vim_mode(), None | Some("INSERT"))
             || !view.selection().is_empty()
         {

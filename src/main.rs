@@ -1,16 +1,20 @@
-mod a2a;
 mod api;
-mod bindings;
-mod catalog;
-mod config;
+mod connection;
+use connection as config;
 mod daemon;
 mod editor;
-mod events;
-mod hosts;
-mod integrations;
-mod mesh;
-mod offline;
 use orbmux_core as model;
+use orbmux_protocol::{
+    bindings, catalog, hosts, integrations, mesh, protocol, provider, questions, sessions,
+    snapshot as store,
+};
+mod a2a {
+    pub use orbmux_protocol::protocol::pairs;
+}
+mod workspaces {
+    pub use crate::ui::workspaces::{Browser, Choice};
+    pub use orbmux_protocol::workspaces::Projects;
+}
 mod plugins {
     pub const API_VERSION: u32 = 1;
     pub const BUNDLED_DASHBOARD_ID: &str = "bundled/dashboard";
@@ -28,32 +32,19 @@ mod plugins {
     pub mod git;
     pub mod graph;
     pub mod leases;
-    pub mod lua;
+    pub use orbmux_protocol::lua;
     pub mod manager;
     pub mod paths;
-    pub mod review;
+
     pub mod runtime;
     pub mod store;
     pub mod trust;
 }
-mod provider;
 mod public_cli;
-mod questions;
-mod runtime;
-mod server;
-mod sessions {
-    pub mod archive;
-    pub mod delete;
-    pub mod directory;
-}
-mod store;
 mod tmux;
 mod ui;
-mod worker;
-mod workspaces;
 mod worktrees {
-    pub mod feature;
-    pub mod git;
+    pub use orbmux_protocol::checkout as git;
 }
 
 use anyhow::{Result, ensure};
@@ -72,8 +63,12 @@ struct Cli {
     /// Start a dashboard without loading client Lua or plugins.
     #[arg(long, global = true)]
     clean: bool,
+    /// Use a connection profile or a legacy local orb.json.
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Attach to a running daemon using a private operator profile. Never start a local orb.
+    #[arg(long, value_name = "PROFILE", conflicts_with = "config")]
+    connect: Option<PathBuf>,
     /// Select a thread by its stable address, overriding buffer and project bindings.
     #[arg(long, global = true, value_name = "ORB/ID")]
     thread: Option<String>,
@@ -114,9 +109,9 @@ enum Action {
         #[command(subcommand)]
         action: tmux::Action,
     },
-    /// Run the owning orb on this machine.
+    /// Run the sibling orbmuxd with a legacy local orb.json.
     Serve,
-    /// Start the local orb in the background, or reuse its running daemon.
+    /// Start or reuse the local orbmuxd for a legacy orb.json.
     Start,
     /// Browse live threads, park a draft, reply, and review results in the terminal.
     #[command(visible_alias = "attach")]
@@ -157,7 +152,7 @@ enum Action {
         request_id: Option<Uuid>,
     },
     #[command(flatten)]
-    Checkout(worktrees::feature::CheckoutCommand),
+    Checkout(protocol::checkout::CheckoutCommand),
     /// Send this thread's saved draft to the worker.
     Send,
     /// Choose the provider and optional model for a thread before its first turn.
@@ -218,8 +213,19 @@ enum Action {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let command = cli.command.unwrap_or(Action::Dashboard { directory: None });
+    let connect_only = cli.connect.is_some();
+    let selected = cli.connect.or(cli.config);
+    if connect_only {
+        ensure!(
+            !matches!(
+                command,
+                Action::Serve | Action::Start | Action::Integration(_) | Action::Plug(_)
+            ),
+            "--connect is for operator commands and the dashboard"
+        );
+    }
     if let Action::Public(action) = command {
-        return match public_cli::run(action, cli.config, cli.thread).await {
+        return match public_cli::run(action, selected, cli.thread, connect_only).await {
             Ok(()) => Ok(()),
             Err(error) => error.exit(),
         };
@@ -228,7 +234,7 @@ async fn main() -> Result<()> {
         ensure!(cli.thread.is_none(), "--thread does not apply to plug");
         return plugins::cli::run(args);
     }
-    let path = match cli.config {
+    let path = match selected {
         Some(path) => path,
         None => config::default_path()?,
     };
@@ -254,13 +260,25 @@ async fn main() -> Result<()> {
             "--thread applies to actions on an existing thread"
         );
     }
+    if matches!(
+        command,
+        Action::Serve | Action::Start | Action::Integration(_)
+    ) {
+        ensure!(
+            config::profile(&path)?.is_none(),
+            "a connection profile only attaches to a running daemon. Use orbmuxd on the execution host"
+        );
+    }
     if let Action::Integration(action) = command {
-        return integrations::run(&Config::load_identity(&path)?, action);
+        return integrations::run(
+            &orbmux_protocol::config::Config::load_identity(&path)?,
+            action,
+        );
     }
-    let config = Config::load(&path)?;
     if matches!(command, Action::Serve) {
-        return server::serve(config).await;
+        return daemon::serve(&path);
     }
+    let config = Config::load(&path, connect_only).await?;
     let api = api::Api::new(&config)?;
     let request = match command {
         Action::Public(_) | Action::Plug(_) | Action::Integration(_) => unreachable!(),

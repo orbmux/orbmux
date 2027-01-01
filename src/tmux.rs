@@ -87,7 +87,7 @@ async fn sync_window(config: &Config, window: &str) -> Result<()> {
     if key.is_empty() {
         return Ok(());
     }
-    let owner = Config::load(Path::new(&display(window, "#{@orbmux-owner}")?))?;
+    let owner = Config::load(Path::new(&display(window, "#{@orbmux-owner}")?), false).await?;
     let name = display(window, "#{window_name}")?;
     api::body(
         Api::new(&owner)?
@@ -299,7 +299,7 @@ async fn picker(api: &Api<'_>, config: &Config, local: &Path, viewer: &Viewer) -
     let labels: Vec<_> = hosts
         .iter()
         .map(|h| {
-            if h == me {
+            if h == me && !config.via_profile {
                 format!("{me} (this machine)")
             } else {
                 h.clone()

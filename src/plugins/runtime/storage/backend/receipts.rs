@@ -11,14 +11,14 @@ const WINDOW: u64 = 7 * 86400;
 const SKEW: u64 = 300;
 const CAPACITY: usize = 4096;
 
-pub(crate) struct Attempt<'a> {
+pub struct Attempt<'a> {
     pub binding: &'a Binding,
     pub operation_id: Uuid,
     pub issued_at: u64,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum Failure {
+pub enum Failure {
     Expired,
     Mismatch,
     Rejected(&'static str),
@@ -43,7 +43,7 @@ struct Receipt {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Ledger {
+pub struct Ledger {
     // Even if the clock moves backwards we cannot admit a request whose
     // proof might have been pruned on an earlier publication.
     retired_through: u64,

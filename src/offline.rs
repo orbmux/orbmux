@@ -1,44 +1,11 @@
 //! Operator policy and durable outbound queue records. Prompt bodies
 //! stay in the private catalog until delivery, cancellation or expiry.
-use crate::{
-    config::{address_parts, valid_id},
-    model::check_text,
-};
+use crate::{config::address_parts, model::check_text};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Policy {
-    #[default]
-    Review,
-    Auto,
-    Reject,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(crate) struct Settings {
-    default: Policy,
-    #[serde(deserialize_with = "host_policies")]
-    hosts: BTreeMap<String, Policy>,
-}
-
-fn host_policies<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, Policy>, D::Error> {
-    let hosts = BTreeMap::<String, Policy>::deserialize(d)?;
-    if !hosts.keys().all(|host| valid_id(host)) {
-        return Err(serde::de::Error::custom("invalid offline policy host"));
-    }
-    Ok(hosts)
-}
-
-impl Settings {
-    pub(crate) fn policy(&self, host: &str) -> Policy {
-        self.hosts.get(host).copied().unwrap_or(self.default)
-    }
-}
+pub(crate) use orbmux_protocol::offline::{Policy, Settings};
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]

@@ -9,17 +9,9 @@ use crate::{
     store::Store,
 };
 use axum::{Json, extract::State, http::HeaderMap};
-use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const PATH: &str = "/sessions/archive";
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Change {
-    pub session: String,
-    pub archived: bool,
-}
+pub use orbmux_protocol::sessions::archive::*;
 
 /// Direct placement on an execution orb can predate registration on the owner.
 /// Adopt those session keys once, preserving any owner name or archive decision.

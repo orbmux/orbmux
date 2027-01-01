@@ -1,6 +1,6 @@
 //! Lua handles stay in their owner's VM. The plugin worker owns all I/O.
 //! Reads during drawing and watch callbacks see only the last snapshot.
-pub(crate) mod backend;
+pub(crate) use orbmux_protocol::backend;
 mod direct;
 pub(crate) mod identity;
 pub(crate) mod offline;
@@ -14,7 +14,7 @@ use super::{
     Access, Graph, Identity, Plugin, Roots, Source, Worker, buffers, diagnostics, exposed,
     instances::Instance, lua, payload, trust,
 };
-use backend::{Backend, Commit, Record, Snapshot};
+use backend::{Backend, Commit, MAX_WATCH_KEYS, Record, Snapshot};
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, SerializeOptions, Table, Value};
 use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const MAX_WATCHES: usize = 32;
-pub(crate) const MAX_WATCH_KEYS: usize = 8;
 const MAX_WRITES: usize = 8;
 pub(super) const INTERVAL: Duration = Duration::from_millis(200);
 const UNAVAILABLE: &str = "Storage unavailable in this context";

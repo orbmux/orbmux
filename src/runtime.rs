@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 pub struct Runtime {
     pub config: Config,
+    pub policy: crate::daemon_config::Policy,
     pub hosts: crate::hosts::HostTree,
     pub(crate) events: Arc<crate::events::Events>,
     pub(crate) placement_joins: crate::a2a::status::PlacementJoins,
@@ -401,6 +402,7 @@ impl Runtime {
             command_cache: Default::default(),
             deletion_prompts: Default::default(),
             config,
+            policy: Default::default(),
             threads: Mutex::new(Threads {
                 store,
                 active: HashMap::new(),
@@ -507,18 +509,55 @@ impl Runtime {
         }
     }
 
-    fn start_ready(self: &Arc<Self>, tasks: &mut JoinSet<Result<()>>) {
+    async fn start_ready(self: &Arc<Self>, tasks: &mut JoinSet<Result<()>>) {
         let at = now();
-        let ready: Vec<_> = self
-            .lock()
-            .store
-            .data
-            .threads
-            .values()
-            .filter(|state| state.ready(at))
-            .map(|state| state.thread.clone())
-            .collect();
-        for key in ready {
+        let (slots, mut ready) = {
+            let threads = self.lock();
+            let slots = self.policy.slots(threads.active.len());
+            if slots == 0 {
+                return;
+            }
+            let ready: Vec<_> = threads
+                .store
+                .data
+                .threads
+                .values()
+                .filter(|state| state.ready(at))
+                .map(|state| crate::daemon_config::Candidate {
+                    thread: state.thread.clone(),
+                    provider: state
+                        .provider_settings
+                        .provider
+                        .unwrap_or(self.config.provider),
+                    manual: state
+                        .inbox
+                        .iter()
+                        .any(|i| i.source == crate::model::Source::User),
+                    priority: 0,
+                })
+                .collect();
+            (slots, ready)
+        };
+        if ready.len() > slots && self.policy.has_plugins() {
+            // A slow Lua callback must not occupy a worker serving the operator.
+            let host = self.clone();
+            ready = match tokio::task::spawn_blocking(move || {
+                host.policy.order(&mut ready);
+                ready
+            })
+            .await
+            {
+                Ok(ordered) => ordered,
+                Err(error) => {
+                    eprintln!("scheduling plugins failed: {error}");
+                    return;
+                }
+            };
+        }
+        // Only this supervisor creates claims. Recheck readiness after
+        // evaluating policy because the operator may have intervened.
+        for candidate in ready.into_iter().take(slots) {
+            let key = candidate.thread;
             let claimed = self.lock().claim(&key, self.config.provider);
             match claimed {
                 Ok(Some(launch)) => {
@@ -536,7 +575,7 @@ impl Runtime {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = ticks.tick() => self.start_ready(&mut tasks),
+                _ = ticks.tick() => self.start_ready(&mut tasks).await,
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     done.context("provider supervisor task failed")??;
                 }

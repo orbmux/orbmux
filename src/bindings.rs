@@ -7,14 +7,14 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-pub(crate) fn valid_key(key: &str) -> bool {
+pub fn valid_key(key: &str) -> bool {
     key.len() == 64
         && key
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-pub(crate) fn pinned_thread(pin: &str) -> Option<&str> {
+pub fn pinned_thread(pin: &str) -> Option<&str> {
     let (thread, hash) = pin.split_once('@')?;
     address_parts(thread).ok()?;
     valid_key(hash).then_some(thread)
@@ -29,21 +29,21 @@ struct Mapping {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Bindings {
+pub struct Bindings {
     // Unlike the WAL checkpoint, this identity survives every save.
     origin: Uuid,
     projects: Vec<Mapping>,
 }
 
 impl Bindings {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             origin: Uuid::new_v4(),
             projects: Vec::new(),
         }
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(!self.origin.is_nil(), "missing binding origin");
         // Preserve duplicates on decode so ambiguity cannot silently choose
         // a different target by JSON map order.
@@ -59,21 +59,21 @@ impl Bindings {
         Ok(())
     }
 
-    pub(crate) fn get(&self, key: &str) -> Option<&str> {
+    pub fn get(&self, key: &str) -> Option<&str> {
         self.projects
             .iter()
             .find(|row| row.project == key)
             .map(|row| row.binding.as_str())
     }
 
-    pub(crate) fn update(&mut self, project: String, pin: Option<String>) {
+    pub fn update(&mut self, project: String, pin: Option<String>) {
         self.projects.retain(|row| row.project != project);
         if let Some(binding) = pin {
             self.projects.push(Mapping { project, binding });
         }
     }
 
-    pub(crate) fn pin(
+    pub fn pin(
         &self,
         config: &Config,
         thread: &str,

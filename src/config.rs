@@ -1,7 +1,7 @@
 use crate::{
     hosts::{ChildLink, ParentLink},
+    model::Provider,
     model::{ProviderSettings, review::check_review_name},
-    provider::{Provider, zcode_app_server},
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -58,13 +58,17 @@ fn default_workspace() -> PathBuf {
     PathBuf::from("$HOME")
 }
 
-pub fn default_path() -> Result<PathBuf> {
+pub fn root() -> Result<PathBuf> {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
         .context("set --config or XDG_CONFIG_HOME to locate the orb configuration")?;
-    Ok(dir.join("orbmux/orb.json"))
+    Ok(dir)
+}
+
+pub fn default_path() -> Result<PathBuf> {
+    Ok(root()?.join("orbmux/orb.json"))
 }
 
 pub fn address_parts(address: &str) -> Result<(&str, &str)> {
@@ -138,7 +142,7 @@ impl Config {
 
     /// Validate the local orb identity and credentials without requiring a
     /// functioning worker or checkout. Revocation must survive a moved checkout.
-    pub(crate) fn load_identity(path: &Path) -> Result<Self> {
+    pub fn load_identity(path: &Path) -> Result<Self> {
         let path = path
             .canonicalize()
             .with_context(|| format!("locating orb config at {}", path.display()))?;
@@ -146,8 +150,13 @@ impl Config {
             .parent()
             .context("config needs a directory")?
             .to_owned();
-        let mut config: Self =
+        let config: Self =
             serde_json::from_slice(&fs::read(&path)?).context("reading orb config")?;
+        config.validate(directory)
+    }
+
+    pub fn validate(self, directory: PathBuf) -> Result<Self> {
+        let mut config = self;
         let (host, _) = address_parts(&config.thread)?;
         if let Some(mesh) = &mut config.mesh {
             mesh.prepare(host, config.listen, &config.children, &directory)?;
@@ -232,16 +241,24 @@ impl Config {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        let mut config = Self::load_identity(path)?;
+        Self::load_identity(path)?.prepare()
+    }
+
+    pub fn prepare(self) -> Result<Self> {
+        let mut config = self;
         config.worker = config.worker_for(config.provider)?;
         ensure!(
             config.worker.first().is_some_and(|s| !s.is_empty()),
             "worker must contain an executable"
         );
-        if let Ok(relative) = config.workspace.strip_prefix("$HOME") {
+        if let Ok(relative) = config
+            .workspace
+            .strip_prefix("$HOME")
+            .or_else(|_| config.workspace.strip_prefix("~"))
+        {
             let home = std::env::var_os("HOME")
                 .filter(|value| !value.is_empty())
-                .context("set HOME or configure workspace in orb.json")?;
+                .context("set HOME or configure the worker workspace")?;
             config.workspace = PathBuf::from(home).join(relative);
         }
         config.workspace = config
@@ -255,4 +272,11 @@ impl Config {
         );
         Ok(config)
     }
+}
+
+pub fn zcode_app_server(argv: &[String]) -> bool {
+    matches!(
+        argv.get(1).map(String::as_str),
+        Some("app-server" | "agent-server")
+    )
 }

@@ -12,7 +12,7 @@ use crate::{
     },
     mesh::{EXPECTED, Link, Node},
     plugins::store,
-    server::http_client,
+    protocol::http_client,
 };
 use reqwest::{RequestBuilder, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};

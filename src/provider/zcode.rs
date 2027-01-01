@@ -461,12 +461,7 @@ impl TurnOutput {
     }
 }
 
-pub(crate) fn app_server_command(argv: &[String]) -> bool {
-    matches!(
-        argv.get(1).map(String::as_str),
-        Some("app-server" | "agent-server")
-    )
-}
+use orbmux_protocol::config::zcode_app_server as app_server_command;
 
 pub(super) async fn run<F: Future<Output = Result<Option<Uuid>>>>(
     command: &[String],

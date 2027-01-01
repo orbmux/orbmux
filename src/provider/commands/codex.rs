@@ -9,39 +9,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path};
 
-pub(super) const COMMANDS: &[(&str, &str)] = &[
-    ("status", "Show this thread’s settings and context usage"),
-    (
-        "plan",
-        "Enable plan mode, add a planning prompt, or type off",
-    ),
-    (
-        "review",
-        "Review changes, a base branch, a commit, or custom instructions",
-    ),
-    ("compact", "Compact this conversation’s context"),
-    (
-        "diff",
-        "View staged and unstaged changes and untracked files",
-    ),
-    (
-        "skills",
-        "Browse skills or use /skills NAME with an optional prompt",
-    ),
-    ("mcp", "List MCP servers, or add verbose to see their tools"),
-    ("plugins", "List installed Codex plugins"),
-    ("apps", "List installed Codex apps and their availability"),
-    (
-        "init",
-        "Ask Codex to create or update this project’s AGENTS.md",
-    ),
-    ("rename", "Rename this Orbmux thread"),
-    (
-        "native",
-        "Show how to open this session in Codex’s full terminal menu",
-    ),
-];
-
 impl Runtime {
     pub(super) async fn invoke_codex_action(
         &self,

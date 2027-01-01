@@ -23,23 +23,7 @@ use uuid::Uuid;
 
 // Older owners can close a tmux session on confirmation. Send new requests only
 // to the endpoint whose deletion ends at the Orbmux catalog.
-pub const PATH: &str = "/sessions/delete/v2";
-pub const STEP_PATH: &str = "/sessions/delete/members";
-
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum Decision {
-    Preview,
-    Confirm { confirmation: Uuid },
-    Cancel { confirmation: Uuid },
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct Request {
-    pub session: String,
-    #[serde(flatten)]
-    pub decision: Decision,
-}
+pub use orbmux_protocol::sessions::delete::*;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Journal {
@@ -55,19 +39,6 @@ pub struct Journal {
 }
 
 pub type Prompts = BTreeMap<String, (Uuid, Journal)>;
-
-#[derive(Serialize, Deserialize)]
-pub struct Progress {
-    pub session: String,
-    pub name: String,
-    pub members: BTreeMap<String, Vec<String>>,
-    pub acknowledged: BTreeSet<String>,
-    pub pending_hosts: Vec<String>,
-    pub complete: bool,
-    pub confirmation: Option<Uuid>,
-    pub error: Option<String>,
-    pub impact: String,
-}
 
 #[derive(Serialize)]
 pub struct DeleteReply {
