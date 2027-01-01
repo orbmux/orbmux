@@ -105,8 +105,9 @@ shell open and reuse the same paths across restarts.
 
 ## Give the profile a test thread
 
-Plug works without an orb. To open a live dashboard, each fresh profile
-also needs an `orb.json`. This optional Python 3 example creates one
+Plug works without an orb. For this live exercise, install `orbmuxd` beside
+`orbmux` and give each profile a disposable local `orb.json`.
+This optional Python 3 example creates one
 loopback orb with a private token and a worker that exits immediately.
 It refuses to overwrite an existing config.
 

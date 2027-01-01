@@ -745,7 +745,7 @@ assert(board.conflict_policy("remote", "last_seen"))
 - `on_conflict(callback)` registers a resolver and selects `custom` as the namespace default. To limit it to one key, set the default back to `manual` and set that key to `custom`.
 - The callback gets read-only copies of `key`, `pending`, `base`, `local_value`, `remote_value`, `base_revision`, `remote_revision`, `base_deleted`, `local_deleted` and `remote_deleted`. Pending edits share the confirmed base revision.
 - Return one plain value, including `false`, to save it. Return `orb.storage.workspace.DELETE` or `orb.storage.daemon.DELETE` to delete. Return `nil` to leave the decision to the operator.
-- Only a reviewed read/write client handles queued conflicts. The daemon runs no Lua. Use a self-contained function without captured variables. Each invocation gets a fresh interpreter, 16 MiB and 100 ms. There are no actions, storage calls, plugin globals or file access. Missing resolvers, errors, timeouts and invalid results leave both versions available. Other keys keep moving.
+- Only a reviewed read/write client handles queued conflicts. Conflict resolvers run in the client. [Daemon scheduling plugins](terminal-daemon.md#schedule-work-on-each-host) have a separate Lua environment. Use a self-contained function without captured variables. Each invocation gets a fresh interpreter, 16 MiB and 100 ms. There are no actions, storage calls, plugin globals or file access. Missing resolvers, errors, timeouts and invalid results leave both versions available. Other keys keep moving.
 
 ### Compare a three-way merge with manual review
 
