@@ -6,11 +6,29 @@
 
 Orbmux pairs coding-agent threads on different machines. An **orb** owns a thread and runs its agent in a local workspace. A paired agent can ask a question, receive findings from the other machine, and use them in its next turn. **Autopilot** lets the owning orb start that next turn on a schedule toward a goal you set.
 
-The CLI, daemon, provider adapters, and tmux plugin live here. Thread lifecycle and review state live in [orbmux-core](https://github.com/orbmux/orbmux-core). Cargo fetches the pinned core revision when you build.
+This repository builds two independent binaries. **`orbmux`** runs the terminal, CLI, tmux integration and personal Lua plugins on your master machine. **`orbmuxd`** runs providers, schedules work and connects execution hosts. Thread lifecycle and review state live in [orbmux-core](https://github.com/orbmux/orbmux-core).
+
+## Control several machines from one terminal
+
+Point `orbmux` at one root daemon. The root lists its descendants and forwards your commands to the machine that owns each thread. The master can run just the terminal. Closing it leaves the agents running.
+
+[Set up a terminal-only master, SSH forwarding and daemon plugins](docs/terminal-daemon.md)
+
+For a first run with both processes on one machine, build both binaries and start the daemon in its own shell.
+
+```sh
+cargo build --locked --release
+target/release/orbmuxd init --host desk
+target/release/orbmuxd check
+target/release/orbmuxd profile "${XDG_CONFIG_HOME:-$HOME/.config}/orbmux/connection.json"
+target/release/orbmuxd serve
+```
+
+In another shell run `target/release/orbmux hosts`, then `target/release/orbmux`. The generated daemon configuration uses Codex, which must be available on the execution host to run a turn. Both `init` and `profile` refuse to overwrite existing files.
 
 ## Attach to Orbmux
 
-Run `orbmux` from a terminal to attach to the local orb. The first client starts the daemon. The daemon owns the threads and keeps running when you close the client or stop tmux. From a checkout, use `target/release/orbmux` after `cargo build --locked --release`.
+Run `orbmux` to use your default connection or `orbmux --connect /path/to/desk.json` for another root. A connection profile only attaches to a running daemon. Your themes, hotkeys and client plugins still come from your local `orbmux/init.lua`.
 
 Orbmux opens on **Active sessions**. It highlights the last session you opened if it’s still active. Press `Enter` or a session’s bracketed digit to see its threads. Press `Esc` to return to sessions.
 
@@ -38,7 +56,7 @@ Leave the empty composer or a thread awaiting its first prompt focused for **10 
 
 In the composer or a parked draft, press **F2** to choose a provider. Use **Tab** to enter a model ID, or leave it blank to use that agent’s default. **Enter** saves the settings. In the composer, **Enter** sends the prompt and **F5** saves a draft. With multiple execution hosts, choose and confirm a host before either action takes effect. The draft keeps its selection when you reopen it, including in a tmux thread tab. [Supported providers](#choose-the-agent-for-a-thread)
 
-The default config is `${XDG_CONFIG_HOME:-~/.config}/orbmux/orb.json`. Use `orbmux -c /path/to/orb.json` for another orb, `orbmux start` to start the daemon in the background, or `orbmux serve` to run it in the foreground. Background startup writes to `orb.log` beside the config. [Orb configuration](#run-a-thread-with-codex)
+**Existing local installs.** In the absence of `orbmux/connection.json`, the terminal still reads `${XDG_CONFIG_HOME:-$HOME/.config}/orbmux/orb.json`. With both binaries installed side by side the first local dashboard starts `orbmuxd`. Use `orbmux -c /path/to/orb.json` to select this mode explicitly. The legacy `start` and `serve` commands launch the sibling daemon in the background or foreground. Background startup writes to `orb.log` beside the config. [Local orb configuration](#run-a-thread-with-codex)
 
 The [Wayland watcher](docs/public-protocol.md#get-wayland-notifications) alerts once when an online thread needs you. It leaves focus in your current terminal. The [editor example](docs/public-protocol.md#pipe-an-editor-selection-into-a-draft) pipes selected text into a private draft from Vim, Neovim, Emacs or another editor.
 

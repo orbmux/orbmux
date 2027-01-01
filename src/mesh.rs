@@ -1,13 +1,12 @@
 //! Public discovery exchanges host identities and safe thread rows only.
 //! Socket addresses and grants always come from local configuration.
-mod config;
 mod discovery;
 mod targets;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use config::{Link, MeshConfig};
 pub(crate) use discovery::poll;
+pub(crate) use orbmux_protocol::mesh::Link;
 pub(crate) use targets::last_target;
 
 use crate::{
@@ -19,24 +18,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
-pub(crate) const EXPECTED: &str = "x-orbmux-expected-id";
-pub(crate) const MAX_HOPS: usize = 8;
+pub(crate) use orbmux_protocol::mesh::{EXPECTED, MAX_HOPS, Node};
 const MAX_HOSTS: usize = 512;
-
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct Node {
-    pub host: String,
-    pub id: Uuid,
-}
-
-impl Node {
-    pub fn new(host: &str, id: Uuid) -> Self {
-        Self {
-            host: host.into(),
-            id,
-        }
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Advertisement {

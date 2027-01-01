@@ -1,7 +1,7 @@
-use crate::{config::Config, model::Control, provider::RequestReply, server, sessions::archive};
+use crate::{config::Config, model::Control, protocol, provider::RequestReply, sessions::archive};
 use anyhow::Result;
 use reqwest::{Client, RequestBuilder};
-use serde::de::DeserializeOwned;
+
 use std::borrow::Cow;
 
 pub struct Api<'a> {
@@ -13,8 +13,16 @@ pub struct Api<'a> {
 impl<'a> Api<'a> {
     pub fn new(config: &'a Config) -> Result<Self> {
         Ok(Self {
-            http: server::http_client()?,
-            url: format!("http://{}", config.listen),
+            http: protocol::http_client()?,
+            url: format!(
+                "http://{}{}",
+                config.listen,
+                if config.via_profile {
+                    protocol::OPERATOR
+                } else {
+                    ""
+                }
+            ),
             token: Cow::Borrowed(&config.control_token),
         })
     }
@@ -64,33 +72,4 @@ impl<'a> Api<'a> {
     }
 }
 
-/// An explicit rejection can be corrected. A gateway or transport failure
-/// can also mean the operation succeeded and only its response was lost.
-#[derive(Debug)]
-pub struct Rejected(String);
-
-impl std::fmt::Display for Rejected {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Rejected {}
-
-pub async fn body(request: RequestBuilder) -> Result<String> {
-    let response = request.send().await?;
-    let status = response.status();
-    let body = response.text().await?;
-    if !status.is_success() {
-        let message = format!("orb returned {status}: {body}");
-        if status.is_client_error() && status != reqwest::StatusCode::REQUEST_TIMEOUT {
-            return Err(Rejected(message).into());
-        }
-        anyhow::bail!(message);
-    }
-    Ok(body)
-}
-
-pub async fn json<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
-    Ok(serde_json::from_str(&body(request).await?)?)
-}
+pub use orbmux_protocol::protocol::{Rejected, body, json};

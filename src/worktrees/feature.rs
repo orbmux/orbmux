@@ -2,6 +2,7 @@
 use super::git::{self, Checkout};
 use crate::catalog::{ParkDraft, Session};
 use anyhow::{Context, Result, ensure};
+use orbmux_protocol::protocol::checkout::{CheckoutCommand, PublishedRef, Revision};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -230,84 +231,35 @@ pub fn saved_checkout(directory: &Path, root: &Path) -> Result<Checkout> {
     Ok(checkout)
 }
 
-#[derive(clap::Args, Serialize, Deserialize)]
-pub struct PublishedRef {
-    /// Fetch URL, repository path or a remote configured in the sender's checkout.
-    pub repository: String,
-    /// Published Git ref, e.g. refs/heads/review.
-    #[serde(rename = "ref")]
-    pub reference: String,
-}
+pub fn execute_checkout(command: CheckoutCommand, directory: &Path) -> Result<serde_json::Value> {
+    use serde_json::to_value;
 
-#[derive(clap::Args, Serialize, Deserialize)]
-pub struct Revision {
-    #[command(flatten)]
-    #[serde(flatten)]
-    pub source: PublishedRef,
-    /// Full announced commit ID.
-    pub commit: String,
-}
-
-impl PublishedRef {
-    pub fn handoff(self, directory: &Path) -> Result<Revision> {
-        let (repository, commit) =
-            git::published_head(directory, &self.repository, &self.reference)?;
-        Ok(Revision {
-            source: Self { repository, ..self },
-            commit,
-        })
-    }
-}
-
-impl Revision {
-    pub fn checkout(&self, receiver: &Path, destination: &Path) -> Result<Checkout> {
-        git::verify_revision(
-            receiver,
+    Ok(match command {
+        CheckoutCommand::Handoff(source) => {
+            let (repository, commit) =
+                git::published_head(directory, &source.repository, &source.reference)?;
+            to_value(Revision {
+                source: PublishedRef {
+                    repository,
+                    ..source
+                },
+                commit,
+            })?
+        }
+        CheckoutCommand::VerifyRevision {
+            revision,
             destination,
-            &self.source.repository,
-            &self.source.reference,
-            &self.commit,
-        )
-    }
-}
-
-#[derive(clap::Subcommand, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum CheckoutCommand {
-    /// Return the selected thread's HEAD as a verified repository, ref and commit.
-    Handoff(PublishedRef),
-    /// Fetch an announced revision into a separate worktree on this execution host.
-    VerifyRevision {
-        #[command(flatten)]
-        #[serde(flatten)]
-        revision: Revision,
-        /// Destination for a separate detached worktree on the receiving host.
-        destination: PathBuf,
-    },
-    /// Create a worktree on a new branch from the selected thread's repository.
-    CreateWorktree {
-        /// Destination on the execution host, relative to this thread's directory or absolute.
-        destination: PathBuf,
-        #[arg(long)]
-        branch: String,
-        #[arg(long)]
-        base: String,
-    },
-}
-
-impl CheckoutCommand {
-    pub fn run(self, directory: &Path) -> Result<serde_json::Value> {
-        Ok(match self {
-            Self::Handoff(source) => serde_json::to_value(source.handoff(directory)?)?,
-            Self::VerifyRevision {
-                revision,
-                destination,
-            } => serde_json::to_value(revision.checkout(directory, &destination)?)?,
-            Self::CreateWorktree {
-                destination,
-                branch,
-                base,
-            } => serde_json::to_value(git::create(directory, &destination, &branch, &base)?)?,
-        })
-    }
+        } => to_value(git::verify_revision(
+            directory,
+            &destination,
+            &revision.source.repository,
+            &revision.source.reference,
+            &revision.commit,
+        )?)?,
+        CheckoutCommand::CreateWorktree {
+            destination,
+            branch,
+            base,
+        } => to_value(git::create(directory, &destination, &branch, &base)?)?,
+    })
 }

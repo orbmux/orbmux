@@ -5,29 +5,61 @@ edition = "2024"
 rust-version = "1.89"
 publish = false
 
+default-run = "orbmux"
+
+[lib]
+name = "orbmux_protocol"
+
+[[bin]]
+name = "orbmux"
+path = "src/main.rs"
+required-features = ["terminal"]
+
+[[bin]]
+name = "orbmuxd"
+path = "src/orbmuxd.rs"
+required-features = ["daemon"]
+
+[features]
+default = ["terminal", "daemon"]
+terminal = [
+    "dep:crossterm",
+    "dep:hyper",
+    "dep:ignore",
+    "dep:nucleo-matcher",
+    "dep:tempfile",
+    "dep:unicode-normalization",
+    "dep:unicode-width",
+]
+daemon = ["dep:axum", "dep:chrono"]
+
 [dependencies]
 orbmux-core = { git = "https://github.com/orbmux/orbmux-core.git", rev = "1459f5c14b66d5d931256f75d8f2819519453533", features = ["cli"] }
 anyhow = "1"
 base64 = "0.22"
-axum = "0.7"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+axum = { version = "0.7", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 clap = { version = "4", features = ["derive"] }
-crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"], optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-hyper = "1"
-ignore = "0.4"
+hyper = { version = "1", optional = true }
+ignore = { version = "0.4", optional = true }
 libc = "0.2"
 mlua = { version = "0.11", features = ["lua51", "vendored", "serialize", "error-send"] }
-nucleo-matcher = "0.3"
+nucleo-matcher = { version = "0.3", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 sha2 = "0.10"
 shlex = "2"
-tempfile = "3"
+tempfile = { version = "3", optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "process", "io-util", "sync", "time"] }
-unicode-normalization = "0.1"
+unicode-normalization = { version = "0.1", optional = true }
 unicode-segmentation = "1.13"
-unicode-width = "0.2"
+unicode-width = { version = "0.2", optional = true }
 uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+axum = "0.7"

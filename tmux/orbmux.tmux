@@ -4,13 +4,19 @@ set -eu
 dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 option() { tmux show-option -gqv "$1"; }
 
+config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/orbmux
+default_config=$config_dir/orb.json
+if [[ -e $config_dir/connection.json || -L $config_dir/connection.json ]]; then
+    default_config=$config_dir/connection.json
+fi
+
 if (( $# )); then
     # Hooks from an earlier install can still fire before tmux reloads.
     case $1 in register|sync-session|workspace-visit) exit 0 ;; esac
     bin=$(option @orbmux-bin)
     bin=${bin:-"$dir/../target/release/orbmux"}
     override=$(option @orbmux-config)
-    config=${override:-${XDG_CONFIG_HOME:-$HOME/.config}/orbmux/orb.json}
+    config=${override:-$default_config}
     config=${config/#\~\//"$HOME"/}
     if [[ ! -r $config ]]; then
         [[ $1 == sync-window ]] && exit 0
@@ -22,12 +28,16 @@ if (( $# )); then
         tmux display-message -c "$2" "Orbmux: ${error//#/##}"
         exit 1
     fi
-    if [[ -z $override ]]; then "$bin" -c "$config" start; fi
+    if [[ -z $override && $config != */connection.json ]]; then "$bin" -c "$config" start; fi
     exec "$bin" -c "$config" tmux "$@"
 fi
 
 if [[ -z $(option @orbmux-bin) ]]; then
-    cargo build --quiet --locked --release --manifest-path "$dir/../Cargo.toml" --target-dir "$dir/../target"
+    role=()
+    if [[ -z $(option @orbmux-config) && $default_config == */connection.json ]]; then
+        role=(--no-default-features --features terminal --bin orbmux)
+    fi
+    cargo build --quiet --locked --release "${role[@]}" --manifest-path "$dir/../Cargo.toml" --target-dir "$dir/../target"
 fi
 tmux set-option -g @orbmux-script "$dir/orbmux.tmux"
 

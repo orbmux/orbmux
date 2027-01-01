@@ -8,6 +8,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn executable() -> Result<Command> {
+    let path = std::env::current_exe()?.with_file_name("orbmuxd");
+    ensure!(
+        path.is_file(),
+        "install orbmuxd beside orbmux to start a local daemon"
+    );
+    Ok(Command::new(path))
+}
+
+// Keep the foreground command and its PID for existing service managers.
+pub fn serve(path: &Path) -> Result<()> {
+    Err(executable()?.arg("-c").arg(path).arg("serve").exec()).context("launching orbmuxd")
+}
+
 async fn running(api: &Api<'_>) -> Result<bool> {
     match api.get("/sessions").send().await {
         Ok(response) => {
@@ -26,11 +40,15 @@ async fn running(api: &Api<'_>) -> Result<bool> {
 /// Serialize cold starts from simultaneous terminals. The server itself owns
 /// the listening socket and state lock for the rest of its lifetime.
 pub async fn start(path: &Path, config: &Config, api: &Api<'_>) -> Result<()> {
+    if config.via_profile {
+        return Ok(());
+    }
     if running(api).await? {
         return Ok(());
     }
     let lock = File::open(&config.directory)?;
     lock.lock()?;
+
     if running(api).await? {
         return Ok(());
     }
@@ -40,7 +58,7 @@ pub async fn start(path: &Path, config: &Config, api: &Api<'_>) -> Result<()> {
         .append(true)
         .mode(0o600)
         .open(&log)?;
-    let mut command = Command::new(std::env::current_exe()?);
+    let mut command = executable()?;
     command
         .arg("-c")
         .arg(path.canonicalize()?)

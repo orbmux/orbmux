@@ -2,7 +2,7 @@
 //! Names are for operators. A new grant under an old name gets a fresh secret.
 use crate::{
     config::{Config, address_parts, valid_id},
-    store::write_snapshot,
+    snapshot::write_snapshot,
     workspaces::Projects,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,13 +18,13 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) mod plugin_data;
+pub mod plugin_data;
 
 const FILE: &str = "integrations.json";
 const PREFIX: &str = "orbint_";
 
 #[derive(Subcommand)]
-pub(crate) enum Command {
+pub enum Command {
     /// Issue a token once as JSON. Save the output in a private file.
     Grant {
         /// Unique local integration name.
@@ -51,7 +51,7 @@ pub(crate) enum Command {
 
 #[derive(Clone, Copy, PartialEq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Preset {
+pub enum Preset {
     Observer,
     Reader,
     Editor,
@@ -60,7 +60,7 @@ pub(crate) enum Preset {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, ValueEnum, Serialize, Deserialize)]
-pub(crate) enum Operation {
+pub enum Operation {
     #[value(name = "capabilities.read")]
     #[serde(rename = "capabilities.read")]
     Discovery,
@@ -97,7 +97,7 @@ pub(crate) enum Operation {
 }
 
 impl Operation {
-    pub(crate) fn plugin_data(&self) -> bool {
+    pub fn plugin_data(&self) -> bool {
         matches!(self, Self::PluginRead | Self::PluginWrite)
     }
 }
@@ -118,7 +118,7 @@ fn preset_operations(preset: Preset) -> BTreeSet<Operation> {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub(crate) enum Scope {
+pub enum Scope {
     Daemon,
     Orb,
     Thread(String),
@@ -179,7 +179,7 @@ impl From<Scope> for String {
 impl Scope {
     /// Resolve membership once per request. A deleted workspace is an empty
     /// set, never an unrestricted view.
-    pub(crate) fn filter(&self, config: &Config) -> Result<impl Fn(&str, &str, &str) -> bool + '_> {
+    pub fn filter(&self, config: &Config) -> Result<impl Fn(&str, &str, &str) -> bool + '_> {
         let sessions = match self {
             Self::Workspace(name) => Projects::load(config)?
                 .granted_sessions(name)?
@@ -202,15 +202,15 @@ impl Scope {
 // Store the actual operations, so extending a preset cannot upgrade old tokens.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Access {
-    pub(crate) scope: Scope,
-    pub(crate) operations: BTreeSet<Operation>,
+pub struct Access {
+    pub scope: Scope,
+    pub operations: BTreeSet<Operation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) plugin_data: Option<plugin_data::Binding>,
+    pub plugin_data: Option<plugin_data::Binding>,
 }
 
 impl Access {
-    pub(crate) fn operator() -> Self {
+    pub fn operator() -> Self {
         Self {
             scope: Scope::Orb,
             operations: Operation::value_variants()
@@ -249,13 +249,13 @@ fn hex_digest(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-pub(crate) fn is_token(token: &str) -> bool {
+pub fn is_token(token: &str) -> bool {
     token.strip_prefix(PREFIX).is_some_and(hex_digest)
 }
 
 /// Read a grant issued by an orb. Invalid files must not leak their contents
 /// or paths through diagnostics on either a client or a relay.
-pub(crate) fn read_token(path: &Path) -> Result<String> {
+pub fn read_token(path: &Path) -> Result<String> {
     #[derive(Deserialize)]
     struct Grant {
         token: String,
@@ -268,7 +268,7 @@ pub(crate) fn read_token(path: &Path) -> Result<String> {
     Ok(grant.token)
 }
 
-pub(crate) fn digest(token: &str) -> String {
+pub fn digest(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
 }
 
@@ -296,26 +296,26 @@ fn load(config: &Config) -> Result<Vec<Entry>> {
     Ok(entries)
 }
 
-pub(crate) fn lookup(config: &Config, token: &str) -> Result<Option<Access>> {
+pub fn lookup(config: &Config, token: &str) -> Result<Option<Access>> {
     lookup_digest(config, &digest(token))
 }
 
 // A queued action retains only the original grant digest. It must still
 // resolve to an active grant at delivery, even after reissuing a name.
-pub(crate) fn lookup_digest(config: &Config, key: &str) -> Result<Option<Access>> {
+pub fn lookup_digest(config: &Config, key: &str) -> Result<Option<Access>> {
     Ok(load(config)?
         .into_iter()
         .find(|e| e.digest == key)
         .map(|e| e.access))
 }
 
-pub(crate) fn run(config: &Config, command: Command) -> Result<()> {
+pub fn run(config: &Config, command: Command) -> Result<()> {
     let output = apply(config, command)?;
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())
 }
 
-pub(crate) fn apply(config: &Config, command: Command) -> Result<Value> {
+pub fn apply(config: &Config, command: Command) -> Result<Value> {
     let lock = config.lock_navigation()?;
     let mut entries = load(config)?;
     let output = match command {

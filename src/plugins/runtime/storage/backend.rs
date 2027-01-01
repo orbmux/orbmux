@@ -1,8 +1,9 @@
 //! One profile and source per directory. The directory lock survives atomic
 //! replacement of records.json and serializes the revision check with publication.
+#[path = "backend/receipts.rs"]
 mod receipts;
 use receipts::Ledger;
-pub(crate) use receipts::{Attempt, Failure};
+pub use receipts::{Attempt, Failure};
 
 use rustix::{
     fs::{AtFlags, Mode, OFlags, mkdirat, openat, renameat, unlinkat},
@@ -30,9 +31,10 @@ const TOTAL: usize = 1024 * 1024;
 // The v2 envelope reserves a separate MiB for the bounded receipt ledger.
 const DOCUMENT_LIMIT: usize = 2 * TOTAL;
 const MAX_KEYS: usize = 256;
+pub const MAX_WATCH_KEYS: usize = 8;
 const MAX_VALUE: usize = 16 * 1024;
 // Lua 5.1 can represent every integer in this range exactly.
-pub(crate) const MAX_REVISION: u64 = (1 << 53) - 1;
+pub const MAX_REVISION: u64 = (1 << 53) - 1;
 const EXPIRED: &str = "Storage permission expired";
 const UNAVAILABLE: &str = "Storage unavailable · check data directory ownership and permissions";
 const CORRUPT: &str = "Invalid plugin data · restore records.json from a backup";
@@ -42,37 +44,37 @@ const UNCERTAIN: &str =
     "Storage changed but durability is uncertain · read the latest revision before retrying";
 const QUOTA: &str = "Storage quota exceeded · reduce stored data below 1 MiB";
 const BUSY: &str = "Storage busy · retry the operation";
-pub(super) const FLAGS: OFlags = OFlags::NOFOLLOW
+pub const FLAGS: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
 
-pub(crate) type Snapshot = BTreeMap<String, Record>;
+pub type Snapshot = BTreeMap<String, Record>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Record {
+pub struct Record {
     pub revision: u64,
     #[serde(deserialize_with = "Option::deserialize")]
     pub value: Option<Value>,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) enum Commit {
+pub enum Commit {
     Committed(Record),
     Conflict(Option<Record>),
 }
 
 #[derive(Clone)]
-pub(crate) enum Backend {
+pub enum Backend {
     Disk(PathBuf),
     Memory(Arc<Mutex<Snapshot>>),
 }
 
-pub(crate) fn valid_key(key: &str) -> bool {
+pub fn valid_key(key: &str) -> bool {
     (1..=128).contains(&key.len()) && !key.chars().any(char::is_control)
 }
 
-pub(super) fn bounded_value(value: &Value) -> Option<Vec<u8>> {
+pub fn bounded_value(value: &Value) -> Option<Vec<u8>> {
     fn plain(value: &Value, depth: usize, remaining: &mut usize) -> bool {
         if depth > 8 || *remaining == 0 {
             return false;
@@ -126,7 +128,7 @@ impl Backend {
 
     // A daemon grant may expire while this writer waits for the directory
     // lock or syncs its staged file. Recheck before making the change visible.
-    pub(crate) fn commit_checked(
+    pub fn commit_checked(
         &self,
         key: &str,
         value: Option<Value>,
@@ -151,7 +153,7 @@ impl Backend {
             })
     }
 
-    pub(crate) fn apply_checked(
+    pub fn apply_checked(
         &self,
         key: &str,
         value: Option<Value>,
@@ -272,7 +274,7 @@ impl Backend {
     }
 }
 
-pub(super) fn private(file: &File, mode: u32) -> Result<(), &'static str> {
+pub fn private(file: &File, mode: u32) -> Result<(), &'static str> {
     let m = file.metadata().map_err(|_| UNAVAILABLE)?;
     // SAFETY: geteuid has no arguments or preconditions.
     let uid = unsafe { libc::geteuid() };
@@ -282,14 +284,14 @@ pub(super) fn private(file: &File, mode: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) struct Directory {
-    pub(super) source: File,
-    pub(super) parents: Vec<File>,
+pub struct Directory {
+    pub source: File,
+    pub parents: Vec<File>,
 }
 
 // Resolve each component relative to an open directory. In particular a
 // symlink substituted for plugin-data must not redirect a read or a write.
-pub(super) fn directory(path: &Path, create: bool) -> Result<Option<Directory>, &'static str> {
+pub fn directory(path: &Path, create: bool) -> Result<Option<Directory>, &'static str> {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(UNAVAILABLE);
     }
@@ -443,7 +445,7 @@ fn read(dir: &File) -> Result<(Snapshot, Ledger), &'static str> {
     Ok((records, receipts))
 }
 
-pub(super) fn publish_private(
+pub fn publish_private(
     dir: &File,
     staging: &str,
     file: &str,
@@ -586,7 +588,7 @@ mod tests {
         assert_eq!(store.snapshot().unwrap()["theme"], first);
     }
 
-    pub(super) fn fail_sync_for(directory: &Path) -> impl Fn(&File) -> io::Result<()> {
+    pub fn fail_sync_for(directory: &Path) -> impl Fn(&File) -> io::Result<()> {
         let target = fs::metadata(directory).unwrap();
         move |dir| {
             let actual = dir.metadata()?;

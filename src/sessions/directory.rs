@@ -10,18 +10,9 @@ use crate::{
     worktrees::feature::ThreadDirectory,
 };
 use axum::{Json, extract::State, http::HeaderMap};
-use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::sync::Arc;
 
-pub const PATH: &str = "/sessions/directory";
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Change {
-    pub session: String,
-    pub previous: Option<PathBuf>,
-    pub directory: String,
-}
+pub use orbmux_protocol::sessions::directory::*;
 
 pub async fn apply(
     State(orb): State<Arc<Runtime>>,

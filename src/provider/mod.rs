@@ -8,10 +8,7 @@ pub(crate) mod process;
 mod zcode;
 
 use crate::{
-    model::{
-        CodexCommand, Event, Input, Pilot, ProviderEvent, Report, Source, TeammateReport,
-        lifecycle::RequestId,
-    },
+    model::{CodexCommand, Event, Input, Pilot, ProviderEvent, Report, Source, TeammateReport},
     questions::Question,
     runtime::TeammateUpdates,
     worker,
@@ -20,14 +17,13 @@ use anyhow::{Context, Result, ensure};
 use codex::Connection;
 use events::{Incoming, Outgoing, TurnEvents};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{future::Future, path::PathBuf};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 pub use crate::model::Provider;
-pub(crate) use zcode::app_server_command as zcode_app_server;
 
 #[derive(Serialize)]
 pub struct Request {
@@ -71,16 +67,7 @@ pub struct Request {
     pub teammate_status: Vec<TeammateReport>,
 }
 
-pub use crate::model::lifecycle::ReplyAction as Decision;
-
-#[derive(Serialize, Deserialize)]
-pub struct RequestReply {
-    pub turn_id: String,
-    pub id: RequestId,
-    #[serde(flatten)]
-    pub decision: Decision,
-}
-
+pub use orbmux_protocol::provider::{Decision, RequestReply};
 pub struct OperatorReply {
     pub reply: RequestReply,
     pub ack: oneshot::Sender<Result<()>>,

@@ -6,11 +6,11 @@ mod events;
 mod queue;
 
 use crate::{
-    config::{self, Config, address_parts},
+    config::{self, address_parts},
     integrations::{self, Operation},
     mesh::{EXPECTED, Link, MAX_HOPS},
     model::check_text,
-    server::http_client,
+    protocol::http_client,
 };
 use clap::{Args, Subcommand, ValueEnum};
 use reqwest::{RequestBuilder, StatusCode};
@@ -134,7 +134,7 @@ impl Failure {
             Self::BindingConflict => (6, "Binding changed. Choose a thread with --thread"),
             Self::OperationConflict => (6, "Operation ID already used for a different request"),
             Self::UnsupportedOperationId => (8, "This orb does not advertise prompt operation IDs"),
-            Self::WrongOrb => (6, "The orb identity does not match the direct profile"),
+            Self::WrongOrb => (6, "The orb identity does not match the selected profile"),
             Self::Transport => (
                 7,
                 "Connection failed. Check the thread before retrying a write",
@@ -170,7 +170,14 @@ impl Connection {
         })
     }
 
-    fn open(options: &ConnectionOptions, config: Option<PathBuf>) -> Result<Self> {
+    async fn open(
+        options: &ConnectionOptions,
+        config: Option<PathBuf>,
+        connect_only: bool,
+    ) -> Result<Self> {
+        if connect_only && (options.profile.is_some() || options.grant_file.is_some()) {
+            return Err(Failure::Usage("Choose --connect or a scoped credential"));
+        }
         if let Some(path) = &options.profile {
             let invalid = || Failure::Usage("Expected a valid direct loopback profile");
             let bytes = fs::read(path).map_err(|_| invalid())?;
@@ -189,7 +196,32 @@ impl Connection {
                     None => config::default_path()
                         .map_err(|_| Failure::Usage("Specify the orb configuration with -c"))?,
                 };
-                let config = Config::load_identity(&path)
+                if let Some(profile) = config::profile(&path)
+                    .map_err(|_| Failure::Usage("Could not load the operator configuration"))?
+                {
+                    config::verify(&profile).await.map_err(|error| {
+                        if error.is::<config::WrongOrb>() {
+                            return Failure::WrongOrb;
+                        }
+                        match error.downcast_ref::<reqwest::Error>() {
+                            Some(e) if e.status() == Some(StatusCode::UNAUTHORIZED) => {
+                                Failure::Authentication
+                            }
+                            Some(e) if e.is_connect() || e.is_timeout() => Failure::Transport,
+                            _ => Failure::Protocol,
+                        }
+                    })?;
+                    return Ok(Self {
+                        address: profile.address,
+                        token: profile.control_token,
+                        default_thread: Some(profile.thread),
+                        expected: None,
+                    });
+                }
+                if connect_only {
+                    return Err(Failure::Usage("--connect requires an operator profile"));
+                }
+                let config = orbmux_protocol::config::Config::load_identity(&path)
                     .map_err(|_| Failure::Usage("Could not load the operator configuration"))?;
                 Ok(Self {
                     address: config.listen,
@@ -346,6 +378,7 @@ pub(crate) async fn run(
     command: Command,
     config: Option<PathBuf>,
     thread: Option<String>,
+    connect_only: bool,
 ) -> Result<()> {
     let operation_id = match &command {
         Command::Compose(prompt) | Command::Submit(prompt) => prompt.operation_id.as_deref(),
@@ -377,7 +410,7 @@ pub(crate) async fn run(
         Command::Compose(prompt) => (Operation::Compose, prompt.selection.connection()),
         Command::Submit(prompt) => (Operation::Submit, prompt.selection.connection()),
     };
-    let connection = Connection::open(options, config)?;
+    let connection = Connection::open(options, config, connect_only).await?;
     let http = http_client().map_err(|_| Failure::Transport)?;
     let base = format!("http://{}/api/v1", connection.address);
     let get = |path: &str| connection.authorize(http.get(format!("{base}/{path}")));

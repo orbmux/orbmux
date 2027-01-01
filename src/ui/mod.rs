@@ -12,3 +12,4 @@ mod provider;
 mod sessions;
 pub(crate) mod terminal;
 pub(crate) mod thread;
+pub mod workspaces;

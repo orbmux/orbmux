@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     plugins::runtime::Access,
-    server::excerpts::{self, Excerpts},
+    protocol::excerpts::{self, Excerpts},
 };
 use futures_util::{StreamExt, stream};
 use tokio::task::JoinHandle;

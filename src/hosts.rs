@@ -3,7 +3,7 @@ use crate::{
     catalog::{Catalog, ParkDraft, Session, SessionName},
     config::{Config, address_parts, valid_id},
     events::Events,
-    model::{StatusReferences, ThreadSummary, now},
+    model::{ThreadSummary, now},
     runtime::Runtime,
     server::{HttpError, RENAME_SESSION_PATH, authenticate, http_client, http_error},
     sessions::archive,
@@ -25,7 +25,6 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File},
     io::ErrorKind,
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -39,66 +38,7 @@ pub(crate) fn from_parent(headers: &HeaderMap) -> bool {
 pub const BODY_LIMIT: usize = 128 * 1024;
 pub const DISCOVERY_TIME: Duration = Duration::from_millis(1600);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ParentLink {
-    /// Root through immediate parent, in that order.
-    pub path: Vec<String>,
-    pub token: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChildLink {
-    pub host: String,
-    pub address: SocketAddr,
-    pub token: String,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct HostInfo {
-    pub host: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_provider: Option<crate::model::Provider>,
-    pub parent: Option<String>,
-    pub online: bool,
-    pub last_contact: Option<u64>,
-}
-
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub struct HostPanel {
-    #[serde(flatten)]
-    pub info: HostInfo,
-    pub threads: Vec<ThreadSummary>,
-    /// Full thread address to the exact name approved for plugin summaries.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub public_thread_names: BTreeMap<String, String>,
-    /// Discovery cursors are independent of the operator's thread summary.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub task_refs: BTreeMap<String, StatusReferences>,
-    /// Only the session owner publishes its name and archive state.
-    #[serde(default)]
-    pub sessions: Vec<Session>,
-}
-
-impl HostPanel {
-    fn unseen(host: &str, parent: Option<&str>) -> Self {
-        Self {
-            info: HostInfo {
-                host: host.into(),
-                default_provider: None,
-                parent: parent.map(str::to_owned),
-                online: false,
-                last_contact: None,
-            },
-            threads: vec![],
-            public_thread_names: BTreeMap::new(),
-            task_refs: BTreeMap::new(),
-            sessions: vec![],
-        }
-    }
-}
-
+pub use orbmux_protocol::hosts::*;
 type Branches = BTreeMap<String, Vec<HostPanel>>;
 
 pub struct HostTree {
@@ -598,33 +538,22 @@ pub async fn panels(
     Ok(Json(panels))
 }
 
-#[derive(Default, Serialize, Deserialize)]
-pub struct Placement {
-    pub host: Option<String>,
-    pub request_id: Option<Uuid>,
-    pub empty_thread_id: Option<Uuid>,
-    /// An initial command uses the usual starting directory without implying /cd.
-    #[serde(default)]
-    pub for_command: bool,
-    /// Old clients and draft-derived titles have no permission to publish the name.
-    #[serde(default)]
-    pub public_name: bool,
-}
-
-impl Placement {
-    pub fn validate(&self, config: &Config, headers: &HeaderMap) -> Result<(), HttpError> {
-        operator(config, headers)?;
-        if headers.contains_key(PATH_HEADER) && self.host.is_none() {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                "a forwarded placement needs its execution host".into(),
-            ));
-        }
-        if self.request_id.is_some() && self.empty_thread_id.is_some() {
-            return Err((StatusCode::BAD_REQUEST, "choose one placement ID".into()));
-        }
-        Ok(())
+pub fn validate_placement(
+    placement: &Placement,
+    config: &Config,
+    headers: &HeaderMap,
+) -> Result<(), HttpError> {
+    operator(config, headers)?;
+    if headers.contains_key(PATH_HEADER) && placement.host.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a forwarded placement needs its execution host".into(),
+        ));
     }
+    if placement.request_id.is_some() && placement.empty_thread_id.is_some() {
+        return Err((StatusCode::BAD_REQUEST, "choose one placement ID".into()));
+    }
+    Ok(())
 }
 
 pub(crate) async fn exchange(

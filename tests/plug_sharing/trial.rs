@@ -31,6 +31,7 @@ fn fresh() -> Orb {
     fs::set_permissions(&orb.dir, fs::Permissions::from_mode(0o700)).unwrap();
     fs::create_dir(orb.dir.join("bin")).unwrap();
     super::trial_terminal::install_file(env!("CARGO_BIN_EXE_orbmux"), binary(&orb));
+    super::trial_terminal::install_file(env!("CARGO_BIN_EXE_orbmuxd"), orb.dir.join("bin/orbmuxd"));
     assert!(!orb.dir.join("config").exists());
     assert!(!orb.dir.join(APPROVALS).exists());
     // Use the installed guide's disposable orb instead of the harness's seeded one.

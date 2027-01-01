@@ -4,19 +4,16 @@
 use super::{
     Error, Operation, Runtime, Success, VERSION, authorize, bearer_token, blocking, check_access,
 };
-use crate::{
-    integrations::plugin_data::Binding,
-    plugins::runtime::storage::{
-        MAX_WATCH_KEYS,
-        backend::{Attempt, Backend, Commit, Failure, MAX_REVISION, Record, valid_key},
-    },
-};
+use crate::integrations::plugin_data::Binding;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State, rejection::JsonRejection},
     http::HeaderMap,
     middleware,
     routing::post,
+};
+use orbmux_protocol::backend::{
+    Attempt, Backend, Commit, Failure, MAX_REVISION, MAX_WATCH_KEYS, Record, valid_key,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};

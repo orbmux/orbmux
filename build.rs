@@ -1,5 +1,6 @@
 use std::{path::Path, process::Command};
 
+#[cfg(feature = "terminal")]
 #[path = "build/parallax.rs"]
 mod parallax;
 
@@ -38,9 +39,12 @@ fn revision() -> Option<String> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=build/parallax.rs");
-    println!("cargo:rerun-if-changed=assets/logo.svg");
-    parallax::generate();
+    #[cfg(feature = "terminal")]
+    {
+        println!("cargo:rerun-if-changed=build/parallax.rs");
+        println!("cargo:rerun-if-changed=assets/logo.svg");
+        parallax::generate();
+    }
     let version = env!("CARGO_PKG_VERSION");
     let suffix = revision().map_or_else(String::new, |hash| format!(" ({hash})"));
     println!("cargo:rustc-env=ORBMUX_VERSION={version}{suffix}");
